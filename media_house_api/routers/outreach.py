@@ -1,0 +1,87 @@
+"""Outreach drafts and human approval endpoints."""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends
+
+from media_house import errors as crm_errors
+from media_house.store import MediaHouseStore
+
+from ..config import Settings
+from ..deps import get_auth, get_current_user, get_store, operator_only, viewer_or_above
+from ..exceptions import bad_request, not_found
+from ..models.schemas import DraftOut
+
+router = APIRouter()
+
+
+def _draft_payload(draft: dict) -> dict:
+    return {
+        "id": draft["id"],
+        "prospect_id": draft["prospect_id"],
+        "company_name": draft["company_name"],
+        "channel": draft["channel"],
+        "subject": draft["subject"],
+        "content": draft["content"],
+        "status": draft["status"],
+        "created_by": draft["created_by"],
+        "created_at": draft["created_at"],
+        "approved_by": draft["approved_by"],
+        "approved_at": draft["approved_at"],
+        "send_performed": bool(draft["send_performed"]),
+        "lead_status": draft["lead_status"],
+        "opt_out": None if draft["opt_out"] is None else bool(draft["opt_out"]),
+        "channel_permission_status": draft["channel_permission_status"],
+        "contact_channel": draft["contact_channel"],
+    }
+
+
+@router.get("/outreach-drafts", response_model=list[DraftOut])
+def list_drafts(
+    _: dict = Depends(viewer_or_above()),
+    store: MediaHouseStore = Depends(get_store),
+) -> list[dict]:
+    drafts = store.list_drafts()
+    return [_draft_payload(d) for d in drafts]
+
+
+@router.get("/outreach-drafts/{draft_id}", response_model=DraftOut)
+def get_draft(
+    draft_id: int,
+    _: dict = Depends(viewer_or_above()),
+    store: MediaHouseStore = Depends(get_store),
+) -> dict:
+    return _draft_payload(store.get_draft(draft_id))
+
+
+@router.post("/outreach-drafts/{prospect_id}", status_code=201)
+def create_draft(
+    prospect_id: int,
+    payload: dict,  # subject, channel, content
+    current: dict = Depends(operator_only()),
+    store: MediaHouseStore = Depends(get_store),
+) -> dict:
+    content = payload.get("content")
+    if not content:
+        raise bad_request("missing_field", "draft content is required")
+    draft = store.create_outreach_draft(
+        prospect_id=prospect_id,
+        channel=payload.get("channel"),
+        content=content,
+        subject=payload.get("subject", ""),
+        created_by=current["name"],
+    )
+    return _draft_payload(store.get_draft(draft["id"]))
+
+
+@router.post("/outreach-drafts/{draft_id}/approve", status_code=200)
+def approve_draft(
+    draft_id: int,
+    _: dict = Depends(operator_only()),
+    store: MediaHouseStore = Depends(get_store),
+) -> dict:
+    try:
+        approved = store.approve_draft(draft_id, human_actor="operator")
+    except crm_errors.ApprovalError as exc:
+        raise bad_request("approval_blocked", str(exc))
+    return _draft_payload(store.get_draft(draft_id))

@@ -1,0 +1,78 @@
+"""Password, token, and role primitives used by the API authentication layer.
+
+Passwords are hashed with PBKDF2-SHA256 (stdlib only) using a per-user random
+salt. Tokens are opaque, database-backed sessions so they can be revoked and do
+not leak the password hashing parameters.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import secrets
+import binascii
+from datetime import datetime, timedelta, timezone
+from typing import NamedTuple
+
+_ALGORITHM = "HS256"
+_ITERATIONS = 260_000
+_SALT_BYTES = 16
+_TOKEN_TTL_DAYS = 7
+_ROLE_ADMIN = "admin"
+_ROLE_OPERATOR = "operator"
+_ROLE_VIEWER = "viewer"
+_ALL_ROLES = (_ROLE_ADMIN, _ROLE_OPERATOR, _ROLE_VIEWER)
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(_SALT_BYTES)
+    derived = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, _ITERATIONS
+    )
+    return f"pbkdf2${_ITERATIONS}${base64.urlsafe_b64encode(salt).decode('ascii')}${base64.urlsafe_b64encode(derived).decode('ascii')}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    try:
+        algorithm, iterations, salt_b64, derived_b64 = stored.split("$")
+        if algorithm != "pbkdf2":
+            return False
+        salt = base64.urlsafe_b64decode(salt_b64.encode("ascii"))
+        expected = base64.urlsafe_b64decode(derived_b64.encode("ascii"))
+        derived = hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8"), salt, int(iterations)
+        )
+        return hmac.compare_digest(derived, expected)
+    except (ValueError, TypeError, binascii.Error):
+        return False
+
+
+def new_token() -> str:
+    return secrets.token_urlsafe(48)
+
+
+def new_salt() -> str:
+    return base64.urlsafe_b64encode(secrets.token_bytes(_SALT_BYTES)).decode("ascii")
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def expires_at(now: str | None = None) -> str:
+    return (datetime.now(timezone.utc) + timedelta(days=_TOKEN_TTL_DAYS)).isoformat(
+        timespec="seconds"
+    ).replace("+00:00", "Z")
+
+
+def is_admin_role(role: str) -> bool:
+    return role == _ROLE_ADMIN
+
+
+def is_operator_role(role: str) -> bool:
+    return role in (_ROLE_ADMIN, _ROLE_OPERATOR)
+
+
+def all_roles() -> tuple[str, ...]:
+    return _ALL_ROLES

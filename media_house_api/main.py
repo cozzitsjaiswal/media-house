@@ -1,0 +1,149 @@
+"""FastAPI application factory for the Media House API.
+
+``create_app(settings=...)`` builds a fully configured ASGI app. It is also the
+entry point for tests so each test can run against an isolated SQLite file.
+
+The app depends on two stores:
+  * ``MediaHouseStore`` (CRM/pipeline) - passed ``settings.database_path``
+  * ``AuthStore`` (users/sessions)     - passed ``settings.auth_database_path``
+"""
+
+from __future__ import annotations
+
+import os
+import secrets
+import sys
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from media_house.store import MediaHouseStore
+
+from media_house.errors import ValidationError
+from fastapi.requests import Request
+from fastapi.responses import JSONResponse
+
+from .config import Settings, load_settings, validate_prod_settings
+from .db import AuthStore
+from .exceptions import ApiError
+from .logging import logger
+from .routers import (
+    auth as auth_router,
+    companies as companies_router,
+    prospects as prospects_router,
+    outreach as outreach_router,
+    business as business_router,
+    audit as audit_router,
+    leads_import as leads_import_router,
+    client_requirements as requirements_router,
+    proposals as proposals_router,
+    invoices as invoices_router,
+    portal as portal_router,
+    analytics as analytics_router,
+    support as support_router,
+    renewals as renewals_router,
+    health as health_router,
+    root as root_router,
+)
+
+__all__ = ["create_app"]
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    if settings is None:
+        settings = load_settings()
+
+    logger.info(
+        "Initializing Media House API",
+        database_path=os.path.basename(settings.database_path),
+        auth_database_path=os.path.basename(settings.auth_database_path),
+        production_mode=settings.production_mode,
+        cors_origins=settings.cors_origins,
+    )
+
+    store = MediaHouseStore(settings.database_path)
+    auth = AuthStore(settings.auth_database_path)
+    _ensure_admin(auth)
+
+    app = FastAPI(title="Media House API", version="0.1.0")
+
+    app.state.store = store
+    app.state.auth = auth
+    app.state.settings = settings
+
+    origins = [o.strip() for o in settings.cors_origins.split(",") if o.strip()] or ["*"]
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=origins,
+        allow_methods=["*"],
+        allow_headers=["*"],
+        expose_headers=["*"],
+    )
+
+    app.include_router(root_router.router, tags=["core"])
+    app.include_router(health_router.router, prefix=settings.api_prefix, tags=["core"])
+    app.include_router(auth_router.router, prefix=settings.api_prefix, tags=["auth"])
+    app.include_router(companies_router.router, prefix=settings.api_prefix, tags=["companies"])
+    app.include_router(prospects_router.router, prefix=settings.api_prefix, tags=["prospects"])
+    app.include_router(outreach_router.router, prefix=settings.api_prefix, tags=["outreach"])
+    app.include_router(business_router.router, prefix=settings.api_prefix, tags=["business"])
+    app.include_router(audit_router.router, prefix=settings.api_prefix, tags=["audit"])
+    app.include_router(leads_import_router.router, prefix=settings.api_prefix, tags=["leads"])
+    app.include_router(requirements_router.router, prefix=settings.api_prefix, tags=["requirements"])
+    app.include_router(proposals_router.router, prefix=settings.api_prefix, tags=["proposals"])
+    app.include_router(invoices_router.router, prefix=settings.api_prefix, tags=["invoices"])
+    app.include_router(portal_router.router, prefix=settings.api_prefix, tags=["portal"])
+    app.include_router(analytics_router.router, prefix=settings.api_prefix, tags=["analytics"])
+    app.include_router(support_router.router, prefix=settings.api_prefix, tags=["support"])
+    app.include_router(renewals_router.router, prefix=settings.api_prefix, tags=["renewals"])
+
+    @app.exception_handler(ValidationError)
+    async def _validation_exception_handler(request: Request, exc: ValidationError) -> JSONResponse:
+        return JSONResponse(
+            status_code=400,
+            content={"code": "validation_error", "message": str(exc), "errors": exc.errors},
+        )
+
+    return app
+
+
+def create_app_for_prod() -> FastAPI:
+    """Create the application after validating production configuration.
+
+    This is a thin wrapper around ``create_app`` that validates startup
+    configuration before the app is built. In development and test mode
+    ``create_app`` is still the entry point (it does not fail on dev defaults).
+    """
+    settings = load_settings()
+    validate_prod_settings(settings)
+    logger.info(
+        "Starting Media House API in production mode",
+        database_path=os.path.basename(settings.database_path),
+        auth_database_path=os.path.basename(settings.auth_database_path),
+    )
+    return create_app(settings)
+
+
+def _ensure_admin(auth: AuthStore) -> str:
+    password = os.environ.get("MEDIA_HOUSE_ADMIN_PASSWORD")
+    if not password:
+        print(
+            "[media_house_api] MEDIA_HOUSE_ADMIN_PASSWORD is not set; a local admin "
+            "account (admin@local) was created with a generated password.",
+            file=sys.stderr,
+        )
+        password = secrets.token_urlsafe(18)
+        print(f"MEDIA_HOUSE_ADMIN_PASSWORD={password}", file=sys.stderr)
+    if auth.get_user_by_email("admin@local") is None:
+        auth.create_user(email="admin@local", password=password, name="Admin", role="admin", company_id=None)
+    return password
+
+
+def main() -> None:
+    import uvicorn
+
+    uvicorn.run(create_app, host="127.0.0.1", port=8000, factory=True)
+
+
+if __name__ == "__main__":
+    main()
