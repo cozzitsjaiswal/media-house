@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from media_house.errors import ValidationError, NotFoundError
+from media_house.errors import SelfBackupError, ValidationError, NotFoundError
 from media_house.store import MediaHouseStore, ParsedLead
 from media_house_api.config import Settings, validate_prod_settings
 from media_house_api.main import create_app  # noqa: E402
@@ -701,15 +701,83 @@ class APIHighLevelTest(unittest.TestCase):
     def test_store_restore_refuses_overwrite(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = os.path.join(tmp, "a.sqlite3")
+            backup_path = os.path.join(tmp, "a.backup.sqlite3")
             dst = os.path.join(tmp, "b.sqlite3")
             store = self.store_for(src)
             store.create_company(name="PilotCo", region="Maharashtra", industry="industrial-services")
-            store.backup(src)
-            # Simulate an existing database: creating an empty file is enough.
+            # A valid backup to a DIFFERENT file must succeed.
+            store.backup(backup_path)
+            # An existing destination must be refused, so restore cannot
+            # clobber a database that is already on disk.
             open(dst, "wb").close()
             with self.assertRaises(ValidationError) as ctx:
-                store.restore(src, destination=dst)
+                store.restore(backup_path, destination=dst)
             self.assertIn("refusing to overwrite", str(ctx.exception))
+
+    def test_backup_rejects_self_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "own.sqlite3")
+            store = self.store_for(src)
+            store.create_company(name="PilotCo", region="Maharashtra", industry="industrial-services")
+            with self.assertRaises(SelfBackupError) as ctx:
+                store.backup(src)
+            self.assertIn("refusing to back up a database onto itself", str(ctx.exception))
+
+    def test_restore_verifies_integrity_and_reads_back(self):
+        """Restore must run an SQLite integrity check and expose the recovered
+        data through the same store object."""
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "prod.sqlite3")
+            backup_path = os.path.join(tmp, "prod.sqlite3.bak")
+            dst = os.path.join(tmp, "restored.sqlite3")
+            store = self.store_for(src)
+            store.create_company(name="PilotCo", region="Maharashtra", industry="industrial-services")
+            company_id = store.connection.execute(
+                "SELECT id FROM companies WHERE name = 'PilotCo'"
+            ).fetchone()[0]
+            store.create_prospect(
+                lead=ParsedLead(
+                    company_name="PilotCo",
+                    website="https://pilotco.example",
+                    normalized_domain=None,
+                    region="Maharashtra",
+                    industry="industrial-services",
+                    source_url="https://pilotco.example",
+                    source_checked_at="2026-10-27T00:00:00Z",
+                    verified_status="new",
+                    contact_name="unknown",
+                    contact_role="unknown",
+                    contact_channel="unknown",
+                    channel_permission_status="unknown",
+                    fit_reason="synthetic restore drill",
+                    fit_confidence=None,
+                    lead_status="new",
+                    last_contact_at=None,
+                    next_action=None,
+                    next_action_due=None,
+                    opt_out=None,
+                    notes="",
+                ),
+                company_id=company_id,
+            )
+            prospect_id = store.connection.execute(
+                "SELECT id FROM prospects WHERE company_id = ?", (company_id,)
+            ).fetchone()[0]
+            store.create_proposal(
+                prospect_id=prospect_id,
+                title="Pilot SOW",
+                client_json="{}",
+                status="DRAFT",
+                created_by="system",
+            )
+            store.backup(backup_path)
+            restored = store.restore(backup_path, destination=dst)
+            self.assertTrue(restored["restored"])
+            # Read the restored file back through the store object.
+            self.assertEqual(store.connection.execute("SELECT COUNT(*) FROM companies").fetchone()[0], 1)
+            self.assertEqual(store.connection.execute("SELECT COUNT(*) FROM proposals").fetchone()[0], 1)
+            integrity = store.connection.execute("PRAGMA integrity_check").fetchone()[0]
+            self.assertEqual(integrity, "ok")
 
     def test_production_config_safeguards(self):
         """Production mode must reject dev defaults and missing admin password.
@@ -796,6 +864,23 @@ class APIHighLevelTest(unittest.TestCase):
             )
         )
         self.assertEqual(app.title, "Media House API")
+
+    def test_create_app_starts_with_valid_production_config(self):
+        """A fully-specified production Settings must start the app end to end."""
+        from media_house_api.config import Settings
+        from media_house_api.main import create_app
+
+        safe = Settings(
+            database_path=":memory:",
+            auth_database_path=":memory:",
+            secret_key="prod-only-rotated-key",
+            cors_origins="https://app.example.com",
+            production_mode=True,
+            admin_password="set-by-operator",
+        )
+        app = create_app(safe)
+        self.assertEqual(app.title, "Media House API")
+        self.assertEqual(app.state.settings, safe)
 
     def test_store_restore_missing_source(self):
         with tempfile.TemporaryDirectory() as tmp:

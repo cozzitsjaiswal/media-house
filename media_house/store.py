@@ -12,7 +12,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Mapping, TextIO
 
-from .errors import ApprovalError, NotFoundError, ValidationError
+from .errors import (
+    ApprovalError,
+    NotFoundError,
+    SelfBackupError,
+    ValidationError,
+)
 from .normalization import (
     canonical_text,
     is_unknown,
@@ -2241,6 +2246,16 @@ class MediaHouseStore:
         The source connection is not shared with the destination, so the
         destination is a point-in-time snapshot, not a live duplicate.
         """
+        # Refuse to snapshot a database onto itself.  The destination is
+        # opened for writing, so copying the same real file in place would
+        # truncate and corrupt both the source and the backup file.
+        if self.database not in {"", ":memory:"}:
+            resolved = os.path.realpath(self.database)
+            if os.path.exists(resolved) and os.path.realpath(path) == resolved:
+                raise SelfBackupError(
+                    "refusing to back up a database onto itself: "
+                    "source and destination resolve to the same file"
+                )
         target = sqlite3.connect(str(path))
         target.row_factory = sqlite3.Row
         try:
@@ -2297,6 +2312,15 @@ class MediaHouseStore:
             self.connection = sqlite3.connect(destination)
             self.connection.row_factory = sqlite3.Row
             self.connection.execute("PRAGMA foreign_keys = ON")
+            integrity = self.connection.execute("PRAGMA integrity_check").fetchone()[0]
+            if integrity != "ok":
+                self.connection.close()
+                raise ValidationError(
+                    f"restored database failed SQLite integrity check: {integrity}"
+                )
+            # The store now points at the restored file so subsequent reads
+            # touch the recovered data.
+            self.database = destination
         return {"source": source, "destination": destination, "restored": True}
 
     @staticmethod

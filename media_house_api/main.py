@@ -110,18 +110,43 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 def create_app_for_prod() -> FastAPI:
     """Create the application after validating production configuration.
 
-    This is a thin wrapper around ``create_app`` that validates startup
-    configuration before the app is built. In development and test mode
-    ``create_app`` is still the entry point (it does not fail on dev defaults).
+    Production startup fails closed: it rejects the development default
+    secret key, a wildcard CORS origin list and a missing admin password
+    before the application is built. ``create_app`` keeps the same behaviour
+    for development and tests, where these defaults are intentional.
     """
     settings = load_settings()
-    validate_prod_settings(settings)
+    production = _production_settings(settings)
+    validate_prod_settings(production)
     logger.info(
         "Starting Media House API in production mode",
-        database_path=os.path.basename(settings.database_path),
-        auth_database_path=os.path.basename(settings.auth_database_path),
+        database_path=os.path.basename(production.database_path),
+        auth_database_path=os.path.basename(production.auth_database_path),
+        production_mode=production.production_mode,
+        cors_origins=production.cors_origins,
     )
     return create_app(settings)
+
+
+def _production_settings(settings: Settings) -> Settings:
+    """Return a production-scoped copy of the loaded settings.
+
+    ``load_settings`` is caller-friendly and defaults to development-mode
+    values; this helper marks a copy that must be validated by
+    ``validate_prod_settings`` before the server starts. ``Settings`` is
+    frozen, so a new instance is returned rather than mutating the caller's
+    object.
+    """
+    return Settings(
+        database_path=settings.database_path,
+        auth_database_path=settings.auth_database_path,
+        secret_key=settings.secret_key,
+        cors_origins=settings.cors_origins,
+        api_prefix=settings.api_prefix,
+        admin_password_env=settings.admin_password_env,
+        admin_password=settings.admin_password,
+        production_mode=True,
+    )
 
 
 def _ensure_admin(auth: AuthStore) -> str:
@@ -142,7 +167,7 @@ def _ensure_admin(auth: AuthStore) -> str:
 def main() -> None:
     import uvicorn
 
-    uvicorn.run(create_app, host="127.0.0.1", port=8000, factory=True)
+    uvicorn.run(create_app_for_prod, host="127.0.0.1", port=8000, factory=True)
 
 
 if __name__ == "__main__":
