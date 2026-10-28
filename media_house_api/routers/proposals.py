@@ -18,6 +18,7 @@ from ..models.schemas import (
     InvoiceOut,
     ProposalCreate,
     ProposalOut,
+    ProposalUpdate,
 )
 
 router = APIRouter()
@@ -96,10 +97,14 @@ def create_proposal(
         client_json = json.dumps(doc["client"])
     else:
         client_json = json.dumps(doc.get("client") or {})
+    scope_json = json.dumps(doc.get("scope") or {})
+    content_hash = _scope_version_hash(scope_json) if scope_json else None
     proposal = store.create_proposal(
         prospect_id=payload.prospect_id,
         title=payload.title,
         client_json=client_json,
+        scope_json=scope_json,
+        content_hash=content_hash,
         status=payload.status,
         created_by=current["name"],
         operator_company_id=current.get("company_id"),
@@ -110,7 +115,7 @@ def create_proposal(
 @router.patch("/proposals/{proposal_id}", status_code=200)
 def update_proposal(
     proposal_id: int,
-    payload: ProposalCreate,
+    payload: ProposalUpdate,
     current: dict = Depends(operator_only()),
     store: MediaHouseStore = Depends(get_store),
 ) -> dict:
@@ -118,14 +123,30 @@ def update_proposal(
     if raw is None:
         raise not_found("proposal_not_found")
     _assert_proposal_belongs_to_company(raw, current, store)
-    current_doc = json.loads(raw["body_json"]) if raw.get("body_json") else {}
+    # Start from existing proposal body if present.
+    current_doc = {}
+    if raw.get("body_json"):
+        try:
+            current_doc = json.loads(raw["body_json"])
+        except json.JSONDecodeError:
+            current_doc = {}
     incoming = payload.model_dump()
     current_doc.update(incoming)
     current_doc = {k: v for k, v in current_doc.items() if v is not None}
-    update = ProposalCreate(**current_doc)
+    # Merge with existing proposal identity fields which live outside body_json.
+    update = ProposalCreate(
+        title=current_doc.get("title") or raw.get("title") or incoming.get("title", ""),
+        prospect_id=current_doc.get("prospect_id") or raw.get("prospect_id") or incoming.get("prospect_id", 0),
+        status=current_doc.get("status") or raw.get("status") or incoming.get("status", "DRAFT"),
+        **{k: v for k, v in current_doc.items() if k not in ("title", "prospect_id", "status")},
+    )
     approval_json = None
-    if update.approval is not None:
+    # The approval field is set only by the approve endpoint, not by update_proposal.
+    if hasattr(update, "approval") and update.approval is not None:
         approval_json = json.dumps(update.approval)
+    # If the status is being advanced, validate the transition first.
+    if update.status and update.status != raw["status"]:
+        store.validate_proposal_transition(raw["status"], update.status)
     return store.update_proposal(
         proposal_id,
         title=update.title,
@@ -151,6 +172,9 @@ def approve_proposal(
     # timestamp/scope hash. send_performed stays 0 until the actor explicitly
     # sends the proposal.
     approval = _approval_record(current, body_json)
+    new_status = raw.get("status", "DRAFT")
+    # Validate the transition to APPROVED before persisting.
+    store.validate_proposal_transition(new_status, "APPROVED", field_name="proposal status")
     return store.update_proposal(
         proposal_id,
         status="APPROVED",

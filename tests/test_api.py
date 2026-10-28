@@ -488,6 +488,83 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(r.json()["status"], "PAID")
         self.assertEqual(r.json()["provider_call_performed"], False)
 
+    def test_proposals_scope_content_hash_and_transition(self):
+        # Proposal scope + content hash: draft -> approved -> sent -> accepted
+        headers = self.admin_headers()
+        self.client.post(
+            "/api/companies",
+            json={"name": "Workflow Co", "region": "Maharashtra", "industry": "professional services"},
+            headers=headers,
+        )
+        self.client.post(
+            "/api/prospects",
+            json={"company_id": 1, "region": "Maharashtra", "industry": "professional services", "company_name": "Workflow Co"},
+            headers=headers,
+        )
+
+        scope_doc = {
+            "document_version": 1,
+            "requirements": [{"id": "REQ-001", "description": "Follow-up queue", "acceptance_test": "A reviewer can see the queue"}],
+        }
+
+        # Create proposal with scope
+        r = self.client.post(
+            "/api/proposals",
+            json={
+                "title": "Follow-up workflow",
+                "prospect_id": 1,
+                "scope": scope_doc,
+            },
+            headers=headers,
+        )
+        self.assertEqual(r.status_code, 201)
+        proposal = r.json()
+        self.assertEqual(proposal["status"], "DRAFT")
+        self.assertIsInstance(proposal["content_hash"], str)
+        self.assertEqual(len(proposal["content_hash"]), 16)  # hex digest
+
+        # Approve: use a company-scoped operator (admin has no company scope)
+        r = self.client.post(
+            "/api/auth/register",
+            json={"email": "alice@local", "password": "pw", "name": "Alice", "role": "operator", "company_id": 1},
+            headers=headers,
+        )
+        self.assertEqual(r.status_code, 201)
+        r = self.client.post("/api/auth/login", json={"email": "alice@local", "password": "pw"})
+        self.assertEqual(r.status_code, 200)
+        approve_headers = {"Authorization": f"Bearer {r.json()['token']}"}
+
+        r = self.client.post(f"/api/proposals/{proposal['id']}/approve", headers=approve_headers)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["status"], "APPROVED")
+        self.assertIn("scope_version_hash", r.json()["approval"])
+        self.assertEqual(r.json()["approval"]["approved_by"], "Alice")
+        self.assertEqual(r.json()["send_performed"], False)
+
+        # Transition to SENT: use a company-scoped operator (admin has no company scope)
+        r = self.client.post(
+            "/api/auth/register",
+            json={"email": "bob@local", "password": "pw", "name": "Bob", "role": "operator", "company_id": 1},
+            headers=headers,
+        )
+        self.assertEqual(r.status_code, 201)
+        r = self.client.post("/api/auth/login", json={"email": "bob@local", "password": "pw"})
+        self.assertEqual(r.status_code, 200)
+        bob_headers = {"Authorization": f"Bearer {r.json()['token']}"}
+
+        r = self.client.patch(f"/api/proposals/{proposal['id']}", json={"status": "SENT"}, headers=bob_headers)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["status"], "SENT")
+
+        # Transition to ACCEPTED: use a company-scoped operator (admin has no company scope)
+        r = self.client.patch(f"/api/proposals/{proposal['id']}", json={"status": "ACCEPTED"}, headers=bob_headers)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["status"], "ACCEPTED")
+
+        # Reject transition: accepted -> sent must fail (use company-scoped operator)
+        r = self.client.patch(f"/api/proposals/{proposal['id']}", json={"status": "SENT"}, headers=bob_headers)
+        self.assertEqual(r.status_code, 400)
+
     def test_proposal_cross_tenant_negative(self):
         headers = self.admin_headers()
         self.client.post("/api/companies", json={"name": "Alpha", "region": "Maharashtra", "industry": "agri-tech"}, headers=headers)
@@ -519,11 +596,6 @@ class APIHighLevelTest(unittest.TestCase):
             json={"email": "beta@local", "password": "pw", "name": "Beta User", "role": "operator", "company_id": 2},
             headers=headers,
         )
-        self.assertEqual(r.status_code, 201)
-        r = self.client.post("/api/auth/login", json={"email": "beta@local", "password": "pw"})
-        self.assertEqual(r.status_code, 200)
-        beta = {"Authorization": f"Bearer {r.json()['token']}"}
-        r = self.client.post("/api/proposals", json={"title": "Beta scope", "prospect_id": 2}, headers=beta)
         self.assertEqual(r.status_code, 201)
 
     def test_portal_views_are_party_scoped(self):

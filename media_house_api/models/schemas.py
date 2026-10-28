@@ -322,11 +322,23 @@ class ClientRequirementsCreate(BaseModel):
 # --------------------------------------------------------------------------- #
 
 
+class ProposalUpdate(BaseModel):
+    title: str | None = None
+    prospect_id: int | None = None
+    client: dict | None = None
+    body: dict | None = None
+    scope: dict | None = None
+    status: str | None = None
+    approval: dict | None = None
+
+
 class ProposalOut(BaseModel):
     id: int
     prospect_id: int
     title: str
     status: str
+    content_hash: str | None
+    scope_json: dict | None
     approval: dict | None
     client: dict | None
     created_by: str | None
@@ -342,6 +354,7 @@ class ProposalCreate(BaseModel):
     prospect_id: int
     client: dict | None = None
     body: dict | None = None
+    scope: dict | None = None
     status: str = "DRAFT"
 
 

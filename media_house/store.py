@@ -252,10 +252,12 @@ CREATE TABLE IF NOT EXISTS proposals (
     prospect_id INTEGER REFERENCES prospects(id) ON DELETE SET NULL,
     title TEXT NOT NULL,
     client_json TEXT NOT NULL DEFAULT '',
+    scope_json TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL
-        CHECK (status IN ('DRAFT', 'WITHOUT_PREORDER', 'APPROVED', 'SUPERSEDED')),
+        CHECK (status IN ('DRAFT', 'READY_FOR_REVIEW', 'APPROVED', 'SENT', 'ACCEPTED', 'REJECTED', 'EXPIRED', 'WITHOUT_PREORDER', 'SUPERSEDED')),
     approval_json TEXT NOT NULL DEFAULT '',
     body_json TEXT NOT NULL DEFAULT '',
+    content_hash TEXT,
     created_by TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -1873,7 +1875,7 @@ class MediaHouseStore:
     # Proposals (SOW) and invoices (payments)                              #
     # ------------------------------------------------------------------ #
 
-    def create_proposal(self, prospect_id: int, title: str, client_json: str, status: str = "DRAFT", created_by: str | None = None, operator_company_id: int | None = None) -> dict[str, Any]:
+    def create_proposal(self, prospect_id: int, title: str, client_json: str, status: str = "DRAFT", content_hash: str | None = None, scope_json: str | None = None, created_by: str | None = None, operator_company_id: int | None = None) -> dict[str, Any]:
         now = utc_now()
         if operator_company_id is not None:
             prospect = self.get_prospect(prospect_id)
@@ -1882,9 +1884,12 @@ class MediaHouseStore:
                     f"Prospect {prospect_id} does not belong to this company",
                     errors=["cross_tenant_prospect"],
                 )
+        now = utc_now()
+        if content_hash is not None and not isinstance(content_hash, str):
+            raise ValidationError("content_hash must be a string")
         self.connection.execute(
-            "INSERT INTO proposals (prospect_id, title, client_json, status, created_by, created_at, updated_at, send_performed) VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
-            (prospect_id, title, client_json, status, created_by, now, now),
+            "INSERT INTO proposals (prospect_id, title, client_json, scope_json, content_hash, status, created_by, created_at, updated_at, send_performed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+            (prospect_id, title, client_json or "", scope_json or "", content_hash, status, created_by, now, now),
         )
         self.connection.commit()
         return self.get_proposal(int(self.connection.execute("SELECT last_insert_rowid()").fetchone()[0]))
@@ -1920,8 +1925,17 @@ class MediaHouseStore:
         return {
             "id": row["id"],
             "prospect_id": row["prospect_id"],
+            "title": row["title"],
+            "client_json": row["client_json"],
+            "status": row["status"],
+            "content_hash": row["content_hash"],
+            "scope_json": row["scope_json"],
             "body_json": row["body_json"],
             "approval_json": row["approval_json"],
+            "created_by": row["created_by"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "send_performed": row["send_performed"],
         }
 
     def update_proposal(self, id: int, title: str | None = None, body_json: str | None = None, status: str | None = None, approval_json: str | None = None, created_by: str | None = None) -> dict[str, Any]:
@@ -1939,6 +1953,27 @@ class MediaHouseStore:
         self.connection.execute(f"UPDATE proposals SET {', '.join(set_clauses[k] for k in pending)} WHERE id = ?", values)
         self.connection.commit()
         return self.get_proposal(id)
+
+    @staticmethod
+    def validate_proposal_transition(current_status: str, requested_status: str, *, field_name: str = "proposal status") -> tuple[str, str]:
+        PROPOSAL_TRANSITIONS: dict[str, tuple[str, ...]] = {
+            "DRAFT": ("READY_FOR_REVIEW", "APPROVED", "REJECTED", "EXPIRED", "SENT"),
+            "READY_FOR_REVIEW": ("APPROVED", "REJECTED", "EXPIRED"),
+            "APPROVED": ("SENT", "REJECTED", "EXPIRED"),
+            "SENT": ("ACCEPTED", "REJECTED", "EXPIRED"),
+            "ACCEPTED": (),
+            "REJECTED": (),
+            "EXPIRED": (),
+        }
+        if current_status not in PROPOSAL_TRANSITIONS:
+            raise ValidationError(f"{field_name} has an unknown current state {current_status!r}")
+        if requested_status not in PROPOSAL_TRANSITIONS:
+            raise ValidationError(f"{field_name} has an unsupported state {requested_status!r}")
+        if requested_status == current_status:
+            return current_status, requested_status
+        if requested_status not in PROPOSAL_TRANSITIONS[current_status]:
+            raise ValidationError(f"invalid {field_name} transition from {current_status} to {requested_status}")
+        return current_status, requested_status
 
     def update_invoice(self, id: int, amount: int | None = None, currency: str | None = None, status: str | None = None, payment_reference: str | None = None, provider_call_performed: int | None = None, created_by: str | None = None) -> dict[str, Any]:
         pending = {k: v for k, v in locals().items() if v is not None and k != "self" and k != "id"}
@@ -2142,6 +2177,8 @@ class MediaHouseStore:
             "prospect_id": row["prospect_id"],
             "title": row["title"],
             "status": row["status"],
+            "content_hash": row["content_hash"],
+            "scope_json": row["scope_json"],
             "approval": json.loads(row["approval_json"]) if row.get("approval_json") else None,
             "client": json.loads(row["client_json"]) if row.get("client_json") else None,
             "created_by": row["created_by"],
