@@ -428,11 +428,24 @@ class APIHighLevelTest(unittest.TestCase):
         proposal_id = r.json()["id"]
         self.assertEqual(r.json()["prospect_id"], 1)
 
+        # The bootstrap admin has no company scope. Register a company-scoped
+        # operator for approval steps; proposal approval requires an operator
+        # whose company matches the proposal's prospect.
+        r = self.client.post(
+            "/api/auth/register",
+            json={"email": "alice@local", "password": "pw", "name": "Alice", "role": "operator", "company_id": 1},
+            headers=headers,
+        )
+        self.assertEqual(r.status_code, 201)
+        r = self.client.post("/api/auth/login", json={"email": "alice@local", "password": "pw"})
+        self.assertEqual(r.status_code, 200)
+        approve_headers = {"Authorization": f"Bearer {r.json()['token']}"}
+
         # approve -> APPROVED, records approval (send_performed stays 0)
-        r = self.client.post(f"/api/proposals/{proposal_id}/approve", headers=headers)
+        r = self.client.post(f"/api/proposals/{proposal_id}/approve", headers=approve_headers)
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.json()["status"], "APPROVED")
-        self.assertEqual(r.json()["approval"]["approved_by"], "Admin")
+        self.assertEqual(r.json()["approval"]["approved_by"], "Alice")
         self.assertFalse(r.json()["send_performed"])
 
         # invoice -> PENDING

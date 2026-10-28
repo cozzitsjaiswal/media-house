@@ -1898,18 +1898,31 @@ class MediaHouseStore:
     def list_proposals(self, prospect_id: int | None = None, company_id: int | None = None) -> list[dict[str, Any]]:
         if prospect_id is not None:
             cur = self.connection.execute("SELECT * FROM proposals WHERE prospect_id = ? ORDER BY id", (prospect_id,))
+        elif company_id is not None:
+            cur = self.connection.execute(
+                "SELECT * FROM proposals WHERE prospect_id IN (SELECT id FROM prospects WHERE company_id = ?) ORDER BY id",
+                (company_id,),
+            )
         else:
-            if company_id is not None:
-                cur = self.connection.execute("SELECT * FROM proposals WHERE prospect_id IN (SELECT id FROM prospects WHERE company_id = ?) ORDER BY id", (company_id,))
-            else:
-                cur = self.connection.execute("SELECT * FROM proposals ORDER BY id")
+            # Fail closed: a full proposal list must be scoped to one tenant.
+            # A missing company_id must never mean "all companies" on a
+            # client-facing path, even if a route forgets to pass a scope.
+            raise ValidationError(
+                "cross_tenant_scope",
+                "proposal list requires a company scope; provide the current company or a prospect selector",
+            )
         return [self._requirement_row(r) for r in cur.fetchall()]
 
     def get_proposal_raw(self, id: int) -> dict[str, Any]:
         row = self.connection.execute("SELECT * FROM proposals WHERE id = ?", (id,)).fetchone()
         if row is None:
             raise NotFoundError(f"proposal {id} was not found")
-        return {"body_json": row["body_json"], "approval_json": row["approval_json"]}
+        return {
+            "id": row["id"],
+            "prospect_id": row["prospect_id"],
+            "body_json": row["body_json"],
+            "approval_json": row["approval_json"],
+        }
 
     def update_proposal(self, id: int, title: str | None = None, body_json: str | None = None, status: str | None = None, approval_json: str | None = None, created_by: str | None = None) -> dict[str, Any]:
         pending = {k: v for k, v in locals().items() if v is not None and k != "self" and k != "id"}
