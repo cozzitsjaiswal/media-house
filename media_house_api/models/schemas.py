@@ -6,8 +6,51 @@ Request and response models are strict and explicit; unknowns are rendered as
 
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict, Field
-from typing import Literal
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
+from typing import Annotated, Literal
+
+from media_house.normalization import normalize_token
+
+# --------------------------------------------------------------------------- #
+# Shared filters
+# --------------------------------------------------------------------------- #
+
+# Mirrors media_house.store.LEAD_STATUSES (a test keeps the two in step). The
+# filter normalizes its input first, so ``?status=Qualified`` keeps working
+# while an unknown value is a 422 instead of a silently empty list.
+LeadStatusValue = Literal[
+    "approved_to_contact",
+    "blocked",
+    "contacted",
+    "discovery_complete",
+    "draft_ready",
+    "lost",
+    "meeting_booked",
+    "negotiation",
+    "new",
+    "nurture",
+    "opted_out",
+    "outreach_draft",
+    "proposal_draft",
+    "proposal_sent",
+    "qualified",
+    "replied",
+    "researched",
+    "suppressed",
+    "unknown",
+    "withdrawn",
+    "won",
+]
+
+
+def _normalized_status_filter(value: str | None) -> str | None:
+    """Normalize a status filter, keeping ``?status=`` meaning "no filter"."""
+    if value is None:
+        return None
+    return normalize_token(value) or None
+
+
+LeadStatusFilter = Annotated[LeadStatusValue | None, BeforeValidator(_normalized_status_filter)]
 
 # --------------------------------------------------------------------------- #
 # Request models

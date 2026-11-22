@@ -1243,6 +1243,40 @@ class APIHighLevelTest(unittest.TestCase):
         r = self.client.get("/api/analytics/revenue", headers=headers)
         self.assertEqual(sum(block["booked"] for block in r.json()), 8000)
 
+    def test_prospect_status_filter_rejects_unknown_status(self):
+        """A misspelt ?status= is a 422; a real status may legitimately be empty."""
+        headers, alice = self._two_tenant_fixture()
+
+        # The filter stays case-insensitive and tenant-scoped.
+        r = self.client.get("/api/prospects", params={"status": "NEW"}, headers=alice)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual([p["id"] for p in r.json()], [1])
+
+        # A known status with no matches is still a 200 with an empty list.
+        r = self.client.get("/api/prospects", params={"status": "won"}, headers=alice)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json(), [])
+
+        # An empty filter still means "no filter", as it did before.
+        r = self.client.get("/api/prospects", params={"status": ""}, headers=alice)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual([p["id"] for p in r.json()], [1])
+
+        # A typo is refused instead of looking like "no matches".
+        r = self.client.get("/api/prospects", params={"status": "qualifed"}, headers=alice)
+        self.assertEqual(r.status_code, 422, r.text)
+        r = self.client.get("/api/prospects", params={"status": "prospect"}, headers=headers)
+        self.assertEqual(r.status_code, 422, r.text)
+
+    def test_lead_status_filter_matches_store_vocabulary(self):
+        """The query filter's Literal must not drift from LEAD_STATUSES."""
+        from typing import get_args
+
+        from media_house.store import LEAD_STATUSES
+        from media_house_api.models.schemas import LeadStatusValue
+
+        self.assertEqual(set(get_args(LeadStatusValue)), set(LEAD_STATUSES))
+
     def test_pipeline_totals_are_summed_fit_scores(self):
         """total_value is score mass: it equals the sum of the stage values."""
         headers, alice = self._two_tenant_fixture()

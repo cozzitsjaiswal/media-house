@@ -19,7 +19,7 @@ from ..deps import (
     viewer_or_above,
 )
 from ..exceptions import bad_request, forbidden
-from ..models.schemas import LeadStatusUpdate, ProspectCreate, ProspectOut, ProspectUpdate
+from ..models.schemas import LeadStatusFilter, LeadStatusUpdate, ProspectCreate, ProspectOut, ProspectUpdate
 
 router = APIRouter()
 
@@ -58,7 +58,7 @@ def _enrich(prospects: list[dict], store: MediaHouseStore) -> list[dict]:
 
 @router.get("/prospects", response_model=list[ProspectOut])
 def list_prospects(
-    status: str | None = None,
+    status: LeadStatusFilter = None,
     current: dict = Depends(viewer_or_above()),
     store: MediaHouseStore = Depends(get_store),
 ) -> list[dict]:
