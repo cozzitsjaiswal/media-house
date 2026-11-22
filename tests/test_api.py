@@ -424,6 +424,7 @@ class APIHighLevelTest(unittest.TestCase):
         # create meeting
         meeting = store.create_meeting(
             prospect_id=1,
+            company_id=1,
             title="Intro call",
             scheduled_at="2026-11-01T10:00:00Z",
             timezone="UTC",
@@ -440,13 +441,13 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(len(store.list_meetings(company_id=2)), 0)
 
         # cancel from SCHEDULED
-        cancelled = store.cancel_meeting(meeting_id, operator_company_id=1)
+        cancelled = store.cancel_meeting(meeting_id, company_id=1)
         self.assertEqual(cancelled["status"], "CANCELLED")
         self.assertEqual(store.get_meeting(meeting_id)["status"], "CANCELLED")
 
         # complete from SCHEDULED (must be SCHEDULED to transition)
         store.update_meeting(meeting_id, status="SCHEDULED")
-        completed = store.complete_meeting(meeting_id, operator_company_id=1)
+        completed = store.complete_meeting(meeting_id, company_id=1)
         self.assertEqual(completed["status"], "COMPLETED")
 
         # a company cannot list meetings from another company
@@ -621,6 +622,174 @@ class APIHighLevelTest(unittest.TestCase):
         # only the operator's meeting exists; the rejected admin create wrote nothing
         self.assertEqual(len(self.client.get("/api/meetings", headers=alice).json()), 1)
 
+    def test_meetings_patch_cannot_change_status(self):
+        headers = self.admin_headers()
+        self.client.post("/api/companies", json={"name": "LifeCo", "region": "Maharashtra", "industry": "agri-tech"}, headers=headers)
+        self.client.post("/api/prospects", json={"company_id": 1, "region": "Maharashtra", "industry": "agri-tech", "company_name": "LifeCo"}, headers=headers)
+        self.client.post("/api/auth/register", json={"email": "alice@local", "password": "pw", "name": "Alice", "role": "operator", "company_id": 1}, headers=headers)
+        r = self.client.post("/api/auth/login", json={"email": "alice@local", "password": "pw"})
+        self.assertEqual(r.status_code, 200)
+        alice = {"Authorization": f"Bearer {r.json()['token']}"}
+
+        created = self.client.post("/api/meetings", json={"prospect_id": 1, "title": "Life", "scheduled_at": "2026-11-01T10:00:00Z", "timezone": "UTC"}, headers=alice)
+        self.assertEqual(created.status_code, 201)
+        meeting_id = created.json()["id"]
+
+        # every status value is rejected, valid transition target or not
+        for status_value in ("COMPLETED", "CANCELLED", "NO_SHOW", "SCHEDULED", "DONE"):
+            r = self.client.patch(f"/api/meetings/{meeting_id}", json={"status": status_value}, headers=alice)
+            self.assertEqual(r.status_code, 400, status_value)
+        self.assertEqual(self.client.get(f"/api/meetings/{meeting_id}", headers=alice).json()["status"], "SCHEDULED")
+
+        # a mixed body is rejected and its non-status part is not applied
+        r = self.client.patch(f"/api/meetings/{meeting_id}", json={"title": "Changed", "status": "COMPLETED"}, headers=alice)
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(self.client.get(f"/api/meetings/{meeting_id}", headers=alice).json()["title"], "Life")
+
+        # the transition endpoints remain the only lifecycle path
+        self.assertEqual(self.client.post(f"/api/meetings/{meeting_id}/complete", headers=alice).status_code, 200)
+        self.assertEqual(self.client.patch(f"/api/meetings/{meeting_id}", json={"title": "Done"}, headers=alice).status_code, 200)
+        self.assertEqual(self.client.get(f"/api/meetings/{meeting_id}", headers=alice).json()["status"], "COMPLETED")
+        self.assertEqual(self.client.patch(f"/api/meetings/{meeting_id}", json={"status": "CANCELLED"}, headers=alice).status_code, 400)
+
+    def test_meetings_detached_meeting_keeps_company_ownership(self):
+        headers = self.admin_headers()
+        for company_id, name in ((1, "DetachedCo"), (2, "RivalCo")):
+            self.client.post("/api/companies", json={"name": name, "region": "Maharashtra", "industry": "agri-tech"}, headers=headers)
+            self.client.post("/api/prospects", json={"company_id": company_id, "region": "Maharashtra", "industry": "agri-tech", "company_name": name}, headers=headers)
+        self.client.post("/api/auth/register", json={"email": "alice@local", "password": "pw", "name": "Alice", "role": "operator", "company_id": 1}, headers=headers)
+        self.client.post("/api/auth/register", json={"email": "bob@local", "password": "pw", "name": "Bob", "role": "operator", "company_id": 2}, headers=headers)
+        r = self.client.post("/api/auth/login", json={"email": "alice@local", "password": "pw"})
+        alice = {"Authorization": f"Bearer {r.json()['token']}"}
+        r = self.client.post("/api/auth/login", json={"email": "bob@local", "password": "pw"})
+        bob = {"Authorization": f"Bearer {r.json()['token']}"}
+
+        created = self.client.post("/api/meetings", json={"prospect_id": 1, "title": "History", "scheduled_at": "2026-11-01T10:00:00Z", "timezone": "UTC"}, headers=alice)
+        self.assertEqual(created.status_code, 201)
+        meeting_id = created.json()["id"]
+        self.assertEqual(created.json()["company_id"], 1)
+        self.assertFalse(created.json()["detached"])
+
+        # an out-of-band data cleanup removes the prospect, not the meeting
+        store = self.client.app.state.store
+        store.connection.execute("DELETE FROM prospects WHERE id = 1")
+        store.connection.commit()
+
+        detached = self.client.get(f"/api/meetings/{meeting_id}", headers=alice)
+        self.assertEqual(detached.status_code, 200)
+        self.assertTrue(detached.json()["detached"])
+        self.assertIsNone(detached.json()["prospect_id"])
+        self.assertEqual(detached.json()["company_id"], 1)
+
+        # still listed for its own company and clearly identified
+        listed = self.client.get("/api/meetings", headers=alice).json()
+        self.assertEqual([m["id"] for m in listed], [meeting_id])
+        self.assertTrue(listed[0]["detached"])
+
+        # never visible to another company
+        self.assertEqual(self.client.get(f"/api/meetings/{meeting_id}", headers=bob).status_code, 404)
+        self.assertEqual(self.client.get("/api/meetings", headers=bob).json(), [])
+        self.assertEqual(self.client.patch(f"/api/meetings/{meeting_id}", json={"title": "X"}, headers=bob).status_code, 404)
+
+        # a row with no attributable company is never guessed into a tenant
+        store.connection.execute(
+            "INSERT INTO meetings (company_id, prospect_id, title, scheduled_at, timezone, status, agenda, notes, created_by, created_at, updated_at, send_performed) "
+            "VALUES (NULL, NULL, 'Unattributed', '2026-11-01T10:00:00Z', 'UTC', 'SCHEDULED', '', '', 'legacy', '2026-11-01T10:00:00Z', '2026-11-01T10:00:00Z', 0)"
+        )
+        store.connection.commit()
+        legacy_id = store.connection.execute("SELECT last_insert_rowid()").fetchone()[0]
+        self.assertEqual(self.client.get(f"/api/meetings/{legacy_id}", headers=alice).status_code, 404)
+        self.assertEqual(sorted(m["id"] for m in self.client.get("/api/meetings", headers=alice).json()), [meeting_id])
+
+        # the lifecycle still works on the detached meeting
+        self.assertEqual(self.client.post(f"/api/meetings/{meeting_id}/cancel", headers=alice).status_code, 200)
+        self.assertEqual(self.client.get(f"/api/meetings/{meeting_id}", headers=alice).json()["status"], "CANCELLED")
+
+    def test_meetings_timezone_must_be_iana(self):
+        headers = self.admin_headers()
+        self.client.post("/api/companies", json={"name": "ZoneCo", "region": "Maharashtra", "industry": "agri-tech"}, headers=headers)
+        self.client.post("/api/prospects", json={"company_id": 1, "region": "Maharashtra", "industry": "agri-tech", "company_name": "ZoneCo"}, headers=headers)
+        self.client.post("/api/auth/register", json={"email": "alice@local", "password": "pw", "name": "Alice", "role": "operator", "company_id": 1}, headers=headers)
+        r = self.client.post("/api/auth/login", json={"email": "alice@local", "password": "pw"})
+        alice = {"Authorization": f"Bearer {r.json()['token']}"}
+
+        base = {"prospect_id": 1, "title": "Zoned", "scheduled_at": "2026-11-01T10:00:00Z"}
+        for zone in ("UTC", "Asia/Kolkata", "America/New_York"):
+            payload = dict(base, timezone=zone)
+            self.assertEqual(self.client.post("/api/meetings", json=payload, headers=alice).status_code, 201, zone)
+
+        for bad_zone in ("Mars/Olympus", "Not/AZone", "Asia/NotACity", "UTC+05:30"):
+            payload = dict(base, timezone=bad_zone)
+            self.assertEqual(self.client.post("/api/meetings", json=payload, headers=alice).status_code, 400, bad_zone)
+
+        created = self.client.post("/api/meetings", json=dict(base, timezone="Asia/Kolkata"), headers=alice)
+        self.assertEqual(created.status_code, 201)
+        self.assertEqual(created.json()["timezone"], "Asia/Kolkata")
+        # the zone label never shifts an offset-aware instant
+        self.assertEqual(created.json()["scheduled_at"], "2026-11-01T10:00:00Z")
+        meeting_id = created.json()["id"]
+        self.assertEqual(self.client.patch(f"/api/meetings/{meeting_id}", json={"timezone": "Mars/Olympus"}, headers=alice).status_code, 400)
+        patched = self.client.patch(f"/api/meetings/{meeting_id}", json={"timezone": "Europe/Berlin"}, headers=alice)
+        self.assertEqual(patched.status_code, 200)
+        self.assertEqual(patched.json()["timezone"], "Europe/Berlin")
+
+    def test_store_adds_company_column_to_legacy_meetings_table(self):
+        legacy_db = Path(self.tmp.name) / "legacy.sqlite3"
+        conn = sqlite3.connect(legacy_db)
+        conn.executescript(
+            "CREATE TABLE meetings ("
+            " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            " prospect_id INTEGER,"
+            " title TEXT NOT NULL,"
+            " scheduled_at TEXT NOT NULL,"
+            " timezone TEXT NOT NULL DEFAULT 'UTC',"
+            " status TEXT NOT NULL,"
+            " agenda TEXT NOT NULL DEFAULT '',"
+            " notes TEXT NOT NULL DEFAULT '',"
+            " created_by TEXT,"
+            " created_at TEXT NOT NULL,"
+            " updated_at TEXT NOT NULL,"
+            " send_performed INTEGER NOT NULL DEFAULT 0"
+            ");"
+        )
+        conn.commit()
+        conn.close()
+
+        store = MediaHouseStore(str(legacy_db))
+        self.addCleanup(store.close)
+        columns = {row["name"] for row in store.connection.execute("PRAGMA table_info(meetings)")}
+        self.assertIn("company_id", columns)
+        indexes = {row["name"] for row in store.connection.execute("PRAGMA index_list(meetings)")}
+        self.assertIn("meetings_company_index", indexes)
+        self.assertIn("meetings_prospect_index", indexes)
+        # a prospect lookup must be served by the index, not a table scan
+        plan = " ".join(
+            row["detail"]
+            for row in store.connection.execute(
+                "EXPLAIN QUERY PLAN SELECT * FROM meetings WHERE prospect_id = ?", (1,)
+            )
+        )
+        self.assertIn("meetings_prospect_index", plan)
+
+    def test_store_backfills_legacy_meeting_company(self):
+        headers = self.admin_headers()
+        self.client.post("/api/companies", json={"name": "LegacyCo", "region": "Maharashtra", "industry": "agri-tech"}, headers=headers)
+        self.client.post("/api/prospects", json={"company_id": 1, "region": "Maharashtra", "industry": "agri-tech", "company_name": "LegacyCo"}, headers=headers)
+        store = self.client.app.state.store
+        now = "2026-11-01T10:00:00Z"
+        store.connection.execute(
+            "INSERT INTO meetings (company_id, prospect_id, title, scheduled_at, timezone, status, agenda, notes, created_by, created_at, updated_at, send_performed) "
+            "VALUES (NULL, 1, 'Legacy', ?, 'UTC', 'SCHEDULED', '', '', 'legacy', ?, ?, 0)",
+            (now, now, now),
+        )
+        store.connection.commit()
+        meeting_id = store.connection.execute("SELECT last_insert_rowid()").fetchone()[0]
+        store._ensure_meetings_schema()
+        self.assertEqual(store.get_meeting(meeting_id)["company_id"], 1)
+        # idempotent: running it again changes nothing
+        store._ensure_meetings_schema()
+        self.assertEqual(store.get_meeting(meeting_id)["company_id"], 1)
+
     def test_meetings_invalid_dates_and_timezones_rejected(self):
         headers = self.admin_headers()
         self.client.post("/api/companies", json={"name": "TimeCo", "region": "Maharashtra", "industry": "agri-tech"}, headers=headers)
@@ -653,7 +822,7 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(self.client.get("/api/meetings?prospect_id=2", headers=alice).status_code, 404)
         self.assertEqual(self.client.get("/api/meetings?prospect_id=999", headers=alice).status_code, 404)
 
-        # PATCH validation: malformed datetime, unknown status, non-updatable field, empty body, blank title
+        # PATCH validation: malformed datetime, non-patchable status, non-updatable field, empty body, blank title
         self.assertEqual(self.client.patch(f"/api/meetings/{meeting_id}", json={"scheduled_at": "31-02-2026"}, headers=alice).status_code, 400)
         self.assertEqual(self.client.patch(f"/api/meetings/{meeting_id}", json={"status": "DONE"}, headers=alice).status_code, 400)
         self.assertEqual(self.client.patch(f"/api/meetings/{meeting_id}", json={"send_performed": 1}, headers=alice).status_code, 400)
@@ -673,7 +842,7 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(r.json()["title"], "Moved")
         self.assertEqual(r.json()["created_by"], "Alice")
 
-        # a terminal meeting cannot be reopened through PATCH
+        # status is never patchable, on a SCHEDULED or a terminal meeting
         self.assertEqual(self.client.post(f"/api/meetings/{meeting_id}/cancel", headers=alice).status_code, 200)
         self.assertEqual(self.client.patch(f"/api/meetings/{meeting_id}", json={"status": "SCHEDULED"}, headers=alice).status_code, 400)
         self.assertEqual(self.client.patch(f"/api/meetings/{meeting_id}", json={"status": "COMPLETED"}, headers=alice).status_code, 400)

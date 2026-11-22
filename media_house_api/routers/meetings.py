@@ -8,6 +8,7 @@ CANCELLED, NO_SHOW). No calendar, email, or messaging calls.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends
 
@@ -19,8 +20,16 @@ from ..exceptions import bad_request, forbidden, not_found
 
 router = APIRouter()
 
-_TRANSITION_TARGETS = ("COMPLETED", "CANCELLED", "NO_SHOW")
-_UPDATABLE_FIELDS = frozenset({"title", "scheduled_at", "timezone", "agenda", "notes", "status"})
+_UPDATABLE_FIELDS = frozenset({"title", "scheduled_at", "timezone", "agenda", "notes"})
+
+# Meeting timezones are validated against the IANA database. Fail at import
+# when the host has none, rather than falling back to the machine's local zone.
+try:
+    ZoneInfo("UTC")
+except ZoneInfoNotFoundError as exc:  # pragma: no cover - host dependent
+    raise RuntimeError(
+        "Media House requires IANA timezone data (system tzdata, or the 'tzdata' package)"
+    ) from exc
 
 
 def _parse_iso_datetime(value: str) -> str:
@@ -55,9 +64,9 @@ def create_meeting(
     _prospect_or_404(fields["prospect_id"], store, company_id)
     created_by = current.get("name") or current.get("email") or "unknown"
     return store.create_meeting(
+        company_id=company_id,
         **fields,
         created_by=created_by,
-        operator_company_id=company_id,
     )
 
 
@@ -72,8 +81,7 @@ def list_meetings(
         raise forbidden("cross_tenant_scope", "meetings require a company scope")
     if prospect_id is not None:
         _prospect_or_404(prospect_id, store, company_id)
-        return store.list_meetings(prospect_id=prospect_id)
-    return store.list_meetings(company_id=company_id)
+    return store.list_meetings(company_id=company_id, prospect_id=prospect_id)
 
 
 @router.get("/meetings/{meeting_id}")
@@ -92,8 +100,8 @@ def update_meeting(
     current: dict = Depends(operator_only()),
     store: MediaHouseStore = Depends(get_store),
 ) -> dict:
-    meeting = _meeting_for_company(meeting_id, current, store)
-    changes = _validated_changes(meeting, payload)
+    _meeting_for_company(meeting_id, current, store)
+    changes = _validated_changes(payload)
     updated_by = current.get("name") or current.get("email") or "unknown"
     return store.update_meeting(meeting_id, **changes, created_by=updated_by)
 
@@ -105,7 +113,7 @@ def cancel_meeting(
     store: MediaHouseStore = Depends(get_store),
 ) -> dict:
     _meeting_for_company(meeting_id, current, store)
-    return store.cancel_meeting(meeting_id, operator_company_id=current.get("company_id"))
+    return store.cancel_meeting(meeting_id, company_id=current.get("company_id"))
 
 
 @router.post("/meetings/{meeting_id}/complete")
@@ -115,7 +123,7 @@ def complete_meeting(
     store: MediaHouseStore = Depends(get_store),
 ) -> dict:
     _meeting_for_company(meeting_id, current, store)
-    return store.complete_meeting(meeting_id, operator_company_id=current.get("company_id"))
+    return store.complete_meeting(meeting_id, company_id=current.get("company_id"))
 
 
 @router.post("/meetings/{meeting_id}/no-show")
@@ -125,11 +133,16 @@ def no_show_meeting(
     store: MediaHouseStore = Depends(get_store),
 ) -> dict:
     _meeting_for_company(meeting_id, current, store)
-    return store.no_show_meeting(meeting_id, operator_company_id=current.get("company_id"))
+    return store.no_show_meeting(meeting_id, company_id=current.get("company_id"))
 
 
 def _meeting_for_company(meeting_id: int, current: dict, store: MediaHouseStore) -> dict:
-    """Return the meeting only when the caller's company owns its prospect."""
+    """Return the meeting only when the caller's company owns it.
+
+    Ownership is the meeting's own ``company_id``, which survives deletion of
+    the prospect. Rows with no attributable company (legacy data) are never
+    guessed into a tenant and stay invisible.
+    """
     company_id = current.get("company_id")
     if company_id is None:
         raise forbidden("cross_tenant_scope", "meeting access requires a company scope")
@@ -137,7 +150,8 @@ def _meeting_for_company(meeting_id: int, current: dict, store: MediaHouseStore)
         meeting = store.get_meeting(meeting_id)
     except NotFoundError:
         raise not_found("meeting_not_found", "meeting not found") from None
-    _prospect_or_404(meeting.get("prospect_id"), store, company_id)
+    if meeting.get("company_id") is None or meeting["company_id"] != company_id:
+        raise not_found("meeting_not_found", "meeting not found")
     return meeting
 
 
@@ -166,8 +180,17 @@ def _clean_scheduled_at(value: object) -> str:
 
 def _clean_timezone(value: object) -> str:
     if not isinstance(value, str) or not value.strip():
-        raise bad_request("invalid_value", "timezone must be a non-empty string", errors=["invalid_timezone"])
-    return value.strip()
+        raise bad_request("invalid_value", "timezone must be a non-empty IANA timezone name", errors=["invalid_timezone"])
+    name = value.strip()
+    try:
+        ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise bad_request(
+            "invalid_value",
+            f"timezone must be an IANA timezone name such as 'Asia/Kolkata', got {name!r}",
+            errors=["invalid_timezone"],
+        ) from exc
+    return name
 
 
 def _clean_text(field_name: str, value: object) -> str:
@@ -197,15 +220,22 @@ def _validated_create(payload: dict) -> dict:
     }
 
 
-def _validated_changes(meeting: dict, payload: dict) -> dict:
+def _validated_changes(payload: dict) -> dict:
     """Validate a PATCH body before any write happens.
 
-    Unknown or non-updatable fields, blank titles, malformed datetimes and
-    status moves the lifecycle does not allow are 400s instead of reaching
-    SQLite, where a CHECK violation would surface as a 500.
+    Status is deliberately not patchable: lifecycle moves go through
+    ``/cancel``, ``/complete`` and ``/no-show`` so their rules cannot be
+    bypassed. Unknown or non-updatable fields, blank titles, malformed
+    datetimes and bad timezones are 400s before any write.
     """
     if not payload:
-        raise bad_request("invalid_value", "provide at least one of title, scheduled_at, timezone, agenda, notes, status")
+        raise bad_request("invalid_value", "provide at least one of title, scheduled_at, timezone, agenda, notes")
+    if "status" in payload:
+        raise bad_request(
+            "invalid_value",
+            "status cannot be changed with PATCH; use /cancel, /complete or /no-show",
+            errors=["status_not_patchable"],
+        )
     unknown = sorted(set(payload) - _UPDATABLE_FIELDS)
     if unknown:
         raise bad_request("invalid_value", f"fields not updatable: {', '.join(unknown)}", errors=["unsupported_field"])
@@ -220,19 +250,4 @@ def _validated_changes(meeting: dict, payload: dict) -> dict:
     for field_name in ("agenda", "notes"):
         if field_name in payload:
             changes[field_name] = _clean_text(field_name, payload[field_name])
-    if "status" in payload:
-        target = payload["status"]
-        if target not in _TRANSITION_TARGETS:
-            raise bad_request(
-                "invalid_value",
-                "status must be COMPLETED, CANCELLED or NO_SHOW",
-                errors=["invalid_status"],
-            )
-        if meeting["status"] != "SCHEDULED":
-            raise bad_request(
-                "invalid_value",
-                f"cannot update meeting {meeting['id']}: status is {meeting['status']!r}",
-                errors=["invalid_status"],
-            )
-        changes["status"] = target
     return changes

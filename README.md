@@ -14,6 +14,12 @@ resolved project metadata and empty runtime dependency set. Docker supplies
 both pinned tools, so the container workflow is the simplest clean-machine
 rebuild.
 
+Meeting timezone validation uses the standard-library `zoneinfo` module and
+therefore needs IANA timezone data on the host (present by default on
+Ubuntu/Debian; otherwise install the `tzdata` package). The API refuses to
+import if the database is missing, rather than falling back to the machine's
+local zone.
+
 On Ubuntu or Debian, install `pipx` for the pinned `uv` command-line tool:
 
 ```bash

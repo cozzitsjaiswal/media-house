@@ -249,6 +249,7 @@ CREATE INDEX IF NOT EXISTS client_requirements_created_index ON client_requireme
 
 CREATE TABLE IF NOT EXISTS meetings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    company_id INTEGER REFERENCES companies(id) ON DELETE SET NULL,
     prospect_id INTEGER REFERENCES prospects(id) ON DELETE SET NULL,
     title TEXT NOT NULL,
     scheduled_at TEXT NOT NULL,
@@ -601,7 +602,33 @@ class MediaHouseStore:
         self.connection.isolation_level = None
         self.connection.execute("PRAGMA foreign_keys = ON")
         self.connection.executescript(SCHEMA)
+        self._ensure_meetings_schema()
         self._seed_default_service_packages()
+        self.connection.commit()
+
+    def _ensure_meetings_schema(self) -> None:
+        """Attribute meetings to a company so history survives a prospect delete.
+
+        Non-destructive: a database created before Phase 10B gets the nullable
+        ``company_id`` column added, then backfilled from the meeting's prospect.
+        A meeting whose prospect was already removed keeps a NULL company; it is
+        never guessed into a tenant, so it stays out of every company listing and
+        is not exposed through the API until an operator reconciles it.
+        """
+        columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(meetings)")}
+        if not columns:
+            return
+        if "company_id" not in columns:
+            self.connection.execute(
+                "ALTER TABLE meetings ADD COLUMN company_id INTEGER REFERENCES companies(id) ON DELETE SET NULL"
+            )
+        self.connection.execute("CREATE INDEX IF NOT EXISTS meetings_company_index ON meetings(company_id)")
+        self.connection.execute("CREATE INDEX IF NOT EXISTS meetings_prospect_index ON meetings(prospect_id)")
+        self.connection.execute(
+            "UPDATE meetings SET company_id = "
+            "(SELECT p.company_id FROM prospects p WHERE p.id = meetings.prospect_id) "
+            "WHERE company_id IS NULL AND prospect_id IS NOT NULL"
+        )
         self.connection.commit()
 
     def close(self) -> None:
@@ -1854,16 +1881,14 @@ class MediaHouseStore:
     # Meetings (customer meetings)                                       #
     # ------------------------------------------------------------------ #
 
-    def create_meeting(self, prospect_id: int, title: str, scheduled_at: str, timezone: str = "UTC", agenda: str = "", notes: str = "", created_by: str | None = None, operator_company_id: int | None = None) -> dict:
+    def create_meeting(self, prospect_id: int, company_id: int, title: str, scheduled_at: str, timezone: str = "UTC", agenda: str = "", notes: str = "", created_by: str | None = None) -> dict:
         now = utc_now()
-        # When a company scope is supplied, the prospect must belong to it.
-        if operator_company_id is not None:
-            prospect = self.get_prospect(prospect_id)
-            if prospect["company_id"] != operator_company_id:
-                raise ValidationError(f"Prospect {prospect_id} does not belong to this company", errors=["cross_tenant_prospect"])
+        prospect = self.get_prospect(prospect_id)
+        if prospect["company_id"] != company_id:
+            raise ValidationError(f"Prospect {prospect_id} does not belong to this company", errors=["cross_tenant_prospect"])
         self.connection.execute(
-            "INSERT INTO meetings (prospect_id, title, scheduled_at, timezone, status, agenda, notes, created_by, created_at, updated_at, send_performed) VALUES (?, ?, ?, ?, 'SCHEDULED', ?, ?, ?, ?, ?, 0)",
-            (prospect_id, title, scheduled_at, timezone, agenda, notes, created_by, now, now),
+            "INSERT INTO meetings (company_id, prospect_id, title, scheduled_at, timezone, status, agenda, notes, created_by, created_at, updated_at, send_performed) VALUES (?, ?, ?, ?, ?, 'SCHEDULED', ?, ?, ?, ?, ?, 0)",
+            (company_id, prospect_id, title, scheduled_at, timezone, agenda, notes, created_by, now, now),
         )
         self.connection.commit()
         return self.get_meeting(int(self.connection.execute("SELECT last_insert_rowid()").fetchone()[0]))
@@ -1875,15 +1900,18 @@ class MediaHouseStore:
         return self._meeting_row(row)
 
     def list_meetings(self, *, company_id: int | None = None, prospect_id: int | None = None) -> list[dict[str, Any]]:
-        if company_id is not None and prospect_id is not None:
-            raise ValidationError("provide only one of company_id or prospect_id", errors=["cross_tenant_scope"])
-        if company_id is not None:
-            rows = self.connection.execute("SELECT * FROM meetings WHERE prospect_id IN (SELECT id FROM prospects WHERE company_id = ?) ORDER BY id", (company_id,)).fetchall()
-        elif prospect_id is not None:
-            rows = self.connection.execute("SELECT * FROM meetings WHERE prospect_id = ? ORDER BY id", (prospect_id,)).fetchall()
+        if company_id is None:
+            # Fail closed: a meeting list must always be scoped to a company.
+            raise ValidationError("meetings require a company scope", errors=["cross_tenant_scope"])
+        if prospect_id is not None:
+            rows = self.connection.execute(
+                "SELECT * FROM meetings WHERE company_id = ? AND prospect_id = ? ORDER BY id",
+                (company_id, prospect_id),
+            ).fetchall()
         else:
-            # Fail closed: a full meeting list must be scoped to a company.
-            raise ValidationError("meetings require a company scope; provide current company_id or prospect_id", errors=["cross_tenant_scope"])
+            rows = self.connection.execute(
+                "SELECT * FROM meetings WHERE company_id = ? ORDER BY id", (company_id,)
+            ).fetchall()
         return [self._meeting_row(r) for r in rows]
 
     def update_meeting(self, meeting_id: int, *, title: str | None = None, scheduled_at: str | None = None, timezone: str | None = None, agenda: str | None = None, notes: str | None = None, status: str | None = None, created_by: str | None = None) -> dict[str, Any]:
@@ -1907,32 +1935,36 @@ class MediaHouseStore:
         self.connection.commit()
         return self.get_meeting(meeting_id)
 
-    def cancel_meeting(self, meeting_id: int, *, operator_company_id: int | None = None) -> dict[str, Any]:
-        return self._transition_meeting(meeting_id, "CANCELLED", operator_company_id=operator_company_id)
+    def cancel_meeting(self, meeting_id: int, *, company_id: int | None = None) -> dict[str, Any]:
+        return self._transition_meeting(meeting_id, "CANCELLED", company_id=company_id)
 
-    def complete_meeting(self, meeting_id: int, *, operator_company_id: int | None = None) -> dict[str, Any]:
-        return self._transition_meeting(meeting_id, "COMPLETED", operator_company_id=operator_company_id)
+    def complete_meeting(self, meeting_id: int, *, company_id: int | None = None) -> dict[str, Any]:
+        return self._transition_meeting(meeting_id, "COMPLETED", company_id=company_id)
 
-    def no_show_meeting(self, meeting_id: int, *, operator_company_id: int | None = None) -> dict[str, Any]:
-        return self._transition_meeting(meeting_id, "NO_SHOW", operator_company_id=operator_company_id)
+    def no_show_meeting(self, meeting_id: int, *, company_id: int | None = None) -> dict[str, Any]:
+        return self._transition_meeting(meeting_id, "NO_SHOW", company_id=company_id)
 
-    def _transition_meeting(self, meeting_id: int, target: str, *, operator_company_id: int | None = None) -> dict[str, Any]:
-        """Move a SCHEDULED meeting to COMPLETED, CANCELLED or NO_SHOW."""
+    def _transition_meeting(self, meeting_id: int, target: str, *, company_id: int | None = None) -> dict[str, Any]:
+        """Move a SCHEDULED meeting to COMPLETED, CANCELLED or NO_SHOW.
+
+        Ownership comes from the meeting's own ``company_id``, so a meeting keeps
+        its lifecycle after its prospect row is removed.
+        """
         meeting = self.get_meeting(meeting_id)
+        if company_id is not None and meeting["company_id"] != company_id:
+            raise ValidationError(f"Meeting {meeting_id} does not belong to this company", errors=["cross_tenant_scope"])
         if meeting["status"] != "SCHEDULED":
             raise ValidationError(
                 f"cannot move meeting {meeting_id} to {target}: status is {meeting['status']!r}",
                 errors=["invalid_status"],
             )
-        if operator_company_id is not None:
-            prospect = self.get_prospect(meeting["prospect_id"])
-            if prospect["company_id"] != operator_company_id:
-                raise ValidationError(f"Meeting {meeting_id} does not belong to this company", errors=["cross_tenant_scope"])
         return self.update_meeting(meeting_id, status=target)
 
     def _meeting_row(self, row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
         d["send_performed"] = bool(d.pop("send_performed"))
+        # A detached meeting outlived its prospect but keeps its company.
+        d["detached"] = d["prospect_id"] is None
         return d
 
     def list_client_requirements(self, prospect_id: int | None = None) -> list[dict[str, Any]]:
@@ -2470,6 +2502,7 @@ class MediaHouseStore:
                 raise ValidationError(
                     f"restored database failed SQLite integrity check: {integrity}"
                 )
+            self._ensure_meetings_schema()
             # The store now points at the restored file so subsequent reads
             # touch the recovered data.
             self.database = destination

@@ -1,8 +1,7 @@
 # Session Handoff — Media House
 
-**Purpose:** Resume checkpoint after **Phase 10 (customer meeting records)**.
-This replaces the Phase 8 handoff that previously occupied this file; that text
-remains in git history at commit `7f676be`.
+**Purpose:** Resume checkpoint after **Phase 10B (meeting lifecycle hardening)**.
+Phase 10 is committed; Phase 10B is uncommitted in the working tree.
 
 ---
 
@@ -10,167 +9,140 @@ remains in git history at commit `7f676be`.
 
 - **Canonical repository:** `/home/nazarax/media-house`
 - **Branch:** `fix/p8-workflow-increment` (no upstream configured)
-- **HEAD (verified):** `25a2b786fd035c909116b30f381ab1ac2eadca86`
-  — "P9: qualified prospect workflow - proposal scope/version content hash,
-  full lifecycle transitions, and tests"
-- **Phase 10 is uncommitted:** 3 modified files, 1 untracked file (see §2).
-- **Separate diverged clone:** `/home/nazarax/Media House` (branch
-  `fix/release-readiness-20261023`, HEAD `cf1b945`) was **not modified**.
+- **Push status: NOT PUSHED.** No remote, merge, or deploy operation was performed.
+- **HEAD (verified):** `79a5467` — "P10: customer meetings - tenant-scoped
+  records with a validated lifecycle"
+- **Working tree:** Phase 10B uncommitted — `media_house/store.py`,
+  `media_house_api/routers/meetings.py`, `tests/test_api.py`, `README.md`,
+  and this file.
+- **Separate diverged clone:** `/home/nazarax/Media House` was not modified.
 - No stash entries, no commits, no push, no branch switch, no reset/clean.
 
 ---
 
-## 2. Uncommitted Phase 10 changes
+## 2. Phase 10 (committed in `79a5467`)
 
-| File | State | Contents |
-|---|---|---|
-| `media_house/store.py` | modified | `meetings` table (tenant-linked, `send_performed` pinned to 0 by CHECK) plus `create_meeting`, `get_meeting`, `list_meetings`, `get_meeting_raw`, `update_meeting`, `cancel_meeting`, `complete_meeting`, `no_show_meeting`, `_meeting_row` |
-| `media_house_api/main.py` | modified | imports and registers `meetings` router under `settings.api_prefix` |
-| `media_house_api/routers/meetings.py` | **untracked (new)** | meeting endpoints: create, list, detail, patch, cancel, complete, no-show; tenant guard; PATCH validation |
-| `tests/test_api.py` | modified | 7 meeting tests (store lifecycle, cross-tenant isolation, create validation, naive datetime rejection, admin scope, invalid date, PATCH validation + prospect scope) |
-
-The meeting lifecycle is `SCHEDULED → COMPLETED | CANCELLED | NO_SHOW`. Terminal
-states are not reopened. There are no calendar, email, or messaging calls, and
-`meetings.send_performed` can never be set to 1, so no outbound send is
-representable.
+Tenant-scoped meeting records: a `meetings` table whose `send_performed` column
+is pinned to 0 by a CHECK constraint, store CRUD, a
+`SCHEDULED -> COMPLETED | CANCELLED | NO_SHOW` lifecycle, and API routes for
+create, list/detail, patch and the three transitions. No calendar, email or
+messaging calls exist anywhere in the feature.
 
 ---
 
-## 3. Defects found and repaired during this phase
+## 3. Phase 10B changes (uncommitted)
 
-1. **`get_client_requirement` had been destroyed.** The Phase 10 store edits
-   replaced its `def` line with `_meeting_row` and left the original body as
-   unreachable code, so `create_client_requirement`,
-   `update_client_requirement` and `routers/client_requirements.py` all raised
-   `AttributeError`. Restored the method verbatim above the meetings block and
-   removed the orphaned body.
-2. **`created_by` was overwritten with the previous status label.** `cancel_meeting`,
-   `complete_meeting` and `no_show_meeting` passed `created_by=current_status`;
-   they now pass only `status`, so the actor column is preserved.
-3. **Invalid-transition test asserted the wrong tenant's result.** It called
-   `POST /meetings/{id}/complete` with another company's token and expected 400;
-   404 is the correct fail-closed answer, so the case never ran. The test now
-   cancels as the owning operator (asserting `200`, `CANCELLED`,
-   `created_by == "Alice"`) and then expects 400 for the illegal transition.
-4. **`PATCH /meetings/{id}` wrote unvalidated input.** It pushed `status` and
-   `scheduled_at` straight into SQLite, so a bad status surfaced as a 500 from
-   the CHECK constraint and datetimes were stored in whatever format arrived.
-   PATCH now validates the whole body before any write and then applies one
-   update: unknown/non-updatable fields (e.g. `send_performed`), empty body,
-   blank `title`, non-string `agenda`/`notes`, malformed `scheduled_at`
-   (normalized to `...Z`), unknown `status`, reopening to `SCHEDULED`, and any
-   status move on a non-`SCHEDULED` meeting are all 400s.
-5. **`GET /meetings?prospect_id=N` always failed.** The route passed both
-   `company_id` and `prospect_id`, and `list_meetings` rejects that combination,
-   while never checking that the prospect belonged to the caller's company. The
-   route now verifies ownership (404 for another company or an unknown id) and
-   then lists by `prospect_id` alone; without the filter it lists by company.
-6. **`POST /meetings` returned 500s for bad input.** It indexed
-   `payload["prospect_id"]` directly (`KeyError`), accepted any type for
-   `prospect_id`/`timezone`, and let a nonexistent prospect escape as an
-   unhandled `NotFoundError`. Create now validates `prospect_id` (positive
-   int, bools and numeric strings rejected), `title` (non-empty), `timezone`
-   (non-empty, defaults to `UTC`) and `scheduled_at` (present, ISO-8601,
-   normalized) as 400s, and resolves the prospect as 404 before writing.
-   Dead leftovers were also removed: unused imports, `_MACHINE_ACTOR_VALUES`,
-   `_now_iso`, the uncalled `get_meeting_raw`, and the unused
-   `current_status` parameter on the three store transitions.
-7. **Unknown meeting ids returned 500.** `GET`, `PATCH` and the transition
-   routes called `store.get_meeting` directly, and `NotFoundError` has no
-   handler in `main.py`. One `_meeting_for_company` helper now maps a missing
-   meeting to 404 and is used by every scoped route. The same pass collapsed
-   the three duplicated store transitions into `_transition_meeting`, unified
-   the create/PATCH field validators into `_clean_*` helpers, merged the two
-   prospect lookups, and removed redundant `response_model` and
-   `status_code=200` declarations.
-8. **Host-zone-dependent scheduling, and create without a scope.** A
-   `scheduled_at` value without a `Z`/offset was converted with the host's
-   timezone, so the stored UTC instant depended on the server. Naive values
-   now get a 400 instead. `POST /meetings` also requires a company scope
-   (403 for a `company_id = None` caller), removing the asymmetry where the
-   bootstrap admin could create a meeting it could never read.
+1. **PATCH cannot move the lifecycle.** `status` is no longer an accepted PATCH
+   field; any request containing it is a 400 with
+   `errors=["status_not_patchable"]`, and nothing in the body is applied. The
+   dedicated `/cancel`, `/complete` and `/no-show` endpoints are the only way to
+   transition a meeting. `_validated_changes` no longer needs the meeting row.
+2. **Meetings carry their own company, so history survives a prospect delete.**
+   `meetings.company_id` is a new nullable FK to `companies`, written at create
+   time from the authenticated caller. A meeting whose prospect row disappears
+   keeps its `company_id`, stays stored, remains in its company's listing and
+   detail route, and keeps working through the lifecycle; it is returned with
+   `"detached": true` and `prospect_id: null`. Another company still gets 404.
+3. **Non-destructive schema evolution.** `_ensure_meetings_schema()` runs on
+   every store connection (and after `restore()`): it adds `company_id` with
+   `ALTER TABLE meetings ADD COLUMN ... REFERENCES companies(id) ON DELETE SET
+   NULL` when an older database lacks it, creates `meetings_company_index` and
+   `meetings_prospect_index`, then backfills
+   `company_id` from the meeting's prospect. It is idempotent. No table is
+   dropped, rebuilt or truncated; no data is deleted.
+4. **Unattributable legacy rows stay invisible.** A meeting with `company_id
+   IS NULL` (prospect already gone before the migration) is never guessed into a
+   tenant: it is excluded from every listing and returns 404 on detail. It is
+   preserved on disk for explicit operator reconciliation.
+5. **IANA timezone validation.** `timezone` is checked with `zoneinfo.ZoneInfo`
+   on create and PATCH: unknown zone names are 400s. The module raises at import
+   with a clear message when the host has no IANA database, instead of silently
+   using the machine's local zone. Naive `scheduled_at` values remain rejected;
+   offset-aware values are normalized deterministically to `...Z`.
+6. **Indexes for meeting lookups.** `meetings_company_index (company_id)` and
+   `meetings_prospect_index (prospect_id)` are created by
+   `_ensure_meetings_schema()` *after* the column exists, so they are safe for
+   a legacy database too (`CREATE INDEX IF NOT EXISTS`; no table rebuild).
+   `EXPLAIN QUERY PLAN` confirms `meetings_prospect_index` serves
+   `WHERE prospect_id = ?` (and the company+prospect filter), while
+   `meetings_company_index` serves `WHERE company_id = ?`; detail lookups use
+   the integer primary key. The migration test asserts both indexes and the
+   prospect query plan.
 
 ---
 
 ## 4. Verification results (actual command output)
 
-Environment: repo-local `.venv` (Python 3.12, required by `pyproject.toml`).
+Environment: repo-local `.venv` (Python 3.12).
 
-- `.venv/bin/python -m py_compile media_house/store.py media_house_api/main.py media_house_api/routers/meetings.py tests/test_api.py` → **OK**
-- `.venv/bin/python -m pytest tests/test_api.py -q` → **34 passed**, 1 warning, exit 0
-- `.venv/bin/python -m pytest tests/ -q` → **99 passed, 51 skipped, 59 subtests passed**, 1 warning, exit 0
+| Command | Exit | Result |
+|---|---|---|
+| `pytest tests/test_api.py -q -k meeting` | 0 | 12 passed, 27 deselected |
+| `pytest tests/test_api.py -q` | 0 | 39 passed, 1 warning |
+| `pytest tests/ -q` | 0 | 104 passed, 51 skipped, 59 subtests passed |
+| `python -m unittest discover -s tests -q` | 0 | Ran 104 tests, OK (skipped=2) |
+| `python -m compileall -q media_house media_house_api tests` | 0 | OK |
+| `python -m py_compile media_house/store.py media_house_api/routers/meetings.py tests/test_api.py` | 0 | OK |
+| `uv lock --check` | 0 | lockfile consistent |
+| `git diff --check` | 0 | no whitespace errors |
 
-For context, before the repair the same commands gave **4 failed / 26 passed**
-(`test_api.py`) and **4 failed / 91 passed** (full suite).
+Coverage added in 10B: PATCH status rejection (single and mixed bodies, every
+status value), detached-meeting ownership/listing/detail/transitions plus
+cross-tenant 404s and the unattributed legacy row, IANA accept/reject cases and
+offset normalization, legacy-table column addition and index creation, and the
+idempotent backfill.
 
-Not verified: no uvicorn server was started and no browser or live HTTP request
-was made. Behaviour is covered only by the in-process `TestClient` suite.
+Not verified: no uvicorn server, live HTTP client, browser or load test. All
+evidence is the in-process `TestClient` suite.
 
 ---
 
-## 5. Facts the next phase may rely on
+## 5. Behaviour the next phase may rely on
 
-- Starting checkpoint for this branch: `df387ab` (`main`).
-- HEAD is `25a2b78` (Phase 9). Phase 10 sits on top of it, uncommitted.
-- Meeting routes all require a company scope: a caller with `company_id = None`
-  (the bootstrap admin) gets 403 on create as well as on read, update and
-  transition.
-- Meeting reads/writes are company-scoped: the caller's `company_id` must own the
-  meeting's prospect; cross-tenant reads, updates and transitions return 404.
-- `scheduled_at` must carry a `Z` or an explicit UTC offset; naive values are
-  rejected with 400 instead of being interpreted in the host timezone.
-- `send_performed` is forced to 0 by a CHECK constraint; the API exposes it as a
-  boolean and never accepts it as input.
-- Meeting timestamps are stored normalized as `YYYY-MM-DDTHH:MM:SSZ`.
+- Every meeting route requires a company scope; a caller with `company_id = None`
+  (the bootstrap admin) gets 403 on create and on access.
+- Listing is `WHERE company_id = ?`; the optional `prospect_id` filter is also
+  verified for ownership before use.
+- Transitions require `SCHEDULED` and take ownership from the meeting row, so
+  detached meetings still transition.
+- `send_performed` is forced to 0 by a CHECK constraint and is never accepted as
+  input.
+- Meeting timestamps are stored normalized as `YYYY-MM-DDTHH:MM:SSZ`; `timezone`
+  is validated metadata and does not shift the stored instant.
+- `timezone` accepts IANA names only (`UTC`, `Asia/Kolkata`, `America/New_York`);
+  `UTC+05:30` and invented names are 400s.
 
 ---
 
 ## 6. Known gaps / unresolved work
 
-- `timezone` is validated as a non-empty string on create and PATCH, not as a
-  known IANA zone (no `tzdata` dependency exists in this project).
-- No optimistic concurrency: two PATCHes can overwrite each other; `updated_at`
-  is refreshed but not used as a precondition.
-- `README.md` has no phase log, so this file is the only phase record.
-- `docs/DATA_RETENTION.md` and `docs/PAID_PILOT_PLAN.md` do not mention meetings.
-
-### Open review findings (fresh-eyes pass, still uncommitted)
-
-- **Detached meetings.** `meetings.prospect_id` is `REFERENCES prospects(id)
-  ON DELETE SET NULL` and foreign keys are enforced, but no code path deletes
-  prospects today (`DELETE FROM prospects` appears nowhere). If a row were
-  removed by hand, the meeting would become unreachable: detail and
-  transitions 404 and it drops out of company listings, because the filter
-  uses `prospect_id IN (SELECT id FROM prospects WHERE company_id = ?)`.
-  Decide between cascading the delete and surfacing orphans deliberately.
-- **Two ways to end a meeting.** `PATCH {"status": ...}` duplicates the
-  dedicated `/cancel`, `/complete` and `/no-show` endpoints. Dropping status
-  from PATCH would remove `_TRANSITION_TARGETS`, one validation branch and
-  two test assertions; it was kept because PATCH input validation was an
-  explicit requirement.
-- **No index on `meetings(prospect_id)`**, which both listing and the tenant
-  check filter on. Irrelevant at current data volumes.
-- `_transition_meeting` raises `NotFoundError` when called directly on a
-  meeting whose prospect is NULL; the router pre-checks, so the API path is
-  unaffected.
+- No optimistic concurrency on PATCH; last write wins, `updated_at` is refreshed
+  but not a precondition.
+- `timezone` has no scheduling semantics yet (no reminder/calendar feature), so it
+  is metadata only.
+- Legacy meetings with `company_id IS NULL` remain invisible to the API by
+  design; reconciling them needs a deliberate operator decision, not a guess.
+- The CLI and README have no meetings surface; `DATA_RETENTION.md` and
+  `PAID_PILOT_PLAN.md` do not mention meetings.
+- IANA timezone data is a host dependency (system `tzdata` or the `tzdata`
+  package), documented in `README.md`; it is not pinned in `pyproject.toml`.
+- No pagination on `GET /meetings`; fine at current volumes.
 
 ---
 
 ## 7. Next safe steps
 
-1. Review the uncommitted diff, then commit Phase 10 on
-   `fix/p8-workflow-increment` **when explicitly authorized**. Do not push,
-   merge, or deploy from this branch without a separate instruction.
-2. If hardening continues, close the `POST /meetings` `KeyError` path and add
-   real IANA timezone validation (which needs a `tzdata` dependency decision).
-3. Keep the fail-closed tenant pattern: resolve the company from the
-   authenticated caller, never from the request body, and return 404 rather than
-   403 for resources in another company.
+1. Review and, when authorized, commit Phase 10B on `fix/p8-workflow-increment`.
+   Do not push or merge without a separate instruction.
+2. Decide whether legacy unattributed meetings should be reconciled, archived, or
+   left invisible before any real pilot data exists.
+3. If scheduling semantics are added later, interpret `scheduled_at` with the
+   stored `timezone` explicitly and keep naive input rejected.
 
 ---
 
 ## 8. Explicit non-actions in this phase
 
-No reset, clean, stash, branch switch, commit, push, merge, deploy, migration, or
-customer contact was performed. No secrets or credentials were added. The
-untracked router file and every pre-existing modification were preserved.
+No reset, clean, stash, branch switch, commit, push, merge, deploy, destructive
+migration, or customer contact. All test data is synthetic and generated inside
+per-test temporary databases.
