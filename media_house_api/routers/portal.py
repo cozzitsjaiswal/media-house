@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends
 from media_house.store import MediaHouseStore
 
 from ..config import Settings
-from ..deps import get_current_user, get_store, viewer_or_above
+from ..deps import company_scope, get_current_user, get_store, viewer_or_above
 from ..exceptions import bad_request, not_found
 from ..models.schemas import (
     PortalInvoiceOut,
@@ -25,17 +25,14 @@ def _require_client_scope(current: dict, client_id: int | None) -> None:
 
     Every principal must be authenticated (viewers and above) and must
     explicitly request a client_id; there is no implicit tenant default.
-    Operators are restricted to their own company; administrators are
-    required to name the client too (least privilege) rather than list all
-    tenants by default.
+    A company-assigned caller may only name its own company. The unscoped
+    owner may name any single client, but ``company_scope`` still rejects a
+    company-less viewer or operator instead of treating it as an owner.
     """
     if client_id is None:
         raise bad_request("cross_tenant", "client_id is required")
-    scope = current.get("company_id")
-    if scope is None:
-        # Administrator: may view any single named client, but not all by default.
-        return
-    if scope != client_id:
+    scope = company_scope(current)
+    if scope is not None and scope != client_id:
         raise bad_request("cross_tenant", "Portal access is restricted to your own company")
 
 

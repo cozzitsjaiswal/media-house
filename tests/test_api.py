@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fastapi.testclient import TestClient  # noqa: E402
 
 from media_house.errors import SelfBackupError, ValidationError, NotFoundError
-from media_house.store import MediaHouseStore, ParsedLead
+from media_house.store import REQUIRED_COLUMNS, MediaHouseStore, ParsedLead
 from media_house_api.config import Settings, validate_prod_settings
 from media_house_api.main import create_app  # noqa: E402
 
@@ -181,7 +181,7 @@ class APIHighLevelTest(unittest.TestCase):
         )
         self.client.post(
             "/api/auth/register",
-            json={"email": "viewer@local", "password": "pw", "name": "Viewer", "role": "viewer"},
+            json={"email": "viewer@local", "password": "pw", "name": "Viewer", "role": "viewer", "company_id": 1},
             headers=headers,
         )
         r = self.client.post("/api/auth/login", json={"email": "viewer@local", "password": "pw"})
@@ -342,7 +342,7 @@ class APIHighLevelTest(unittest.TestCase):
         # operator with a machine actor name is rejected
         self.client.post(
             "/api/auth/register",
-            json={"email": "ai-agent@local", "password": "pw", "name": "ai-agent", "role": "operator"},
+            json={"email": "ai-agent@local", "password": "pw", "name": "ai-agent", "role": "operator", "company_id": 1},
             headers=headers,
         )
         r = self.client.post(
@@ -354,7 +354,7 @@ class APIHighLevelTest(unittest.TestCase):
         # viewer is not a member of the approval role
         self.client.post(
             "/api/auth/register",
-            json={"email": "staff@local", "password": "pw", "name": "Staff", "role": "viewer"},
+            json={"email": "staff@local", "password": "pw", "name": "Staff", "role": "viewer", "company_id": 1},
             headers=headers,
         )
         r = self.client.post(
@@ -402,7 +402,7 @@ class APIHighLevelTest(unittest.TestCase):
 
         self.client.post(
             "/api/auth/register",
-            json={"email": "agent@local", "password": "pw", "name": "agent", "role": "operator"},
+            json={"email": "agent@local", "password": "pw", "name": "agent", "role": "operator", "company_id": 1},
             headers=headers,
         )
         r = self.client.post(
@@ -607,7 +607,7 @@ class APIHighLevelTest(unittest.TestCase):
         self.client.post("/api/prospects", json={"company_id": 1, "region": "Maharashtra", "industry": "agri-tech", "company_name": "ScopeCo"}, headers=headers)
         body = {"prospect_id": 1, "title": "Admin attempt", "scheduled_at": "2026-11-01T10:00:00Z", "timezone": "UTC"}
 
-        # the bootstrap admin has no company, so it cannot create a meeting it could not read
+        # the bootstrap admin has no company, so it cannot create a meeting
         self.assertEqual(self.client.post("/api/meetings", json=body, headers=headers).status_code, 403)
 
         self.client.post("/api/auth/register", json={"email": "alice@local", "password": "pw", "name": "Alice", "role": "operator", "company_id": 1}, headers=headers)
@@ -617,7 +617,12 @@ class APIHighLevelTest(unittest.TestCase):
 
         created = self.client.post("/api/meetings", json=body, headers=alice)
         self.assertEqual(created.status_code, 201)
-        self.assertEqual(self.client.get(f"/api/meetings/{created.json()['id']}", headers=headers).status_code, 403)
+        # ...but as the unscoped owner it reads every meeting
+        self.assertEqual(self.client.get(f"/api/meetings/{created.json()['id']}", headers=headers).status_code, 200)
+        self.assertEqual(
+            [m["id"] for m in self.client.get("/api/meetings", headers=headers).json()],
+            [created.json()["id"]],
+        )
 
         # only the operator's meeting exists; the rejected admin create wrote nothing
         self.assertEqual(len(self.client.get("/api/meetings", headers=alice).json()), 1)
@@ -1020,9 +1025,9 @@ class APIHighLevelTest(unittest.TestCase):
         r = self.client.post("/api/proposals", json={"title": "Alpha scope", "prospect_id": 1}, headers=alice)
         self.assertEqual(r.status_code, 201)
 
-        # cross-company proposal is rejected
+        # cross-company proposal is rejected (404, like every other scoped write)
         r = self.client.post("/api/proposals", json={"title": "Beta scope", "prospect_id": 2}, headers=alice)
-        self.assertEqual(r.status_code, 400)
+        self.assertEqual(r.status_code, 404)
 
         # beta operator can also serve its own company's prospect (positive control)
         r = self.client.post(
@@ -1097,6 +1102,884 @@ class APIHighLevelTest(unittest.TestCase):
         r = self.client.get("/api/analytics/revenue", headers=headers)
         self.assertEqual(r.status_code, 200)
         self.assertTrue(len(r.json()) > 0)
+
+    # -- tenant isolation on the CRM read endpoints ------------------------- #
+
+    def _two_tenant_fixture(self):
+        """Create two companies with one prospect each and a scoped operator."""
+        headers = self.admin_headers()
+        for company_id, name in ((1, "Alpha"), (2, "Beta")):
+            self.assertEqual(
+                self.client.post(
+                    "/api/companies",
+                    json={"name": name, "region": "Maharashtra", "industry": "agri-tech"},
+                    headers=headers,
+                ).status_code,
+                201,
+            )
+            self.assertEqual(
+                self.client.post(
+                    "/api/prospects",
+                    json={
+                        "company_id": company_id,
+                        "region": "Maharashtra",
+                        "industry": "agri-tech",
+                        "company_name": name,
+                        "contact_channel": "email",
+                        "channel_permission_status": "granted",
+                        "opt_out": "false",
+                    },
+                    headers=headers,
+                ).status_code,
+                201,
+            )
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/register",
+                json={"email": "alice@local", "password": "pw", "name": "Alice", "role": "operator", "company_id": 1},
+                headers=headers,
+            ).status_code,
+            201,
+        )
+        r = self.client.post("/api/auth/login", json={"email": "alice@local", "password": "pw"})
+        self.assertEqual(r.status_code, 200)
+        return headers, {"Authorization": f"Bearer {r.json()['token']}"}
+
+    def test_tenant_scoped_companies_and_prospects(self):
+        headers, alice = self._two_tenant_fixture()
+
+        # Companies: the scoped operator sees only its own company.
+        r = self.client.get("/api/companies", headers=alice)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual([c["name"] for c in r.json()], ["Alpha"])
+        self.assertEqual(self.client.get("/api/companies/1", headers=alice).status_code, 200)
+        self.assertEqual(self.client.get("/api/companies/2", headers=alice).status_code, 404)
+        self.assertEqual(
+            self.client.put("/api/companies/2", json={"name": "Hijacked"}, headers=alice).status_code,
+            404,
+        )
+
+        # Prospects: listing and every read/returning route are tenant-scoped.
+        r = self.client.get("/api/prospects", headers=alice)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual([p["id"] for p in r.json()], [1])
+        self.assertEqual(self.client.get("/api/prospects/1", headers=alice).status_code, 200)
+        self.assertEqual(self.client.get("/api/prospects/2", headers=alice).status_code, 404)
+        self.assertEqual(self.client.put("/api/prospects/2", json={}, headers=alice).status_code, 404)
+        self.assertEqual(
+            self.client.put("/api/prospects/2", json={"notes": "x"}, headers=alice).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.post("/api/prospects/2/status", json={"lead_status": "qualified"}, headers=alice).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.post("/api/prospects/2/evidence", json={"observed_at": "2026-11-01"}, headers=alice).status_code,
+            404,
+        )
+
+        # A scoped operator cannot create a prospect under another tenant.
+        r = self.client.post(
+            "/api/prospects",
+            json={"company_id": 2, "region": "Maharashtra", "industry": "agri-tech", "company_name": "Beta"},
+            headers=alice,
+        )
+        self.assertEqual(r.status_code, 403)
+
+        # An unscoped administrator keeps the install-wide view.
+        r = self.client.get("/api/companies", headers=headers)
+        self.assertEqual([c["name"] for c in r.json()], ["Alpha", "Beta"])
+
+    def test_tenant_scoped_invoices_and_analytics(self):
+        headers, alice = self._two_tenant_fixture()
+        alpha_proposal = self.client.post(
+            "/api/proposals", json={"title": "Alpha SOW", "prospect_id": 1}, headers=headers
+        ).json()["id"]
+        beta_proposal = self.client.post(
+            "/api/proposals", json={"title": "Beta SOW", "prospect_id": 2}, headers=headers
+        ).json()["id"]
+        alpha_invoice = self.client.post(
+            "/api/invoices", json={"proposal_id": alpha_proposal, "amount": 1000, "currency": "INR"}, headers=headers
+        ).json()["id"]
+        beta_invoice = self.client.post(
+            "/api/invoices", json={"proposal_id": beta_proposal, "amount": 7000, "currency": "INR"}, headers=headers
+        ).json()["id"]
+        self.assertEqual(self.client.post(f"/api/invoices/{alpha_invoice}/verify", headers=headers).status_code, 200)
+        self.assertEqual(self.client.post(f"/api/invoices/{beta_invoice}/verify", headers=headers).status_code, 200)
+
+        r = self.client.get("/api/invoices", headers=alice)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual([i["id"] for i in r.json()], [alpha_invoice])
+        self.assertEqual(self.client.get(f"/api/invoices/{beta_invoice}", headers=alice).status_code, 404)
+        self.assertEqual(
+            self.client.get("/api/invoices", params={"proposal_id": beta_proposal}, headers=alice).json(),
+            [],
+        )
+        self.assertEqual(
+            self.client.post("/api/invoices", json={"proposal_id": beta_proposal, "amount": 1}, headers=alice).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.post(f"/api/invoices/{beta_invoice}/pay", json={"verified": False}, headers=alice).status_code,
+            404,
+        )
+        self.assertEqual(self.client.post(f"/api/invoices/{beta_invoice}/verify", headers=alice).status_code, 404)
+        self.assertEqual(
+            self.client.post(
+                "/api/invoices", json={"proposal_id": alpha_proposal, "amount": 250}, headers=alice
+            ).status_code,
+            201,
+        )
+
+        r = self.client.get("/api/analytics/pipeline", headers=alice)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["total_prospects"], 1)
+        self.assertEqual(self.client.get("/api/analytics/pipeline", headers=headers).json()["total_prospects"], 2)
+
+        r = self.client.get("/api/analytics/revenue", headers=alice)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(sum(block["booked"] for block in r.json()), 1000)
+        r = self.client.get("/api/analytics/revenue", headers=headers)
+        self.assertEqual(sum(block["booked"] for block in r.json()), 8000)
+
+    def test_pipeline_totals_are_summed_fit_scores(self):
+        """total_value is score mass: it equals the sum of the stage values."""
+        headers, alice = self._two_tenant_fixture()
+        store = self.client.app.state.store
+        store.connection.execute(
+            "UPDATE prospects SET lead_status = 'new', fit_score = 40 WHERE id = 1"
+        )
+        store.connection.execute(
+            "UPDATE prospects SET lead_status = 'qualified', fit_score = 10 WHERE id = 2"
+        )
+        store.connection.commit()
+
+        body = self.client.get("/api/analytics/pipeline", headers=headers).json()
+        self.assertEqual(body["total_value"], 50)
+        self.assertEqual(
+            sum(stage["value_by_stage"] for stage in body["stages"]), body["total_value"]
+        )
+        stages = {stage["stage"]: stage for stage in body["stages"]}
+        self.assertEqual(stages["new"]["value_by_stage"], 40)
+        self.assertEqual(stages["qualified"]["value_by_stage"], 10)
+
+        # The same invariant holds for a single tenant's view.
+        scoped = self.client.get("/api/analytics/pipeline", headers=alice).json()
+        self.assertEqual(scoped["total_value"], 40)
+        self.assertEqual(
+            sum(stage["value_by_stage"] for stage in scoped["stages"]), 40
+        )
+
+    def test_tenant_scoped_renewals(self):
+        headers, alice = self._two_tenant_fixture()
+        alpha_p1 = self.client.post(
+            "/api/proposals", json={"title": "Alpha 1", "prospect_id": 1}, headers=headers
+        ).json()["id"]
+        beta_p = self.client.post(
+            "/api/proposals", json={"title": "Beta", "prospect_id": 2}, headers=headers
+        ).json()["id"]
+        alpha_p2 = self.client.post(
+            "/api/proposals", json={"title": "Alpha 2", "prospect_id": 1}, headers=headers
+        ).json()["id"]
+
+        def invoice_for(proposal_id: int) -> int:
+            return self.client.post(
+                "/api/invoices",
+                json={"proposal_id": proposal_id, "amount": 100, "currency": "INR"},
+                headers=headers,
+            ).json()["id"]
+
+        alpha_invoice, beta_invoice, alpha2_invoice = (
+            invoice_for(alpha_p1),
+            invoice_for(beta_p),
+            invoice_for(alpha_p2),
+        )
+
+        def renewal_for(proposal_id: int, invoice_id: int) -> int:
+            r = self.client.post(
+                "/api/renewals",
+                json={
+                    "proposal_id": proposal_id,
+                    "invoice_id": invoice_id,
+                    "expected_value": 500,
+                    "currency": "INR",
+                    "renewal_due": "2027-01-01",
+                },
+                headers=headers,
+            )
+            self.assertEqual(r.status_code, 201)
+            return r.json()["id"]
+
+        alpha_renewal = renewal_for(alpha_p1, alpha_invoice)
+        beta_renewal = renewal_for(beta_p, beta_invoice)
+        alpha2_renewal = renewal_for(alpha_p2, alpha2_invoice)
+
+        # proposal_id filters renewals by proposal; it must not be read as a
+        # company_id (alpha_p2's id matches no company).
+        r = self.client.get("/api/renewals", params={"proposal_id": alpha_p2}, headers=headers)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual([x["id"] for x in r.json()], [alpha2_renewal])
+
+        # A company only ever sees its own renewals.
+        r = self.client.get("/api/renewals", headers=alice)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual([x["id"] for x in r.json()], [alpha_renewal, alpha2_renewal])
+        r = self.client.get("/api/renewals", params={"proposal_id": beta_p}, headers=alice)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json(), [])
+        self.assertEqual(self.client.get(f"/api/renewals/{beta_renewal}", headers=alice).status_code, 404)
+        self.assertEqual(self.client.get(f"/api/renewals/{alpha_renewal}", headers=alice).status_code, 200)
+        self.assertEqual(len(self.client.get("/api/renewals", headers=headers).json()), 3)
+
+        # Writes: another tenant's proposal or invoice is not attachable.
+        payload = {
+            "proposal_id": beta_p,
+            "invoice_id": beta_invoice,
+            "expected_value": 1,
+            "currency": "INR",
+            "renewal_due": "2027-01-01",
+        }
+        self.assertEqual(self.client.post("/api/renewals", json=payload, headers=alice).status_code, 404)
+        mixed = dict(payload, proposal_id=alpha_p1)
+        self.assertEqual(self.client.post("/api/renewals", json=mixed, headers=alice).status_code, 404)
+        own = dict(payload, proposal_id=alpha_p1, invoice_id=alpha_invoice)
+        self.assertEqual(self.client.post("/api/renewals", json=own, headers=alice).status_code, 201)
+
+    def test_tenant_scoped_orders_and_payments(self):
+        headers, alice = self._two_tenant_fixture()
+        package_id = self.client.post(
+            "/api/service-packages",
+            json={"name": "Site Build", "description": "Site", "price_amount": 999},
+            headers=headers,
+        ).json()["id"]
+
+        r = self.client.post("/api/prospects/1/orders", json={"package_id": package_id}, headers=alice)
+        self.assertEqual(r.status_code, 201)
+        alpha_order = r.json()["id"]
+        beta_order = self.client.post(
+            "/api/prospects/2/orders", json={"package_id": package_id}, headers=headers
+        ).json()["id"]
+
+        # Orders: no cross-tenant reads or writes on the prospect route.
+        self.assertEqual(
+            self.client.get("/api/prospects/2/orders", headers=alice).status_code, 404
+        )
+        self.assertEqual(
+            self.client.post("/api/prospects/2/orders", json={"package_id": package_id}, headers=alice).status_code,
+            404,
+        )
+        r = self.client.get("/api/prospects/1/orders", headers=alice)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual([o["id"] for o in r.json()], [alpha_order])
+
+        # Payments: the order must belong to the caller's company.
+        self.assertEqual(self.client.get(f"/api/orders/{beta_order}/payments", headers=alice).status_code, 404)
+        self.assertEqual(
+            self.client.post(
+                f"/api/orders/{beta_order}/payments", json={"payment_link": "https://pay.example"}, headers=alice
+            ).status_code,
+            404,
+        )
+        self.assertEqual(self.client.get(f"/api/orders/{alpha_order}/payments", headers=alice).status_code, 200)
+        r = self.client.post(
+            f"/api/orders/{alpha_order}/payments", json={"payment_link": "https://pay.example"}, headers=alice
+        )
+        self.assertEqual(r.status_code, 201)
+        self.assertEqual(len(self.client.get(f"/api/orders/{beta_order}/payments", headers=headers).json()), 0)
+
+    def test_tenant_scoped_outreach_drafts(self):
+        headers, alice = self._two_tenant_fixture()
+        r = self.client.post(
+            "/api/outreach-drafts/1", json={"content": "hello", "channel": "email"}, headers=alice
+        )
+        self.assertEqual(r.status_code, 201)
+        alpha_draft = r.json()["id"]
+
+        # Another tenant's prospect is not a valid draft target.
+        self.assertEqual(
+            self.client.post(
+                "/api/outreach-drafts/2", json={"content": "beta", "channel": "email"}, headers=alice
+            ).status_code,
+            404,
+        )
+        beta_draft = self.client.post(
+            "/api/outreach-drafts/2", json={"content": "beta", "channel": "email"}, headers=headers
+        ).json()["id"]
+
+        r = self.client.get("/api/outreach-drafts", headers=alice)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual([d["id"] for d in r.json()], [alpha_draft])
+        self.assertEqual(
+            self.client.get(f"/api/outreach-drafts/{beta_draft}", headers=alice).status_code, 404
+        )
+        self.assertEqual(
+            self.client.post(f"/api/outreach-drafts/{beta_draft}/approve", headers=alice).status_code,
+            404,
+        )
+
+        r = self.client.post(f"/api/outreach-drafts/{alpha_draft}/approve", headers=alice)
+        self.assertEqual(r.status_code, 200)
+        self.assertFalse(r.json()["send_performed"])
+        self.assertEqual(len(self.client.get("/api/outreach-drafts", headers=headers).json()), 2)
+
+    def test_update_prospect_persists_fields(self):
+        headers, alice = self._two_tenant_fixture()
+        r = self.client.put(
+            "/api/prospects/1",
+            json={
+                "notes": "called back",
+                "contact_name": "Ravi",
+                "next_action": "send deck",
+                "fit_confidence": 0.75,
+            },
+            headers=alice,
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["notes"], "called back")
+        self.assertEqual(r.json()["contact_name"], "Ravi")
+        self.assertEqual(r.json()["next_action"], "send deck")
+
+        r = self.client.get("/api/prospects/1", headers=alice)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["notes"], "called back")
+        self.assertEqual(r.json()["contact_name"], "Ravi")
+
+        # A single-field edit goes through the same statement.
+        r = self.client.put("/api/prospects/1", json={"notes": "second call"}, headers=alice)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["notes"], "second call")
+
+    def test_tenant_scoped_client_requirements(self):
+        headers, alice = self._two_tenant_fixture()
+
+        def requirements_for(prospect_id: int) -> dict:
+            return {
+                "prospect_id": prospect_id,
+                "document_version": 1,
+                "business_problem": {"client_statement": "no visibility", "current_workflow": ["manual lists"]},
+                "scope": {"included": ["lead find"], "excluded": []},
+                "data_handling": {
+                    "hosting_mode": "CLIENT_LOCAL",
+                    "data_categories": ["names"],
+                    "external_processors": [],
+                    "retention": "30 days",
+                    "export_and_deletion": "CSV",
+                    "health_data_in_scope": False,
+                },
+            }
+
+        r = self.client.post("/api/client-requirements", json=requirements_for(1), headers=alice)
+        self.assertEqual(r.status_code, 201, r.text)
+        alpha_id = r.json()["id"]
+
+        # Another tenant's prospect is not a valid document target.
+        self.assertEqual(
+            self.client.post("/api/client-requirements", json=requirements_for(2), headers=alice).status_code,
+            404,
+        )
+        beta_id = self.client.post(
+            "/api/client-requirements", json=requirements_for(2), headers=headers
+        ).json()["id"]
+
+        r = self.client.get("/api/client-requirements", headers=alice)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual([d["id"] for d in r.json()], [alpha_id])
+        self.assertEqual(
+            self.client.get("/api/client-requirements", params={"prospect_id": 2}, headers=alice).json(),
+            [],
+        )
+        self.assertEqual(
+            self.client.get(f"/api/client-requirements/{beta_id}", headers=alice).status_code, 404
+        )
+        self.assertEqual(
+            self.client.patch(
+                f"/api/client-requirements/{beta_id}", json={"status": "NEEDS_CLARIFICATION"}, headers=alice
+            ).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.post(f"/api/client-requirements/{beta_id}/approve", headers=alice).status_code,
+            404,
+        )
+
+        r = self.client.patch(
+            f"/api/client-requirements/{alpha_id}", json={"status": "NEEDS_CLARIFICATION"}, headers=alice
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["status"], "NEEDS_CLARIFICATION")
+        r = self.client.post(f"/api/client-requirements/{alpha_id}/approve", headers=alice)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["status"], "APPROVED")
+        self.assertEqual(len(self.client.get("/api/client-requirements", headers=headers).json()), 2)
+
+    def test_unscoped_admin_scope_consistency(self):
+        headers, alice = self._two_tenant_fixture()
+
+        # Audit events are install-wide, so only the unscoped owner reads them.
+        self.assertEqual(self.client.get("/api/audit-events", headers=alice).status_code, 403)
+        r = self.client.get("/api/audit-events", headers=headers)
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(len(r.json()) > 0)
+
+        # Import can create companies, so it is owner-only too.
+        csv_text = ",".join(REQUIRED_COLUMNS) + "\n"
+        files = {"file": ("leads.csv", csv_text, "text/csv")}
+        self.assertEqual(
+            self.client.post("/api/leads/import", files=files, headers=alice).status_code, 403
+        )
+        r = self.client.post("/api/leads/import", files=files, headers=headers)
+        self.assertEqual(r.status_code, 200, r.text)
+
+        # Creating a company creates a tenant.
+        company = {"name": "Gamma", "region": "Maharashtra", "industry": "agri-tech"}
+        self.assertEqual(self.client.post("/api/companies", json=company, headers=alice).status_code, 403)
+        self.assertEqual(self.client.post("/api/companies", json=company, headers=headers).status_code, 201)
+
+        # Proposals: the admin owns the install, the operator owns company 1.
+        alpha_p = self.client.post(
+            "/api/proposals", json={"title": "Alpha", "prospect_id": 1}, headers=headers
+        ).json()["id"]
+        beta_p = self.client.post(
+            "/api/proposals", json={"title": "Beta", "prospect_id": 2}, headers=headers
+        ).json()["id"]
+        r = self.client.get("/api/proposals", headers=alice)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual([p["id"] for p in r.json()], [alpha_p])
+        self.assertEqual(self.client.get(f"/api/proposals/{beta_p}", headers=alice).status_code, 404)
+        self.assertEqual(
+            self.client.patch(f"/api/proposals/{beta_p}", json={"title": "Hijack"}, headers=alice).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.post(f"/api/proposals/{beta_p}/approve", headers=alice).status_code, 404
+        )
+        r = self.client.get("/api/proposals", headers=headers)
+        self.assertEqual(sorted(p["id"] for p in r.json()), sorted([alpha_p, beta_p]))
+        self.assertEqual(self.client.get(f"/api/proposals/{beta_p}", headers=headers).status_code, 200)
+        # A scoped operator can still create for its own prospect, not another.
+        self.assertEqual(
+            self.client.post(
+                "/api/proposals", json={"title": "Own", "prospect_id": 1}, headers=alice
+            ).status_code,
+            201,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/proposals", json={"title": "Foreign", "prospect_id": 2}, headers=alice
+            ).status_code,
+            404,
+        )
+
+        # Meetings: the admin reads all of them, other tenants still 404.
+        meeting = self.client.post(
+            "/api/meetings",
+            json={"prospect_id": 1, "title": "Intro", "scheduled_at": "2026-11-01T10:00:00Z", "timezone": "UTC"},
+            headers=alice,
+        )
+        self.assertEqual(meeting.status_code, 201)
+        meeting_id = meeting.json()["id"]
+        self.assertEqual(self.client.get(f"/api/meetings/{meeting_id}", headers=headers).status_code, 200)
+        self.assertEqual(
+            [m["id"] for m in self.client.get("/api/meetings", headers=headers).json()],
+            [meeting_id],
+        )
+        self.client.post(
+            "/api/auth/register",
+            json={"email": "bob@local", "password": "pw", "name": "Bob", "role": "operator", "company_id": 2},
+            headers=headers,
+        )
+        r = self.client.post("/api/auth/login", json={"email": "bob@local", "password": "pw"})
+        bob = {"Authorization": f"Bearer {r.json()['token']}"}
+        self.assertEqual(self.client.get(f"/api/meetings/{meeting_id}", headers=bob).status_code, 404)
+
+    def test_portal_rejects_company_less_non_admin(self):
+        headers, alice = self._two_tenant_fixture()
+        # A viewer with no company is not an owner: it must not name a client.
+        self.client.post(
+            "/api/auth/register",
+            json={"email": "guest@local", "password": "pw", "name": "Guest", "role": "viewer"},
+            headers=headers,
+        )
+        r = self.client.post("/api/auth/login", json={"email": "guest@local", "password": "pw"})
+        guest = {"Authorization": f"Bearer {r.json()['token']}"}
+        for path in (
+            "/api/portal/prospects",
+            "/api/portal/proposals",
+            "/api/portal/invoices",
+            "/api/portal/requirements",
+            "/api/portal/outages",
+        ):
+            self.assertEqual(
+                self.client.get(path, params={"client_id": 2}, headers=guest).status_code, 403, path
+            )
+        # The unscoped owner may still name a client explicitly...
+        self.assertEqual(
+            self.client.get("/api/portal/prospects", params={"client_id": 2}, headers=headers).status_code,
+            200,
+        )
+        # ...and a company-assigned operator stays confined to its own company.
+        self.assertEqual(
+            self.client.get("/api/portal/prospects", params={"client_id": 2}, headers=alice).status_code,
+            400,
+        )
+
+    def test_register_cannot_grant_a_foreign_scope(self):
+        headers, _alice = self._two_tenant_fixture()
+        self.client.post(
+            "/api/auth/register",
+            json={"email": "admin1@local", "password": "pw", "name": "Admin One", "role": "admin", "company_id": 1},
+            headers=headers,
+        )
+        r = self.client.post("/api/auth/login", json={"email": "admin1@local", "password": "pw"})
+        scoped_admin = {"Authorization": f"Bearer {r.json()['token']}"}
+
+        def provision(body):
+            return self.client.post("/api/auth/register", json=body, headers=scoped_admin)
+
+        # A company-scoped admin cannot provision into another company...
+        self.assertEqual(
+            provision(
+                {"email": "x1@local", "password": "pw", "name": "X", "role": "viewer", "company_id": 2}
+            ).status_code,
+            403,
+        )
+        # ...nor create a company-less (install-wide) user.
+        self.assertEqual(
+            provision({"email": "x2@local", "password": "pw", "name": "X", "role": "viewer"}).status_code,
+            403,
+        )
+        # Its own company is allowed.
+        self.assertEqual(
+            provision(
+                {"email": "x3@local", "password": "pw", "name": "X", "role": "operator", "company_id": 1}
+            ).status_code,
+            201,
+        )
+        # A company id that does not exist is rejected, not stored.
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/register",
+                json={"email": "x4@local", "password": "pw", "name": "X", "role": "viewer", "company_id": 999},
+                headers=headers,
+            ).status_code,
+            400,
+        )
+
+    def test_tenant_scoped_support_tickets(self):
+        headers, alice = self._two_tenant_fixture()
+        ticket = {"subject": "help", "body": "world", "priority": "low", "channel": "email"}
+        r = self.client.post("/api/support-tickets", json=ticket, headers=alice)
+        self.assertEqual(r.status_code, 201, r.text)
+        alpha_ticket = r.json()["id"]
+        beta_ticket = self.client.post(
+            "/api/support-tickets", json=dict(ticket, subject="other"), headers=headers
+        ).json()["id"]
+
+        r = self.client.get("/api/support-tickets", headers=alice)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual([t["id"] for t in r.json()], [alpha_ticket])
+        self.assertEqual(
+            self.client.get(f"/api/support-tickets/{beta_ticket}", headers=alice).status_code, 404
+        )
+        self.assertEqual(
+            self.client.patch(
+                f"/api/support-tickets/{beta_ticket}", json={"status": "resolved"}, headers=alice
+            ).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.patch(
+                f"/api/support-tickets/{alpha_ticket}", json={"status": "resolved"}, headers=alice
+            ).status_code,
+            200,
+        )
+        self.assertEqual(len(self.client.get("/api/support-tickets", headers=headers).json()), 2)
+
+    def test_support_ticket_writes_require_operator(self):
+        """A viewer reads its company's tickets but cannot open or change them."""
+        headers, alice = self._two_tenant_fixture()
+        ticket = {"subject": "help", "body": "world", "priority": "low", "channel": "email"}
+        ticket_id = self.client.post("/api/support-tickets", json=ticket, headers=alice).json()["id"]
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/register",
+                json={"email": "vic@local", "password": "pw", "name": "Vic", "role": "viewer", "company_id": 1},
+                headers=headers,
+            ).status_code,
+            201,
+        )
+        r = self.client.post("/api/auth/login", json={"email": "vic@local", "password": "pw"})
+        viewer = {"Authorization": f"Bearer {r.json()['token']}"}
+
+        # Reading stays available to the viewer...
+        self.assertEqual(self.client.get("/api/support-tickets", headers=viewer).status_code, 200)
+        self.assertEqual(
+            self.client.get(f"/api/support-tickets/{ticket_id}", headers=viewer).status_code, 200
+        )
+        # ...opening and updating do not, and a refused write changes nothing.
+        self.assertEqual(
+            self.client.post("/api/support-tickets", json=ticket, headers=viewer).status_code, 403
+        )
+        self.assertEqual(
+            self.client.patch(
+                f"/api/support-tickets/{ticket_id}", json={"status": "resolved"}, headers=viewer
+            ).status_code,
+            403,
+        )
+        r = self.client.get(f"/api/support-tickets/{ticket_id}", headers=alice)
+        self.assertEqual(r.json()["status"], "open")
+
+        # The company operator keeps the write path.
+        self.assertEqual(
+            self.client.patch(
+                f"/api/support-tickets/{ticket_id}", json={"status": "resolved"}, headers=alice
+            ).status_code,
+            200,
+        )
+
+    def test_support_ticket_patch_validates_payload(self):
+        """The patch body is typed: unknown statuses and fields never reach the store."""
+        headers, alice = self._two_tenant_fixture()
+        ticket = {"subject": "help", "body": "world", "priority": "low", "channel": "email"}
+        ticket_id = self.client.post("/api/support-tickets", json=ticket, headers=alice).json()["id"]
+        path = f"/api/support-tickets/{ticket_id}"
+
+        # A status outside the lifecycle is rejected, and nothing is written.
+        r = self.client.patch(path, json={"status": "solved"}, headers=alice)
+        self.assertEqual(r.status_code, 422, r.text)
+        self.assertEqual(self.client.get(path, headers=alice).json()["status"], "open")
+        # A field the schema does not know is rejected instead of silently dropped.
+        self.assertEqual(
+            self.client.patch(path, json={"assignee": "Bob"}, headers=alice).status_code, 422
+        )
+        # An empty patch is still the API's own 400, naming the fields it accepts.
+        r = self.client.patch(path, json={}, headers=alice)
+        self.assertEqual(r.status_code, 400, r.text)
+        self.assertEqual(r.json()["detail"]["code"], "invalid_payload")
+
+        # Every accepted status round-trips, and owner updates still work.
+        for status in ("assigned", "resolved", "closed", "open"):
+            r = self.client.patch(path, json={"status": status}, headers=alice)
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(r.json()["status"], status)
+        r = self.client.patch(path, json={"owner": "Alice"}, headers=alice)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["owner"], "Alice")
+
+    def test_support_ticket_create_validates_priority(self):
+        """A priority outside the table's CHECK set is a 422, not a SQLite 500."""
+        headers, alice = self._two_tenant_fixture()
+        ticket = {"subject": "help", "body": "world", "priority": "low", "channel": "email"}
+
+        r = self.client.post(
+            "/api/support-tickets", json=dict(ticket, priority="bogus"), headers=alice
+        )
+        self.assertEqual(r.status_code, 422, r.text)
+
+        # Nothing from the refused request was stored.
+        self.assertEqual(self.client.get("/api/support-tickets", headers=alice).json(), [])
+
+        # Every priority the database allows is accepted, and channel stays free text.
+        for priority in ("low", "medium", "high", "urgent"):
+            r = self.client.post(
+                "/api/support-tickets", json=dict(ticket, priority=priority), headers=alice
+            )
+            self.assertEqual(r.status_code, 201, r.text)
+            self.assertEqual(r.json()["priority"], priority)
+        r = self.client.post(
+            "/api/support-tickets", json=dict(ticket, channel="whatsapp"), headers=alice
+        )
+        self.assertEqual(r.status_code, 201, r.text)
+        self.assertEqual(len(self.client.get("/api/support-tickets", headers=alice).json()), 5)
+
+    def test_support_ticket_list_rejects_unknown_status(self):
+        """A misspelt status filter is a 422, not a silently empty list."""
+        headers, alice = self._two_tenant_fixture()
+        ticket = {"subject": "help", "body": "world", "priority": "low", "channel": "email"}
+        ticket_id = self.client.post("/api/support-tickets", json=ticket, headers=alice).json()["id"]
+
+        r = self.client.get("/api/support-tickets", params={"status": "solved"}, headers=alice)
+        self.assertEqual(r.status_code, 422, r.text)
+
+        # A real status filters, and no filter still returns every ticket.
+        r = self.client.get("/api/support-tickets", params={"status": "resolved"}, headers=alice)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json(), [])
+        self.assertEqual(
+            self.client.patch(
+                f"/api/support-tickets/{ticket_id}", json={"status": "resolved"}, headers=alice
+            ).status_code,
+            200,
+        )
+        r = self.client.get("/api/support-tickets", params={"status": "resolved"}, headers=alice)
+        self.assertEqual([t["id"] for t in r.json()], [ticket_id])
+        self.assertEqual(len(self.client.get("/api/support-tickets", headers=alice).json()), 1)
+
+    def test_requirements_writes_require_operator(self):
+        """Authoring a requirements document is an operator action, not a viewer one."""
+        headers, alice = self._two_tenant_fixture()
+        body = {
+            "prospect_id": 1,
+            "document_version": 1,
+            "business_problem": {
+                "client_statement": "no visibility",
+                "current_workflow": ["manual lists"],
+            },
+            "scope": {"included": ["lead find"], "excluded": []},
+            "data_handling": {
+                "hosting_mode": "CLIENT_LOCAL",
+                "data_categories": ["names"],
+                "external_processors": [],
+                "retention": "30 days",
+                "export_and_deletion": "CSV",
+                "health_data_in_scope": False,
+            },
+        }
+        r = self.client.post("/api/client-requirements", json=body, headers=alice)
+        self.assertEqual(r.status_code, 201, r.text)
+        requirement_id = r.json()["id"]
+
+        self.client.post(
+            "/api/auth/register",
+            json={"email": "vic2@local", "password": "pw", "name": "Vic", "role": "viewer", "company_id": 1},
+            headers=headers,
+        )
+        r = self.client.post("/api/auth/login", json={"email": "vic2@local", "password": "pw"})
+        viewer = {"Authorization": f"Bearer {r.json()['token']}"}
+
+        self.assertEqual(
+            self.client.post("/api/client-requirements", json=body, headers=viewer).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.patch(
+                f"/api/client-requirements/{requirement_id}",
+                json={"status": "NEEDS_CLARIFICATION"},
+                headers=viewer,
+            ).status_code,
+            403,
+        )
+        # The refused patch changed nothing, and reads stay open to the viewer.
+        r = self.client.get(f"/api/client-requirements/{requirement_id}", headers=viewer)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["status"], "DRAFT")
+        r = self.client.patch(
+            f"/api/client-requirements/{requirement_id}",
+            json={"status": "NEEDS_CLARIFICATION"},
+            headers=alice,
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["status"], "NEEDS_CLARIFICATION")
+
+    def test_renewal_writes_require_operator(self):
+        """Creating a renewal is an operator action, not a viewer one."""
+        headers, alice = self._two_tenant_fixture()
+        proposal_id = self.client.post(
+            "/api/proposals", json={"title": "SOW", "prospect_id": 1}, headers=headers
+        ).json()["id"]
+        invoice_id = self.client.post(
+            "/api/invoices",
+            json={"proposal_id": proposal_id, "amount": 100, "currency": "INR"},
+            headers=headers,
+        ).json()["id"]
+        payload = {
+            "proposal_id": proposal_id,
+            "invoice_id": invoice_id,
+            "expected_value": 100,
+            "currency": "INR",
+            "renewal_due": "2027-01-01",
+        }
+        self.client.post(
+            "/api/auth/register",
+            json={"email": "vic3@local", "password": "pw", "name": "Vic", "role": "viewer", "company_id": 1},
+            headers=headers,
+        )
+        r = self.client.post("/api/auth/login", json={"email": "vic3@local", "password": "pw"})
+        viewer = {"Authorization": f"Bearer {r.json()['token']}"}
+
+        self.assertEqual(
+            self.client.post("/api/renewals", json=payload, headers=viewer).status_code, 403
+        )
+        self.assertEqual(self.client.get("/api/renewals", headers=alice).json(), [])
+        self.assertEqual(self.client.get("/api/renewals", headers=viewer).status_code, 200)
+        r = self.client.post("/api/renewals", json=payload, headers=alice)
+        self.assertEqual(r.status_code, 201, r.text)
+
+    def test_support_ticket_company_id_migration(self):
+        """A pre-tenant database gains company_id; legacy tickets stay owner-only."""
+        path = os.path.join(self.tmp.name, "legacy_support.sqlite3")
+        conn = sqlite3.connect(path)
+        conn.execute(
+            """CREATE TABLE support_tickets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                subject TEXT NOT NULL,
+                body TEXT NOT NULL,
+                priority TEXT NOT NULL,
+                channel TEXT NOT NULL DEFAULT 'email',
+                status TEXT NOT NULL DEFAULT 'open',
+                owner TEXT,
+                created_by TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                resolved_at TEXT
+            )"""
+        )
+        conn.execute(
+            "INSERT INTO support_tickets (subject, body, priority, created_at, updated_at) "
+            "VALUES ('legacy', 'body', 'low', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+        )
+        conn.commit()
+        conn.close()
+
+        store = MediaHouseStore(path)
+        try:
+            columns = {
+                row["name"] for row in store.connection.execute("PRAGMA table_info(support_tickets)")
+            }
+            self.assertIn("company_id", columns)
+            company = store.create_company(name="Alpha", region="Maharashtra", industry="agri-tech")
+            company_id = company["id"]
+            # The legacy row has no attribution: the owner sees it, a company does not.
+            self.assertEqual([t["subject"] for t in store.list_support_tickets()], ["legacy"])
+            self.assertEqual(store.list_support_tickets(company_id=company_id), [])
+            self.assertEqual(store.list_support_tickets(status="open", company_id=company_id), [])
+
+            store.create_support_ticket(
+                "new", "body", "low", "email", created_by="Alice", company_id=company_id
+            )
+            self.assertEqual(
+                [t["subject"] for t in store.list_support_tickets(company_id=company_id)], ["new"]
+            )
+            self.assertEqual(len(store.list_support_tickets()), 2)
+        finally:
+            store.close()
+
+    def test_scopeless_non_admin_reads_are_rejected(self):
+        headers = self.admin_headers()
+        self.client.post("/api/companies", json={"name": "Alpha", "region": "Maharashtra", "industry": "agri-tech"}, headers=headers)
+        self.client.post(
+            "/api/prospects",
+            json={"company_id": 1, "region": "Maharashtra", "industry": "agri-tech", "company_name": "Alpha"},
+            headers=headers,
+        )
+        self.client.post(
+            "/api/auth/register",
+            json={"email": "scopeless@local", "password": "pw", "name": "Scopeless", "role": "viewer"},
+            headers=headers,
+        )
+        r = self.client.post("/api/auth/login", json={"email": "scopeless@local", "password": "pw"})
+        self.assertEqual(r.status_code, 200)
+        scopeless = {"Authorization": f"Bearer {r.json()['token']}"}
+
+        for path in (
+            "/api/companies",
+            "/api/prospects",
+            "/api/invoices",
+            "/api/analytics/pipeline",
+            "/api/analytics/revenue",
+        ):
+            self.assertEqual(self.client.get(path, headers=scopeless).status_code, 403, path)
 
     def test_support_tickets_and_renewals(self):
         headers = self.admin_headers()

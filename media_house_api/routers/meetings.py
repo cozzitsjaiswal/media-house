@@ -12,11 +12,17 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends
 
-from media_house.errors import NotFoundError
 from media_house.store import MediaHouseStore
 
-from ..deps import get_store, operator_only, viewer_or_above
-from ..exceptions import bad_request, forbidden, not_found
+from ..deps import (
+    company_scope,
+    get_store,
+    operator_only,
+    prospect_or_404,
+    scoped_get_or_404,
+    viewer_or_above,
+)
+from ..exceptions import bad_request, forbidden
 
 router = APIRouter()
 
@@ -57,11 +63,11 @@ def create_meeting(
     current: dict = Depends(operator_only()),
     store: MediaHouseStore = Depends(get_store),
 ) -> dict:
-    company_id = current.get("company_id")
+    company_id = company_scope(current)
     if company_id is None:
         raise forbidden("cross_tenant_scope", "creating a meeting requires a company scope")
     fields = _validated_create(payload)
-    _prospect_or_404(fields["prospect_id"], store, company_id)
+    prospect_or_404(fields["prospect_id"], current, store)
     created_by = current.get("name") or current.get("email") or "unknown"
     return store.create_meeting(
         company_id=company_id,
@@ -76,11 +82,9 @@ def list_meetings(
     current: dict = Depends(viewer_or_above()),
     store: MediaHouseStore = Depends(get_store),
 ) -> list[dict]:
-    company_id = current.get("company_id")
-    if company_id is None:
-        raise forbidden("cross_tenant_scope", "meetings require a company scope")
+    company_id = company_scope(current)
     if prospect_id is not None:
-        _prospect_or_404(prospect_id, store, company_id)
+        prospect_or_404(prospect_id, current, store)
     return store.list_meetings(company_id=company_id, prospect_id=prospect_id)
 
 
@@ -113,7 +117,7 @@ def cancel_meeting(
     store: MediaHouseStore = Depends(get_store),
 ) -> dict:
     _meeting_for_company(meeting_id, current, store)
-    return store.cancel_meeting(meeting_id, company_id=current.get("company_id"))
+    return store.cancel_meeting(meeting_id, company_id=company_scope(current))
 
 
 @router.post("/meetings/{meeting_id}/complete")
@@ -123,7 +127,7 @@ def complete_meeting(
     store: MediaHouseStore = Depends(get_store),
 ) -> dict:
     _meeting_for_company(meeting_id, current, store)
-    return store.complete_meeting(meeting_id, company_id=current.get("company_id"))
+    return store.complete_meeting(meeting_id, company_id=company_scope(current))
 
 
 @router.post("/meetings/{meeting_id}/no-show")
@@ -133,37 +137,17 @@ def no_show_meeting(
     store: MediaHouseStore = Depends(get_store),
 ) -> dict:
     _meeting_for_company(meeting_id, current, store)
-    return store.no_show_meeting(meeting_id, company_id=current.get("company_id"))
+    return store.no_show_meeting(meeting_id, company_id=company_scope(current))
 
 
 def _meeting_for_company(meeting_id: int, current: dict, store: MediaHouseStore) -> dict:
     """Return the meeting only when the caller's company owns it.
 
     Ownership is the meeting's own ``company_id``, which survives deletion of
-    the prospect. Rows with no attributable company (legacy data) are never
-    guessed into a tenant and stay invisible.
+    the prospect. An unscoped administrator owns the install and sees every
+    meeting.
     """
-    company_id = current.get("company_id")
-    if company_id is None:
-        raise forbidden("cross_tenant_scope", "meeting access requires a company scope")
-    try:
-        meeting = store.get_meeting(meeting_id)
-    except NotFoundError:
-        raise not_found("meeting_not_found", "meeting not found") from None
-    if meeting.get("company_id") is None or meeting["company_id"] != company_id:
-        raise not_found("meeting_not_found", "meeting not found")
-    return meeting
-
-
-def _prospect_or_404(prospect_id: int | None, store: MediaHouseStore, company_id: int | None = None) -> dict:
-    """Return the prospect; 404 when it is missing or owned by another company."""
-    try:
-        prospect = store.get_prospect(prospect_id)
-    except NotFoundError:
-        raise not_found("meeting_not_found", "prospect not found") from None
-    if company_id is not None and prospect.get("company_id") != company_id:
-        raise not_found("meeting_not_found", "prospect not found")
-    return prospect
+    return scoped_get_or_404(store.get_meeting, meeting_id, current, code="meeting_not_found", message="meeting not found")
 
 
 def _clean_title(value: object) -> str:

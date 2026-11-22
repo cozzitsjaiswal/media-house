@@ -460,12 +460,25 @@ class PortalOutageOut(BaseModel):
 
 
 class PipelineStageOut(BaseModel):
+    """One lead-status stage of the pipeline.
+
+    ``value_by_stage`` is the sum of ``fit_score`` for the stage's prospects: a
+    0-100 lead-quality score mass, not a currency amount.
+    """
+
     stage: str
     count: int
     value_by_stage: int
 
 
 class PipelineOut(BaseModel):
+    """Pipeline aggregates for one tenant.
+
+    ``total_value`` is the same score mass as ``value_by_stage``, summed across
+    every stage, so ``total_value == sum(stage.value_by_stage)``. It is a
+    ``fit_score`` total, never money; booked money is ``/analytics/revenue``.
+    """
+
     stages: list[PipelineStageOut]
     total_prospects: int
     total_active: int
@@ -493,11 +506,36 @@ class AnalyticsOut(BaseModel):
 # --------------------------------------------------------------------------- #
 
 
+# Mirrors the support_tickets.status CHECK constraint.
+SupportTicketStatus = Literal["open", "assigned", "resolved", "closed"]
+
+
 class SupportTicketCreate(BaseModel):
+    """A new support ticket.
+
+    ``priority`` mirrors the support_tickets CHECK constraint, so a value the
+    database would reject is a 422 at the edge instead of a 500. ``channel``
+    carries no constraint in the schema and stays free text.
+    """
+
     subject: str
     body: str
-    priority: str
+    priority: Literal["low", "medium", "high", "urgent"]
     channel: str
+
+
+class SupportTicketUpdate(BaseModel):
+    """A support-ticket write: at least one field, each from its known set.
+
+    ``status`` mirrors the support_tickets CHECK constraint, so a value the
+    database would reject is refused at the edge with a 422 instead.
+    """
+
+    status: SupportTicketStatus | None = None
+    owner: str | None = None
+    resolved_at: str | None = None
+
+    model_config = ConfigDict(extra="forbid")
 
 
 class SupportTicketOut(BaseModel):

@@ -9,8 +9,16 @@ from media_house.timeutil import parse_utc_timestamp
 from media_house_api.security import now_iso
 
 from ..config import Settings
-from ..deps import get_auth, get_current_user, get_store, operator_only, viewer_or_above
-from ..exceptions import bad_request, not_found
+from ..deps import (
+    company_scope,
+    get_auth,
+    get_current_user,
+    get_store,
+    operator_only,
+    prospect_or_404,
+    viewer_or_above,
+)
+from ..exceptions import bad_request, forbidden
 from ..models.schemas import LeadStatusUpdate, ProspectCreate, ProspectOut, ProspectUpdate
 
 router = APIRouter()
@@ -51,24 +59,21 @@ def _enrich(prospects: list[dict], store: MediaHouseStore) -> list[dict]:
 @router.get("/prospects", response_model=list[ProspectOut])
 def list_prospects(
     status: str | None = None,
-    _: dict = Depends(viewer_or_above()),
+    current: dict = Depends(viewer_or_above()),
     store: MediaHouseStore = Depends(get_store),
 ) -> list[dict]:
-    if status:
-        prospects = store.list_prospects(lead_status=status)
-    else:
-        prospects = store.list_prospects()
+    scope = company_scope(current)
+    prospects = store.list_prospects(lead_status=status, company_id=scope)
     return _enrich(prospects, store)
 
 
 @router.get("/prospects/{prospect_id}", response_model=ProspectOut)
 def get_prospect(
     prospect_id: int,
-    _: dict = Depends(viewer_or_above()),
+    current: dict = Depends(viewer_or_above()),
     store: MediaHouseStore = Depends(get_store),
 ) -> dict:
-    prospect = store.get_prospect(prospect_id)
-    return _enrich([prospect], store)[0]
+    return _enrich([prospect_or_404(prospect_id, current, store)], store)[0]
 
 
 def _to_parsed_lead(payload: ProspectCreate) -> ParsedLead:
@@ -102,6 +107,9 @@ def create_prospect(
     current: dict = Depends(operator_only()),
     store: MediaHouseStore = Depends(get_store),
 ) -> dict:
+    scope = company_scope(current)
+    if scope is not None and payload.company_id != scope:
+        raise forbidden("cross_tenant_scope", "a prospect can only be created for your own company")
     lead = _to_parsed_lead(payload)
     prospect = store.create_prospect(
         lead=lead,
@@ -117,6 +125,7 @@ def update_prospect(
     current: dict = Depends(operator_only()),
     store: MediaHouseStore = Depends(get_store),
 ) -> dict:
+    existing = prospect_or_404(prospect_id, current, store)
     updates = {}
     if payload.verified_status is not None:
         updates["verified_status"] = payload.verified_status
@@ -145,7 +154,7 @@ def update_prospect(
     if payload.notes is not None:
         updates["notes"] = payload.notes
     if not updates:
-        return _enrich([store.get_prospect(prospect_id)], store)[0]
+        return _enrich([existing], store)[0]
     prospect = store.update_prospect(prospect_id, updates)
     return _enrich([prospect], store)[0]
 
@@ -157,6 +166,7 @@ def transition_status(
     current: dict = Depends(operator_only()),
     store: MediaHouseStore = Depends(get_store),
 ) -> dict:
+    prospect_or_404(prospect_id, current, store)
     return _enrich([store.update_lead_status(prospect_id, payload.lead_status)], store)[0]
 
 
@@ -167,6 +177,7 @@ def add_evidence(
     current: dict = Depends(operator_only()),
     store: MediaHouseStore = Depends(get_store),
 ) -> list[dict]:
+    prospect_or_404(prospect_id, current, store)
     observed_at = payload.get("observed_at")
     if observed_at is None:
         raise bad_request("missing_field", "observed_at is required")

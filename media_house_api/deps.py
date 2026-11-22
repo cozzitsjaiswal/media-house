@@ -11,11 +11,12 @@ from typing import Annotated, Callable
 from fastapi import Depends, Header, Request, status
 from fastapi import HTTPException as FastAPIHTTPException
 
+from media_house.errors import NotFoundError
 from media_house.store import MediaHouseStore
 
 from .config import Settings
 from .db import AuthStore
-from .exceptions import forbidden, unauthorized
+from .exceptions import forbidden, not_found, unauthorized
 from .security import now_iso, is_operator_role
 
 
@@ -74,3 +75,47 @@ def admin_only() -> Callable:
 
 def viewer_or_above() -> Callable:
     return role_required("viewer", "operator", "admin")
+
+
+def company_scope(current_user: dict) -> int | None:
+    """Return the caller's tenant scope for company-owned records.
+
+    A user assigned to a company is always restricted to that company. An
+    administrator with no company assignment owns the whole install and keeps
+    the unscoped view; any other caller without a company is rejected instead
+    of silently receiving a global read.
+    """
+    scope = current_user.get("company_id")
+    if scope is None and current_user.get("role") != "admin":
+        raise forbidden("cross_tenant_scope", "this endpoint requires a company scope")
+    return scope
+
+
+def scoped_get_or_404(
+    fetch: Callable[..., dict],
+    object_id: int,
+    current_user: dict,
+    *,
+    code: str,
+    message: str,
+) -> dict:
+    """Fetch one company-scoped row, turning a miss into a 404 for that resource.
+
+    Another tenant's row is indistinguishable from a missing one, so a client
+    cannot enumerate ids it is not a member of.
+    """
+    try:
+        return fetch(object_id, company_id=company_scope(current_user))
+    except NotFoundError:
+        raise not_found(code, message) from None
+
+
+def prospect_or_404(prospect_id: int, current_user: dict, store: MediaHouseStore) -> dict:
+    """Return a prospect only when the caller's company owns it (404 otherwise)."""
+    return scoped_get_or_404(
+        store.get_prospect,
+        prospect_id,
+        current_user,
+        code="prospect_not_found",
+        message="prospect not found",
+    )

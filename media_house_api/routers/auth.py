@@ -5,11 +5,12 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 
+from media_house.errors import NotFoundError
 from media_house.store import MediaHouseStore
 
 from ..config import Settings
 from ..db import AuthStore
-from ..deps import admin_only, get_auth, get_current_user, get_store
+from ..deps import admin_only, company_scope, get_auth, get_current_user, get_store
 from ..exceptions import bad_request, conflict, forbidden, not_found, unauthorized
 from ..models.schemas import LoginRequest, RegisterRequest
 from ..security import hash_password
@@ -46,11 +47,22 @@ def register(
     payload: RegisterRequest,
     current: dict = Depends(admin_only()),
     auth: AuthStore = Depends(get_auth),
+    store: MediaHouseStore = Depends(get_store),
 ) -> JSONResponse:
     if payload.role not in ("admin", "operator", "viewer"):
         raise bad_request("invalid_role", "role must be admin, operator, or viewer")
     if payload.role in ("operator", "admin") and current["role"] != "admin":
         raise forbidden("insufficient_role", "Only admins may create operator/admin users")
+    # A company-scoped administrator may only provision users in its own
+    # company, and must not be able to create a company-less (install-wide) user.
+    scope = company_scope(current)
+    if scope is not None and payload.company_id != scope:
+        raise forbidden("cross_tenant_scope", "you may only create users for your own company")
+    if payload.company_id is not None:
+        try:
+            store.get_company(payload.company_id)
+        except NotFoundError:
+            raise bad_request("unknown_company", "company_id does not exist") from None
     try:
         created = auth.create_user(
             email=payload.email,

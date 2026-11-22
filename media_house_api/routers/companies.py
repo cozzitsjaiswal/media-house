@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends
 
+from media_house.errors import NotFoundError
 from media_house.store import MediaHouseStore
 from media_house.normalization import normalize_domain
 
 from ..config import Settings
-from ..deps import get_auth, get_current_user, get_store, operator_only, viewer_or_above
-from ..exceptions import bad_request
+from ..deps import company_scope, get_auth, get_current_user, get_store, operator_only, viewer_or_above
+from ..exceptions import bad_request, forbidden, not_found
 from ..models.schemas import CompanyCreate, CompanyOut, CompanyUpdate
 
 router = APIRouter()
@@ -30,23 +31,35 @@ def _company_payload(company: dict) -> dict:
     }
 
 
+def _company_for_scope(company_id: int, current: dict, store: MediaHouseStore) -> dict:
+    """Return the company only when the caller may see it (404 otherwise)."""
+    scope = company_scope(current)
+    if scope is not None and company_id != scope:
+        raise not_found("company_not_found", "company not found")
+    try:
+        return store.get_company(company_id)
+    except NotFoundError:
+        raise not_found("company_not_found", "company not found") from None
+
+
 @router.get("/companies", response_model=list[CompanyOut])
 def list_companies(
     include_inactive: bool = False,
-    _: dict = Depends(viewer_or_above()),
+    current: dict = Depends(viewer_or_above()),
     store: MediaHouseStore = Depends(get_store),
 ) -> list[dict]:
-    companies = store.list_companies(include_inactive=include_inactive)
+    scope = company_scope(current)
+    companies = store.list_companies(include_inactive=include_inactive, company_id=scope)
     return [_company_payload(c) for c in companies]
 
 
 @router.get("/companies/{company_id}", response_model=CompanyOut)
 def get_company(
     company_id: int,
-    _: dict = Depends(viewer_or_above()),
+    current: dict = Depends(viewer_or_above()),
     store: MediaHouseStore = Depends(get_store),
 ) -> dict:
-    return _company_payload(store.get_company(company_id))
+    return _company_payload(_company_for_scope(company_id, current, store))
 
 
 @router.post("/companies", status_code=201)
@@ -55,6 +68,10 @@ def create_company(
     current: dict = Depends(operator_only()),
     store: MediaHouseStore = Depends(get_store),
 ) -> dict:
+    # Creating a company creates a tenant; a company-scoped operator would mint
+    # rows it cannot then see, so only the unscoped owner may do it.
+    if company_scope(current) is not None:
+        raise forbidden("cross_tenant_scope", "company creation is limited to the unscoped administrator")
     if payload.normalized_domain is not None:
         try:
             normalize_domain(payload.normalized_domain)
@@ -77,6 +94,7 @@ def update_company(
     current: dict = Depends(operator_only()),
     store: MediaHouseStore = Depends(get_store),
 ) -> dict:
+    _company_for_scope(company_id, current, store)
     if payload.normalized_domain is not None:
         try:
             normalize_domain(payload.normalized_domain)

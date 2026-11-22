@@ -14,12 +14,20 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from media_house import errors as crm_errors
-from media_house.errors import NotFoundError
 from media_house.store import MediaHouseStore
 
 from ..config import Settings
-from ..deps import get_auth, get_current_user, get_store, operator_only, viewer_or_above
-from ..exceptions import bad_request, forbidden, not_found, unauthorized
+from ..deps import (
+    company_scope,
+    get_auth,
+    get_current_user,
+    get_store,
+    operator_only,
+    prospect_or_404,
+    scoped_get_or_404,
+    viewer_or_above,
+)
+from ..exceptions import bad_request, forbidden, unauthorized
 from ..models.schemas import ClientRequirementsCreate
 
 router = APIRouter()
@@ -75,13 +83,21 @@ def _response_body(row: dict) -> dict:
     return data
 
 
+def _requirement_or_404(client_requirement_id: int, current: dict, store: MediaHouseStore) -> dict:
+    """Return the requirements row only when the caller's company owns it."""
+    return scoped_get_or_404(
+        store.get_client_requirement, client_requirement_id, current,
+        code="not_found", message="Client requirements document not found",
+    )
+
+
 router = APIRouter()
 
 
 @router.post("/client-requirements", status_code=201)
 def create_client_requirement(
     payload: dict,
-    current: dict = Depends(viewer_or_above()),
+    current: dict = Depends(operator_only()),
     store: MediaHouseStore = Depends(get_store),
 ) -> dict:
     # FastAPI accepts any JSON body for a raw dict; we validate it here so that a
@@ -94,6 +110,7 @@ def create_client_requirement(
     prospect_id = doc.get("prospect_id")
     if not isinstance(prospect_id, int) or prospect_id <= 0:
         raise bad_request("missing_field", "prospect_id is required")
+    prospect_or_404(prospect_id, current, store)
     # The `client` object is the client's stated details (mirrors a company record).
     cr = store.create_client_requirement(
         prospect_id=prospect_id,
@@ -108,33 +125,32 @@ def create_client_requirement(
 @router.get("/client-requirements")
 def list_client_requirements(
     prospect_id: int | None = None,
-    _: dict = Depends(viewer_or_above()),
+    current: dict = Depends(viewer_or_above()),
     store: MediaHouseStore = Depends(get_store),
 ) -> list[dict]:
-    return store.list_client_requirements(prospect_id=prospect_id)
+    return store.list_client_requirements(
+        prospect_id=prospect_id, company_id=company_scope(current)
+    )
 
 
 @router.get("/client-requirements/{client_requirement_id}")
 def get_client_requirement(
     client_requirement_id: int,
-    _: dict = Depends(viewer_or_above()),
+    current: dict = Depends(viewer_or_above()),
     store: MediaHouseStore = Depends(get_store),
 ) -> dict:
-    return _response_body(store.get_client_requirement(client_requirement_id))
+    return _response_body(_requirement_or_404(client_requirement_id, current, store))
 
 
 @router.patch("/client-requirements/{client_requirement_id}")
 def update_client_requirement(
     client_requirement_id: int,
     payload: dict,
-    current: dict = Depends(viewer_or_above()),
+    current: dict = Depends(operator_only()),
     store: MediaHouseStore = Depends(get_store),
 ) -> dict:
-    try:
-        raw = store.get_client_requirement_raw(client_requirement_id)
-    except NotFoundError as exc:
-        raise not_found("not_found", "Client requirements document not found") from exc
-    current_doc = json.loads(raw["body_json"]) if raw.get("body_json") else {}
+    existing = _requirement_or_404(client_requirement_id, current, store)
+    current_doc = json.loads(existing["body_json"]) if existing.get("body_json") else {}
     # incoming fields overwrite the existing document
     current_doc.update(payload)
     try:
@@ -169,11 +185,8 @@ def approve_client_requirement(
     current: dict = Depends(operator_only()),
     store: MediaHouseStore = Depends(get_store),
 ) -> dict:
-    try:
-        raw = store.get_client_requirement_raw(client_requirement_id)
-    except NotFoundError as exc:
-        raise not_found("not_found", "Client requirements document not found") from exc
-    body_json = raw.get("body_json") or "{}"
+    existing = _requirement_or_404(client_requirement_id, current, store)
+    body_json = existing.get("body_json") or "{}"
     approval = _approval_record(current, body_json)
     return store.update_client_requirement(
         client_requirement_id,

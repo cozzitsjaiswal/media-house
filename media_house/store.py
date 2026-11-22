@@ -30,6 +30,33 @@ from .normalization import (
 from .scoring import SCORING_DISCLAIMER, calculate_fit_score
 from .timeutil import parse_optional_utc_timestamp, parse_utc_timestamp, utc_now
 
+# A company owns a prospect directly; every other tenant-scoped record is
+# reached by composing this predicate along its ownership chain, so each chain
+# is written once and cannot drift between callers.
+PROSPECT_COMPANY_PREDICATE = (
+    "prospect_id IN (SELECT id FROM prospects WHERE company_id = ?)"
+)
+PROPOSAL_COMPANY_PREDICATE = (
+    f"proposal_id IN (SELECT id FROM proposals WHERE {PROSPECT_COMPANY_PREDICATE})"
+)
+ORDER_COMPANY_PREDICATE = (
+    f"order_id IN (SELECT id FROM order_requests WHERE {PROSPECT_COMPANY_PREDICATE})"
+)
+
+
+def _where_clause(clauses: list[str]) -> str:
+    """Render a WHERE clause from the collected predicates, or nothing."""
+    return f" WHERE {' AND '.join(clauses)}" if clauses else ""
+
+
+# Renewals reach their tenant through proposal -> prospect -> company.
+RENEWAL_SELECT = (
+    "SELECT r.*, c.name AS company_name FROM renewals r "
+    "JOIN proposals p ON p.id = r.proposal_id "
+    "LEFT JOIN prospects pr ON pr.id = p.prospect_id "
+    "LEFT JOIN companies c ON c.id = pr.company_id"
+)
+
 CSV_COLUMNS = (
     "company_name",
     "website",
@@ -325,6 +352,7 @@ CREATE TABLE IF NOT EXISTS support_tickets (
     status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'assigned', 'resolved', 'closed')),
     owner TEXT,
     created_by TEXT,
+    company_id INTEGER REFERENCES companies(id) ON DELETE SET NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     resolved_at TEXT
@@ -603,6 +631,7 @@ class MediaHouseStore:
         self.connection.execute("PRAGMA foreign_keys = ON")
         self.connection.executescript(SCHEMA)
         self._ensure_meetings_schema()
+        self._ensure_support_tickets_schema()
         self._seed_default_service_packages()
         self.connection.commit()
 
@@ -628,6 +657,26 @@ class MediaHouseStore:
             "UPDATE meetings SET company_id = "
             "(SELECT p.company_id FROM prospects p WHERE p.id = meetings.prospect_id) "
             "WHERE company_id IS NULL AND prospect_id IS NOT NULL"
+        )
+        self.connection.commit()
+
+    def _ensure_support_tickets_schema(self) -> None:
+        """Attribute support tickets to a company so tenants cannot read each other's.
+
+        Non-destructive: an older database gets the nullable ``company_id``
+        column added. Tickets carry no prospect link, so they cannot be
+        backfilled; a legacy ticket keeps a NULL company, stays out of every
+        company listing and is visible only to the unscoped owner.
+        """
+        columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(support_tickets)")}
+        if not columns:
+            return
+        if "company_id" not in columns:
+            self.connection.execute(
+                "ALTER TABLE support_tickets ADD COLUMN company_id INTEGER REFERENCES companies(id) ON DELETE SET NULL"
+            )
+        self.connection.execute(
+            "CREATE INDEX IF NOT EXISTS support_tickets_company_index ON support_tickets(company_id)"
         )
         self.connection.commit()
 
@@ -1043,13 +1092,21 @@ class MediaHouseStore:
     def upsert_company(self, lead: ParsedLead) -> tuple[int, bool]:
         return self._upsert_company(lead)
 
-    def list_companies(self, *, include_inactive: bool = False) -> list[dict[str, Any]]:
-        if include_inactive:
-            rows = self.connection.execute("SELECT * FROM companies ORDER BY id").fetchall()
-        else:
-            rows = self.connection.execute(
-                "SELECT * FROM companies WHERE normalized_domain IS NOT NULL OR name IS NOT NULL ORDER BY id"
-            ).fetchall()
+    def list_companies(
+        self, *, include_inactive: bool = False, company_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if company_id is not None:
+            # Tenant-scoped callers only ever see their own company record.
+            clauses.append("id = ?")
+            params.append(company_id)
+        elif not include_inactive:
+            clauses.append("(normalized_domain IS NOT NULL OR name IS NOT NULL)")
+        where = _where_clause(clauses)
+        rows = self.connection.execute(
+            f"SELECT * FROM companies{where} ORDER BY id", params
+        ).fetchall()
         return [_row_dict(row) for row in rows]
 
     def get_company(self, company_id: int) -> dict[str, Any]:
@@ -1210,7 +1267,7 @@ class MediaHouseStore:
                 values.append(value)
         if sets:
             sets.append("updated_at = ?")
-            values.append(utc_now())
+            values.extend([utc_now(), prospect_id])
             self.connection.execute(
                 f"UPDATE prospects SET {', '.join(sets)} WHERE id = ?", values
             )
@@ -1258,18 +1315,22 @@ class MediaHouseStore:
         self._refresh_score(prospect_id)
         return self.list_source_evidence(prospect_id)
 
-    def get_prospect(self, prospect_id: int) -> dict[str, Any]:
-        row = self.connection.execute(
-            """
+    def get_prospect(
+        self, prospect_id: int, *, company_id: int | None = None
+    ) -> dict[str, Any]:
+        sql = """
             SELECT p.*, c.name AS company_name, c.website, c.normalized_domain,
                    c.region, c.industry,
                    (SELECT COUNT(*) FROM source_evidence s WHERE s.prospect_id = p.id)
                        AS source_evidence_count
             FROM prospects p JOIN companies c ON c.id = p.company_id
             WHERE p.id = ?
-            """,
-            (prospect_id,),
-        ).fetchone()
+        """
+        params: list[Any] = [prospect_id]
+        if company_id is not None:
+            sql += " AND p.company_id = ?"
+            params.append(company_id)
+        row = self.connection.execute(sql, params).fetchone()
         if row is None:
             raise NotFoundError(f"prospect {prospect_id} was not found")
         result = _row_dict(row)
@@ -1281,13 +1342,21 @@ class MediaHouseStore:
         result["score_disclaimer"] = SCORING_DISCLAIMER
         return result
 
-    def list_prospects(self, *, lead_status: str | None = None) -> list[dict[str, Any]]:
+    def list_prospects(
+        self, *, lead_status: str | None = None, company_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
         if lead_status:
-            rows = self.connection.execute(
-                "SELECT id FROM prospects WHERE lead_status = ? ORDER BY id", (normalize_token(lead_status),)
-            ).fetchall()
-        else:
-            rows = self.connection.execute("SELECT id FROM prospects ORDER BY id").fetchall()
+            clauses.append("lead_status = ?")
+            params.append(normalize_token(lead_status))
+        if company_id is not None:
+            clauses.append("company_id = ?")
+            params.append(company_id)
+        where = _where_clause(clauses)
+        rows = self.connection.execute(
+            f"SELECT id FROM prospects{where} ORDER BY id", params
+        ).fetchall()
         return [self.get_prospect(int(row["id"])) for row in rows]
 
     def list_source_evidence(self, prospect_id: int) -> list[dict[str, Any]]:
@@ -1526,29 +1595,41 @@ class MediaHouseStore:
             )
         return self.get_order_request(order_id)
 
-    def get_order_request(self, order_id: int) -> dict[str, Any]:
-        row = self.connection.execute(
-            """
+    def get_order_request(
+        self, order_id: int, *, company_id: int | None = None
+    ) -> dict[str, Any]:
+        sql = """
             SELECT o.*, c.name AS company_name
             FROM order_requests o
             JOIN prospects p ON p.id = o.prospect_id
             JOIN companies c ON c.id = p.company_id
             WHERE o.id = ?
-            """,
-            (order_id,),
-        ).fetchone()
+        """
+        params: list[Any] = [order_id]
+        if company_id is not None:
+            sql += " AND p.company_id = ?"
+            params.append(company_id)
+        row = self.connection.execute(sql, params).fetchone()
         if row is None:
             raise NotFoundError(f"order request {order_id} was not found")
         return _row_dict(row)
 
-    def list_order_requests(self, *, prospect_id: int | None = None) -> list[dict[str, Any]]:
+    def list_order_requests(
+        self, *, prospect_id: int | None = None, company_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
         if prospect_id is not None:
             self.get_prospect(prospect_id)
-            rows = self.connection.execute(
-                "SELECT id FROM order_requests WHERE prospect_id = ? ORDER BY id", (prospect_id,)
-            ).fetchall()
-        else:
-            rows = self.connection.execute("SELECT id FROM order_requests ORDER BY id").fetchall()
+            clauses.append("prospect_id = ?")
+            params.append(prospect_id)
+        if company_id is not None:
+            clauses.append(PROSPECT_COMPANY_PREDICATE)
+            params.append(company_id)
+        where = _where_clause(clauses)
+        rows = self.connection.execute(
+            f"SELECT id FROM order_requests{where} ORDER BY id", params
+        ).fetchall()
         return [self.get_order_request(int(row["id"])) for row in rows]
 
     def create_payment_request(
@@ -1610,14 +1691,22 @@ class MediaHouseStore:
         result["payment_verified"] = False
         return result
 
-    def list_payment_requests(self, *, order_id: int | None = None) -> list[dict[str, Any]]:
+    def list_payment_requests(
+        self, *, order_id: int | None = None, company_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
         if order_id is not None:
             self.get_order_request(order_id)
-            rows = self.connection.execute(
-                "SELECT id FROM payment_requests WHERE order_id = ? ORDER BY id", (order_id,)
-            ).fetchall()
-        else:
-            rows = self.connection.execute("SELECT id FROM payment_requests ORDER BY id").fetchall()
+            clauses.append("order_id = ?")
+            params.append(order_id)
+        if company_id is not None:
+            clauses.append(ORDER_COMPANY_PREDICATE)
+            params.append(company_id)
+        where = _where_clause(clauses)
+        rows = self.connection.execute(
+            f"SELECT id FROM payment_requests{where} ORDER BY id", params
+        ).fetchall()
         return [self.get_payment_request(int(row["id"])) for row in rows]
 
     def create_outreach_draft(
@@ -1628,6 +1717,7 @@ class MediaHouseStore:
         content: str,
         created_by: str,
         subject: str = "",
+        company_id: int | None = None,
     ) -> dict[str, Any]:
         """Create a draft that remains PENDING_APPROVAL and cannot send."""
 
@@ -1637,7 +1727,7 @@ class MediaHouseStore:
         body = canonical_text(content)
         if not body:
             raise ValidationError("draft content is required")
-        lead = self.get_prospect(prospect_id)
+        lead = self.get_prospect(prospect_id, company_id=company_id)
         draft_channel = normalize_token(channel) if channel is not None else normalize_token(lead["contact_channel"])
         if not draft_channel:
             draft_channel = "unknown"
@@ -1653,18 +1743,20 @@ class MediaHouseStore:
             )
         return self.get_draft(int(cursor.lastrowid))
 
-    def get_draft(self, draft_id: int) -> dict[str, Any]:
-        row = self.connection.execute(
-            """
+    def get_draft(self, draft_id: int, *, company_id: int | None = None) -> dict[str, Any]:
+        sql = """
             SELECT d.*, p.lead_status, p.opt_out, p.channel_permission_status,
                    p.contact_channel, c.name AS company_name
             FROM outreach_drafts d
             JOIN prospects p ON p.id = d.prospect_id
             JOIN companies c ON c.id = p.company_id
             WHERE d.id = ?
-            """,
-            (draft_id,),
-        ).fetchone()
+        """
+        params: list[Any] = [draft_id]
+        if company_id is not None:
+            sql += " AND p.company_id = ?"
+            params.append(company_id)
+        row = self.connection.execute(sql, params).fetchone()
         if row is None:
             raise NotFoundError(f"outreach draft {draft_id} was not found")
         result = _row_dict(row)
@@ -1672,11 +1764,21 @@ class MediaHouseStore:
         result["opt_out"] = None if result["opt_out"] is None else bool(result["opt_out"])
         return result
 
-    def list_drafts(self) -> list[dict[str, Any]]:
-        rows = self.connection.execute("SELECT id FROM outreach_drafts ORDER BY id").fetchall()
+    def list_drafts(self, *, company_id: int | None = None) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if company_id is not None:
+            clauses.append(PROSPECT_COMPANY_PREDICATE)
+            params.append(company_id)
+        where = _where_clause(clauses)
+        rows = self.connection.execute(
+            f"SELECT id FROM outreach_drafts{where} ORDER BY id", params
+        ).fetchall()
         return [self.get_draft(int(row["id"])) for row in rows]
 
-    def approve_draft(self, draft_id: int, *, human_actor: str) -> dict[str, Any]:
+    def approve_draft(
+        self, draft_id: int, *, human_actor: str, company_id: int | None = None
+    ) -> dict[str, Any]:
         """Approve a draft without sending it or invoking any provider.
 
         The human actor is an explicit local attestation; this milestone has no
@@ -1695,8 +1797,8 @@ class MediaHouseStore:
                        p.contact_channel, p.id AS prospect_id
                 FROM outreach_drafts d JOIN prospects p ON p.id = d.prospect_id
                 WHERE d.id = ?
-                """,
-                (draft_id,),
+                """ + (" AND p.company_id = ?" if company_id is not None else ""),
+                (draft_id,) if company_id is None else (draft_id, company_id),
             ).fetchone()
             if row is None:
                 raise NotFoundError(f"outreach draft {draft_id} was not found")
@@ -1871,8 +1973,13 @@ class MediaHouseStore:
         self.connection.commit()
         return self.get_client_requirement(int(self.connection.execute("SELECT last_insert_rowid()").fetchone()[0]))
 
-    def get_client_requirement(self, id: int) -> dict[str, Any]:
-        row = self.connection.execute("SELECT * FROM client_requirements WHERE id = ?", (id,)).fetchone()
+    def get_client_requirement(self, id: int, *, company_id: int | None = None) -> dict[str, Any]:
+        sql = "SELECT * FROM client_requirements WHERE id = ?"
+        params: list[Any] = [id]
+        if company_id is not None:
+            sql += f" AND {PROSPECT_COMPANY_PREDICATE}"
+            params.append(company_id)
+        row = self.connection.execute(sql, params).fetchone()
         if row is None:
             raise NotFoundError(f"client requirements {id} was not found")
         return self._requirement_row(row)
@@ -1893,25 +2000,30 @@ class MediaHouseStore:
         self.connection.commit()
         return self.get_meeting(int(self.connection.execute("SELECT last_insert_rowid()").fetchone()[0]))
 
-    def get_meeting(self, meeting_id: int) -> dict[str, Any]:
-        row = self.connection.execute("SELECT * FROM meetings WHERE id = ?", (meeting_id,)).fetchone()
+    def get_meeting(self, meeting_id: int, *, company_id: int | None = None) -> dict[str, Any]:
+        sql = "SELECT * FROM meetings WHERE id = ?"
+        params: list[Any] = [meeting_id]
+        if company_id is not None:
+            sql += " AND company_id = ?"
+            params.append(company_id)
+        row = self.connection.execute(sql, params).fetchone()
         if row is None:
             raise NotFoundError(f"meeting {meeting_id} was not found")
         return self._meeting_row(row)
 
     def list_meetings(self, *, company_id: int | None = None, prospect_id: int | None = None) -> list[dict[str, Any]]:
-        if company_id is None:
-            # Fail closed: a meeting list must always be scoped to a company.
-            raise ValidationError("meetings require a company scope", errors=["cross_tenant_scope"])
+        clauses: list[str] = []
+        params: list[Any] = []
+        if company_id is not None:
+            clauses.append("company_id = ?")
+            params.append(company_id)
         if prospect_id is not None:
-            rows = self.connection.execute(
-                "SELECT * FROM meetings WHERE company_id = ? AND prospect_id = ? ORDER BY id",
-                (company_id, prospect_id),
-            ).fetchall()
-        else:
-            rows = self.connection.execute(
-                "SELECT * FROM meetings WHERE company_id = ? ORDER BY id", (company_id,)
-            ).fetchall()
+            clauses.append("prospect_id = ?")
+            params.append(prospect_id)
+        where = _where_clause(clauses)
+        rows = self.connection.execute(
+            f"SELECT * FROM meetings{where} ORDER BY id", params
+        ).fetchall()
         return [self._meeting_row(r) for r in rows]
 
     def update_meeting(self, meeting_id: int, *, title: str | None = None, scheduled_at: str | None = None, timezone: str | None = None, agenda: str | None = None, notes: str | None = None, status: str | None = None, created_by: str | None = None) -> dict[str, Any]:
@@ -1950,9 +2062,7 @@ class MediaHouseStore:
         Ownership comes from the meeting's own ``company_id``, so a meeting keeps
         its lifecycle after its prospect row is removed.
         """
-        meeting = self.get_meeting(meeting_id)
-        if company_id is not None and meeting["company_id"] != company_id:
-            raise ValidationError(f"Meeting {meeting_id} does not belong to this company", errors=["cross_tenant_scope"])
+        meeting = self.get_meeting(meeting_id, company_id=company_id)
         if meeting["status"] != "SCHEDULED":
             raise ValidationError(
                 f"cannot move meeting {meeting_id} to {target}: status is {meeting['status']!r}",
@@ -1967,23 +2077,22 @@ class MediaHouseStore:
         d["detached"] = d["prospect_id"] is None
         return d
 
-    def list_client_requirements(self, prospect_id: int | None = None) -> list[dict[str, Any]]:
+    def list_client_requirements(
+        self, prospect_id: int | None = None, *, company_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
         if prospect_id is not None:
-            cur = self.connection.execute("SELECT * FROM client_requirements WHERE prospect_id = ? ORDER BY id", (prospect_id,))
-        else:
-            cur = self.connection.execute("SELECT * FROM client_requirements ORDER BY id")
+            clauses.append("prospect_id = ?")
+            params.append(prospect_id)
+        if company_id is not None:
+            clauses.append(PROSPECT_COMPANY_PREDICATE)
+            params.append(company_id)
+        where = _where_clause(clauses)
+        cur = self.connection.execute(
+            f"SELECT * FROM client_requirements{where} ORDER BY id", params
+        )
         return [self._requirement_row(r) for r in cur.fetchall()]
-
-    def get_client_requirement_raw(self, id: int) -> dict[str, Any]:
-        row = self.connection.execute(
-            "SELECT * FROM client_requirements WHERE id = ?", (id,)
-        ).fetchone()
-        if row is None:
-            raise NotFoundError(f"client requirements {id} was not found")
-        return {
-            "body_json": row["body_json"],
-            "approval_json": row["approval_json"],
-        }
 
     def update_client_requirement(self, id: int, body_json: str | None = None, document_version: int | None = None, status: str | None = None, approval_json: str | None = None, created_by: str | None = None) -> dict[str, Any]:
         pending = {k: v for k, v in locals().items() if v is not None and k != "self" and k != "id"}
@@ -2009,15 +2118,7 @@ class MediaHouseStore:
     # Proposals (SOW) and invoices (payments)                              #
     # ------------------------------------------------------------------ #
 
-    def create_proposal(self, prospect_id: int, title: str, client_json: str, status: str = "DRAFT", content_hash: str | None = None, scope_json: str | None = None, created_by: str | None = None, operator_company_id: int | None = None) -> dict[str, Any]:
-        now = utc_now()
-        if operator_company_id is not None:
-            prospect = self.get_prospect(prospect_id)
-            if prospect["company_id"] != operator_company_id:
-                raise ValidationError(
-                    f"Prospect {prospect_id} does not belong to this company",
-                    errors=["cross_tenant_prospect"],
-                )
+    def create_proposal(self, prospect_id: int, title: str, client_json: str, status: str = "DRAFT", content_hash: str | None = None, scope_json: str | None = None, created_by: str | None = None) -> dict[str, Any]:
         now = utc_now()
         if content_hash is not None and not isinstance(content_hash, str):
             raise ValidationError("content_hash must be a string")
@@ -2028,32 +2129,41 @@ class MediaHouseStore:
         self.connection.commit()
         return self.get_proposal(int(self.connection.execute("SELECT last_insert_rowid()").fetchone()[0]))
 
-    def get_proposal(self, id: int) -> dict[str, Any]:
-        row = self.connection.execute("SELECT * FROM proposals WHERE id = ?", (id,)).fetchone()
+    def get_proposal(self, id: int, *, company_id: int | None = None) -> dict[str, Any]:
+        sql = "SELECT * FROM proposals WHERE id = ?"
+        params: list[Any] = [id]
+        if company_id is not None:
+            sql += f" AND {PROSPECT_COMPANY_PREDICATE}"
+            params.append(company_id)
+        row = self.connection.execute(sql, params).fetchone()
         if row is None:
             raise NotFoundError(f"proposal {id} was not found")
-        return self._requirement_row(row)
+        return self._proposal_row(row)
 
-    def list_proposals(self, prospect_id: int | None = None, company_id: int | None = None) -> list[dict[str, Any]]:
+    def list_proposals(
+        self, prospect_id: int | None = None, *, company_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
         if prospect_id is not None:
-            cur = self.connection.execute("SELECT * FROM proposals WHERE prospect_id = ? ORDER BY id", (prospect_id,))
-        elif company_id is not None:
-            cur = self.connection.execute(
-                "SELECT * FROM proposals WHERE prospect_id IN (SELECT id FROM prospects WHERE company_id = ?) ORDER BY id",
-                (company_id,),
-            )
-        else:
-            # Fail closed: a full proposal list must be scoped to one tenant.
-            # A missing company_id must never mean "all companies" on a
-            # client-facing path, even if a route forgets to pass a scope.
-            raise ValidationError(
-                "cross_tenant_scope",
-                "proposal list requires a company scope; provide the current company or a prospect selector",
-            )
-        return [self._requirement_row(r) for r in cur.fetchall()]
+            clauses.append("prospect_id = ?")
+            params.append(prospect_id)
+        if company_id is not None:
+            clauses.append(PROSPECT_COMPANY_PREDICATE)
+            params.append(company_id)
+        where = _where_clause(clauses)
+        cur = self.connection.execute(
+            f"SELECT * FROM proposals{where} ORDER BY id", params
+        )
+        return [self._proposal_row(r) for r in cur.fetchall()]
 
-    def get_proposal_raw(self, id: int) -> dict[str, Any]:
-        row = self.connection.execute("SELECT * FROM proposals WHERE id = ?", (id,)).fetchone()
+    def get_proposal_raw(self, id: int, *, company_id: int | None = None) -> dict[str, Any]:
+        sql = "SELECT * FROM proposals WHERE id = ?"
+        params: list[Any] = [id]
+        if company_id is not None:
+            sql += f" AND {PROSPECT_COMPANY_PREDICATE}"
+            params.append(company_id)
+        row = self.connection.execute(sql, params).fetchone()
         if row is None:
             raise NotFoundError(f"proposal {id} was not found")
         return {
@@ -2135,15 +2245,29 @@ class MediaHouseStore:
         self.connection.commit()
         return self.get_invoice(int(self.connection.execute("SELECT last_insert_rowid()").fetchone()[0]))
 
-    def list_invoices(self, proposal_id: int | None = None) -> list[dict[str, Any]]:
+    def list_invoices(
+        self, proposal_id: int | None = None, *, company_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
         if proposal_id is not None:
-            cur = self.connection.execute("SELECT * FROM invoices WHERE proposal_id = ? ORDER BY id", (proposal_id,))
-        else:
-            cur = self.connection.execute("SELECT * FROM invoices ORDER BY id")
+            clauses.append("proposal_id = ?")
+            params.append(proposal_id)
+        if company_id is not None:
+            clauses.append(PROPOSAL_COMPANY_PREDICATE)
+            params.append(company_id)
+        where = _where_clause(clauses)
+        cur = self.connection.execute(f"SELECT * FROM invoices{where} ORDER BY id", params)
         return [self._invoice_row(r) for r in cur.fetchall()]
 
-    def get_invoice(self, id: int) -> dict[str, Any]:
-        row = self.connection.execute("SELECT * FROM invoices WHERE id = ?", (id,)).fetchone()
+    def get_invoice(self, id: int, *, company_id: int | None = None) -> dict[str, Any]:
+        sql = "SELECT * FROM invoices WHERE id = ?"
+        params: list[Any] = [id]
+        if company_id is not None:
+            # Another tenant's invoice must be indistinguishable from a missing one.
+            sql += f" AND {PROPOSAL_COMPANY_PREDICATE}"
+            params.append(company_id)
+        row = self.connection.execute(sql, params).fetchone()
         if row is None:
             raise NotFoundError(f"invoice {id} was not found")
         return self._invoice_row(row)
@@ -2217,31 +2341,51 @@ class MediaHouseStore:
     # Analytics                                                          #
     # ---------------------------------------------------------------- #
 
-    def pipeline_overview(self) -> dict[str, Any]:
+    def pipeline_overview(self, *, company_id: int | None = None) -> dict[str, Any]:
+        """Per-stage prospect counts and summed ``fit_score`` for one tenant.
+
+        ``value_by_stage`` and ``total_value`` are score mass (0-100 per lead),
+        not currency; ``total_value`` is the sum of the per-stage values.
+        """
+        sql = "SELECT lead_status, fit_score FROM prospects"
+        params: list[Any] = []
+        if company_id is not None:
+            sql += " WHERE company_id = ?"
+            params.append(company_id)
         total_prospects = 0
         total_active = 0
-        stages = {}
-        rows = self.connection.execute("SELECT * FROM prospects ORDER BY id").fetchall()
-        for row in rows:
+        total_value = 0
+        stages: dict[str, dict[str, int]] = {}
+        for row in self.connection.execute(sql + " ORDER BY id", params).fetchall():
             total_prospects += 1
             if row["lead_status"] in ("qualified", "verified", "won"):
                 total_active += 1
-            stage = row["lead_status"] or "new"
-            value = 0
             try:
                 value = int(row["fit_score"] or 0)
             except (TypeError, ValueError):
-                pass
-            stages[stage] = stages.get(stage, 0) + 1
-        result = {"stages": [], "total_prospects": total_prospects, "total_active": total_active, "total_value": 0}
-        for stage in sorted(stages):
-            result["stages"].append({"stage": stage, "count": stages[stage], "value_by_stage": 0})
-        return result
+                value = 0
+            stage = stages.setdefault(
+                row["lead_status"] or "new", {"count": 0, "value_by_stage": 0}
+            )
+            stage["count"] += 1
+            stage["value_by_stage"] += value
+            total_value += value
+        return {
+            "stages": [{"stage": name, **stages[name]} for name in sorted(stages)],
+            "total_prospects": total_prospects,
+            "total_active": total_active,
+            "total_value": total_value,
+        }
 
-    def revenue_overview(self) -> list[dict[str, Any]]:
+    def revenue_overview(self, *, company_id: int | None = None) -> list[dict[str, Any]]:
         # Aggregate invoices into booked/value periods for the client-facing view.
         periods: dict[str, dict[str, int]] = {}
-        for row in self.connection.execute("SELECT * FROM invoices WHERE status = 'PAID' ORDER BY id").fetchall():
+        sql = "SELECT * FROM invoices WHERE status = 'PAID'"
+        params: list[Any] = []
+        if company_id is not None:
+            sql += f" AND {PROPOSAL_COMPANY_PREDICATE}"
+            params.append(company_id)
+        for row in self.connection.execute(sql + " ORDER BY id", params).fetchall():
             try:
                 day = int(row["id"] % 28) + 1
             except (TypeError, ValueError):
@@ -2306,43 +2450,60 @@ class MediaHouseStore:
 
     @staticmethod
     def _proposal_row(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
         return {
-            "id": row["id"],
-            "prospect_id": row["prospect_id"],
-            "title": row["title"],
-            "status": row["status"],
-            "content_hash": row["content_hash"],
-            "scope_json": row["scope_json"],
-            "approval": json.loads(row["approval_json"]) if row.get("approval_json") else None,
-            "client": json.loads(row["client_json"]) if row.get("client_json") else None,
-            "created_by": row["created_by"],
-            "created_at": row["created_at"],
-            "updated_at": row["updated_at"],
-            "send_performed": bool(row["send_performed"]),
+            "id": d["id"],
+            "prospect_id": d["prospect_id"],
+            "title": d["title"],
+            "status": d["status"],
+            "content_hash": d["content_hash"],
+            "scope_json": json.loads(d["scope_json"]) if d.get("scope_json") else None,
+            "approval": json.loads(d["approval_json"]) if d.get("approval_json") else None,
+            "client": json.loads(d["client_json"]) if d.get("client_json") else None,
+            "body_json": d.get("body_json"),
+            "created_by": d["created_by"],
+            "created_at": d["created_at"],
+            "updated_at": d["updated_at"],
+            "send_performed": bool(d["send_performed"]),
         }
 
     # ---------------------------------------------------------------- #
     # Support tickets                                                    #
     # ---------------------------------------------------------------- #
 
-    def create_support_ticket(self, subject: str, body: str, priority: str, channel: str, created_by: str | None = None) -> dict[str, Any]:
+    def create_support_ticket(self, subject: str, body: str, priority: str, channel: str, created_by: str | None = None, *, company_id: int | None = None) -> dict[str, Any]:
         now = utc_now()
         self.connection.execute(
-            "INSERT INTO support_tickets (subject, body, priority, channel, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (subject, body, priority, channel, created_by, now, now),
+            "INSERT INTO support_tickets (subject, body, priority, channel, created_by, company_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (subject, body, priority, channel, created_by, company_id, now, now),
         )
         self.connection.commit()
         return self.get_support_ticket(int(self.connection.execute("SELECT last_insert_rowid()").fetchone()[0]))
 
-    def list_support_tickets(self, status: str | None = None) -> list[dict[str, Any]]:
+    def list_support_tickets(
+        self, status: str | None = None, *, company_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
         if status:
-            cur = self.connection.execute("SELECT * FROM support_tickets WHERE status = ? ORDER BY id DESC", (status,))
-        else:
-            cur = self.connection.execute("SELECT * FROM support_tickets ORDER BY id DESC")
+            clauses.append("status = ?")
+            params.append(status)
+        if company_id is not None:
+            clauses.append("company_id = ?")
+            params.append(company_id)
+        where = _where_clause(clauses)
+        cur = self.connection.execute(
+            f"SELECT * FROM support_tickets{where} ORDER BY id DESC", params
+        )
         return [self._ticket_row(r) for r in cur.fetchall()]
 
-    def get_support_ticket(self, id: int) -> dict[str, Any]:
-        row = self.connection.execute("SELECT * FROM support_tickets WHERE id = ?", (id,)).fetchone()
+    def get_support_ticket(self, id: int, *, company_id: int | None = None) -> dict[str, Any]:
+        sql = "SELECT * FROM support_tickets WHERE id = ?"
+        params: list[Any] = [id]
+        if company_id is not None:
+            sql += " AND company_id = ?"
+            params.append(company_id)
+        row = self.connection.execute(sql, params).fetchone()
         if row is None:
             raise NotFoundError(f"support ticket {id} was not found")
         return self._ticket_row(row)
@@ -2378,7 +2539,11 @@ class MediaHouseStore:
     # Renewals                                                           #
     # ---------------------------------------------------------------- #
 
-    def create_renewal(self, proposal_id: int, invoice_id: int, expected_value: int, currency: str, renewal_due: str, support_scope: str | None = None, created_by: str | None = None) -> dict[str, Any]:
+    def create_renewal(self, proposal_id: int, invoice_id: int, expected_value: int, currency: str, renewal_due: str, support_scope: str | None = None, created_by: str | None = None, *, company_id: int | None = None) -> dict[str, Any]:
+        if company_id is not None:
+            # A renewal may only be attached to records the caller's company owns.
+            self.get_proposal(proposal_id, company_id=company_id)
+            self.get_invoice(invoice_id, company_id=company_id)
         now = utc_now()
         self.connection.execute(
             "INSERT INTO renewals (proposal_id, invoice_id, expected_value, currency, renewal_due, support_scope, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -2387,34 +2552,30 @@ class MediaHouseStore:
         self.connection.commit()
         return self.get_renewal(int(self.connection.execute("SELECT last_insert_rowid()").fetchone()[0]))
 
-    def list_renewals(self, proposal_id: int | None = None) -> list[dict[str, Any]]:
+    def list_renewals(
+        self, proposal_id: int | None = None, *, company_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
         if proposal_id is not None:
-            rows = self.connection.execute(
-                "SELECT r.*, c.name AS company_name FROM renewals r "
-                "JOIN proposals p ON p.id = r.proposal_id "
-                "LEFT JOIN prospects pr ON pr.id = p.prospect_id "
-                "LEFT JOIN companies c ON c.id = pr.company_id "
-                "WHERE p.prospect_id IN (SELECT id FROM prospects WHERE company_id = ?) ORDER BY r.id",
-                (proposal_id,),
-            ).fetchall()
-        else:
-            rows = self.connection.execute(
-                "SELECT r.*, c.name AS company_name FROM renewals r "
-                "JOIN proposals p ON p.id = r.proposal_id "
-                "LEFT JOIN prospects pr ON pr.id = p.prospect_id "
-                "LEFT JOIN companies c ON c.id = pr.company_id "
-                "ORDER BY r.id"
-            ).fetchall()
+            clauses.append("r.proposal_id = ?")
+            params.append(proposal_id)
+        if company_id is not None:
+            clauses.append("pr.company_id = ?")
+            params.append(company_id)
+        where = _where_clause(clauses)
+        rows = self.connection.execute(
+            RENEWAL_SELECT + where + " ORDER BY r.id", params
+        ).fetchall()
         return [self._renewal_row(r) for r in rows]
 
-    def get_renewal(self, id: int) -> dict[str, Any]:
-        row = self.connection.execute(
-            "SELECT r.*, c.name AS company_name FROM renewals r "
-            "JOIN proposals p ON p.id = r.proposal_id "
-            "LEFT JOIN prospects pr ON pr.id = p.prospect_id "
-            "LEFT JOIN companies c ON c.id = pr.company_id "
-            "WHERE r.id = ?", (id,)
-        ).fetchone()
+    def get_renewal(self, id: int, *, company_id: int | None = None) -> dict[str, Any]:
+        sql = RENEWAL_SELECT + " WHERE r.id = ?"
+        params: list[Any] = [id]
+        if company_id is not None:
+            sql += " AND pr.company_id = ?"
+            params.append(company_id)
+        row = self.connection.execute(sql, params).fetchone()
         if row is None:
             raise NotFoundError(f"renewal {id} was not found")
         return self._renewal_row(row)
@@ -2503,6 +2664,7 @@ class MediaHouseStore:
                     f"restored database failed SQLite integrity check: {integrity}"
                 )
             self._ensure_meetings_schema()
+            self._ensure_support_tickets_schema()
             # The store now points at the restored file so subsequent reads
             # touch the recovered data.
             self.database = destination

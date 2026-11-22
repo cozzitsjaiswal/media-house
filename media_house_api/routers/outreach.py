@@ -5,10 +5,19 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends
 
 from media_house import errors as crm_errors
+from media_house.errors import NotFoundError
 from media_house.store import MediaHouseStore
 
 from ..config import Settings
-from ..deps import get_auth, get_current_user, get_store, operator_only, viewer_or_above
+from ..deps import (
+    company_scope,
+    get_auth,
+    get_current_user,
+    get_store,
+    operator_only,
+    scoped_get_or_404,
+    viewer_or_above,
+)
 from ..exceptions import bad_request, not_found
 from ..models.schemas import DraftOut
 
@@ -36,22 +45,27 @@ def _draft_payload(draft: dict) -> dict:
     }
 
 
+def _draft_or_404(draft_id: int, current: dict, store: MediaHouseStore) -> dict:
+    """Return the draft only when the caller's company owns it (404 otherwise)."""
+    return scoped_get_or_404(store.get_draft, draft_id, current, code="draft_not_found", message="outreach draft not found")
+
+
 @router.get("/outreach-drafts", response_model=list[DraftOut])
 def list_drafts(
-    _: dict = Depends(viewer_or_above()),
+    current: dict = Depends(viewer_or_above()),
     store: MediaHouseStore = Depends(get_store),
 ) -> list[dict]:
-    drafts = store.list_drafts()
+    drafts = store.list_drafts(company_id=company_scope(current))
     return [_draft_payload(d) for d in drafts]
 
 
 @router.get("/outreach-drafts/{draft_id}", response_model=DraftOut)
 def get_draft(
     draft_id: int,
-    _: dict = Depends(viewer_or_above()),
+    current: dict = Depends(viewer_or_above()),
     store: MediaHouseStore = Depends(get_store),
 ) -> dict:
-    return _draft_payload(store.get_draft(draft_id))
+    return _draft_payload(_draft_or_404(draft_id, current, store))
 
 
 @router.post("/outreach-drafts/{prospect_id}", status_code=201)
@@ -64,24 +78,34 @@ def create_draft(
     content = payload.get("content")
     if not content:
         raise bad_request("missing_field", "draft content is required")
-    draft = store.create_outreach_draft(
-        prospect_id=prospect_id,
-        channel=payload.get("channel"),
-        content=content,
-        subject=payload.get("subject", ""),
-        created_by=current["name"],
-    )
-    return _draft_payload(store.get_draft(draft["id"]))
+    try:
+        draft = store.create_outreach_draft(
+            prospect_id=prospect_id,
+            channel=payload.get("channel"),
+            content=content,
+            subject=payload.get("subject", ""),
+            created_by=current["name"],
+            company_id=company_scope(current),
+        )
+    except NotFoundError:
+        raise not_found("prospect_not_found", "prospect not found") from None
+    return _draft_payload(draft)
 
 
 @router.post("/outreach-drafts/{draft_id}/approve", status_code=200)
 def approve_draft(
     draft_id: int,
-    _: dict = Depends(operator_only()),
+    current: dict = Depends(operator_only()),
     store: MediaHouseStore = Depends(get_store),
 ) -> dict:
     try:
-        approved = store.approve_draft(draft_id, human_actor="operator")
+        approved = store.approve_draft(
+            draft_id,
+            human_actor="operator",
+            company_id=company_scope(current),
+        )
+    except NotFoundError:
+        raise not_found("draft_not_found", "outreach draft not found") from None
     except crm_errors.ApprovalError as exc:
         raise bad_request("approval_blocked", str(exc))
-    return _draft_payload(store.get_draft(draft_id))
+    return _draft_payload(approved)

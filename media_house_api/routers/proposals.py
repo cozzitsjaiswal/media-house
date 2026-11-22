@@ -11,8 +11,17 @@ from fastapi import APIRouter, Depends
 from media_house.store import MediaHouseStore
 
 from ..config import Settings
-from ..deps import get_auth, get_current_user, get_store, operator_only, viewer_or_above
-from ..exceptions import bad_request, forbidden, not_found
+from ..deps import (
+    company_scope,
+    get_auth,
+    get_current_user,
+    get_store,
+    operator_only,
+    prospect_or_404,
+    scoped_get_or_404,
+    viewer_or_above,
+)
+from ..exceptions import bad_request
 from ..models.schemas import (
     InvoiceCreate,
     InvoiceOut,
@@ -26,21 +35,14 @@ router = APIRouter()
 _MACHINE_ACTOR_VALUES = {"agent", "auto", "ai", "automation", "system", "robot", "test"}
 
 
-def _assert_proposal_belongs_to_company(proposal: dict, current: dict, store: MediaHouseStore) -> None:
-    """Fail closed unless the proposal belongs to the caller's company.
+def _proposal_or_404(proposal_id: int, current: dict, store: MediaHouseStore) -> dict:
+    """Return the proposal only when the caller's company owns it (404 otherwise)."""
+    return scoped_get_or_404(store.get_proposal, proposal_id, current, code="proposal_not_found", message="proposal not found")
 
-    Cross-tenant reads / updates / approvals are denied with a plain 404 so a
-    client cannot enumerate proposals it is not a member of.
-    """
-    company_id = current.get("company_id")
-    if company_id is None:
-        raise forbidden("cross_tenant_scope", "proposal access requires a company scope")
-    prospect_id = proposal.get("prospect_id")
-    if prospect_id is None:
-        raise not_found("proposal_not_found", "proposal not found")
-    prospect = store.get_prospect(prospect_id)
-    if prospect is None or prospect.get("company_id") != company_id:
-        raise not_found("proposal_not_found", "proposal not found")
+
+def _proposal_raw_or_404(proposal_id: int, current: dict, store: MediaHouseStore) -> dict:
+    """Scoped raw proposal row for the update/approval paths."""
+    return scoped_get_or_404(store.get_proposal_raw, proposal_id, current, code="proposal_not_found", message="proposal not found")
 
 
 def _now_iso() -> str:
@@ -67,10 +69,7 @@ def list_proposals(
     current: dict = Depends(viewer_or_above()),
     store: MediaHouseStore = Depends(get_store),
 ) -> list[dict]:
-    company_id = current.get("company_id")
-    if company_id is None:
-        raise forbidden("cross_tenant_scope", "proposal list must be scoped to a company")
-    return store.list_proposals(prospect_id=prospect_id, company_id=company_id)
+    return store.list_proposals(prospect_id=prospect_id, company_id=company_scope(current))
 
 
 @router.get("/proposals/{proposal_id}", response_model=ProposalOut)
@@ -79,11 +78,7 @@ def get_proposal(
     current: dict = Depends(viewer_or_above()),
     store: MediaHouseStore = Depends(get_store),
 ) -> dict:
-    proposal = store.get_proposal(proposal_id)
-    if proposal is None:
-        raise not_found("proposal_not_found")
-    _assert_proposal_belongs_to_company(proposal, current, store)
-    return proposal
+    return _proposal_or_404(proposal_id, current, store)
 
 
 @router.post("/proposals", status_code=201)
@@ -92,6 +87,7 @@ def create_proposal(
     current: dict = Depends(operator_only()),
     store: MediaHouseStore = Depends(get_store),
 ) -> dict:
+    prospect_or_404(payload.prospect_id, current, store)
     doc = payload.model_dump()
     if doc.get("client") is not None and isinstance(doc["client"], dict):
         client_json = json.dumps(doc["client"])
@@ -107,7 +103,6 @@ def create_proposal(
         content_hash=content_hash,
         status=payload.status,
         created_by=current["name"],
-        operator_company_id=current.get("company_id"),
     )
     return store.get_proposal(proposal["id"])
 
@@ -119,10 +114,7 @@ def update_proposal(
     current: dict = Depends(operator_only()),
     store: MediaHouseStore = Depends(get_store),
 ) -> dict:
-    raw = store.get_proposal_raw(proposal_id)
-    if raw is None:
-        raise not_found("proposal_not_found")
-    _assert_proposal_belongs_to_company(raw, current, store)
+    raw = _proposal_raw_or_404(proposal_id, current, store)
     # Start from existing proposal body if present.
     current_doc = {}
     if raw.get("body_json"):
@@ -163,10 +155,7 @@ def approve_proposal(
     current: dict = Depends(operator_only()),
     store: MediaHouseStore = Depends(get_store),
 ) -> dict:
-    raw = store.get_proposal_raw(proposal_id)
-    if raw is None:
-        raise not_found("proposal_not_found")
-    _assert_proposal_belongs_to_company(raw, current, store)
+    raw = _proposal_raw_or_404(proposal_id, current, store)
     body_json = raw.get("body_json") or "{}"
     # Approving requires a non-machine human actor and records the approval
     # timestamp/scope hash. send_performed stays 0 until the actor explicitly
