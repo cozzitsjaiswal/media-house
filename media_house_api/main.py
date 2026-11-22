@@ -37,6 +37,7 @@ from .routers import (
     leads_import as leads_import_router,
     client_requirements as requirements_router,
     proposals as proposals_router,
+    meetings as meetings_router,
     invoices as invoices_router,
     portal as portal_router,
     analytics as analytics_router,
@@ -90,6 +91,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(audit_router.router, prefix=settings.api_prefix, tags=["audit"])
     app.include_router(leads_import_router.router, prefix=settings.api_prefix, tags=["leads"])
     app.include_router(requirements_router.router, prefix=settings.api_prefix, tags=["requirements"])
+    app.include_router(meetings_router.router, prefix=settings.api_prefix, tags=["meetings"])
     app.include_router(proposals_router.router, prefix=settings.api_prefix, tags=["proposals"])
     app.include_router(invoices_router.router, prefix=settings.api_prefix, tags=["invoices"])
     app.include_router(portal_router.router, prefix=settings.api_prefix, tags=["portal"])

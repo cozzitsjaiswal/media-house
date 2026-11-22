@@ -62,13 +62,16 @@ class APIHighLevelTest(unittest.TestCase):
         return {"Authorization": f"Bearer {r.json()['token']}"}
 
     def store_for(self, db_path: str | os.PathLike[str]) -> MediaHouseStore:
-        """Return a MediaHouseStore pointing at an isolated temp database.
-
-        The store is created in-memory-style (no existing file) so tests do
-        not touch the real data directory.
-        """
+        """Return a MediaHouseStore pointing at an isolated temp database file."""
         from media_house.store import MediaHouseStore
-        store = MediaHouseStore(db_path)  # type: ignore[arg-type]
+        # db_path may be a directory; if so, use <dir>/media.sqlite3
+        from pathlib import Path
+        p = Path(db_path)
+        if p.is_dir():
+            db_path = str(p / "media.sqlite3")
+        # Ensure parent directory exists for the file
+        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+        store = MediaHouseStore(str(db_path))  # type: ignore[arg-type]
         return store
 
     def test_health(self):
@@ -412,6 +415,268 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.json()["status"], "APPROVED")
         self.assertIn("scope_version_hash", r.json()["approval"])
+
+    def test_meetings_store_create_and_status_transitions(self):
+        store = self.store_for(self.tmp.name)
+        self.client.post("/api/companies", json={"name": "MeetingCo", "region": "Maharashtra", "industry": "agri-tech"}, headers=self.admin_headers())
+        self.client.post("/api/prospects", json={"company_id": 1, "region": "Maharashtra", "industry": "agri-tech", "company_name": "MeetingCo"}, headers=self.admin_headers())
+
+        # create meeting
+        meeting = store.create_meeting(
+            prospect_id=1,
+            title="Intro call",
+            scheduled_at="2026-11-01T10:00:00Z",
+            timezone="UTC",
+            agenda="Discuss pipeline",
+            notes="first draft",
+            created_by="Alice",
+        )
+        self.assertEqual(meeting["status"], "SCHEDULED")
+        self.assertEqual(meeting["prospect_id"], 1)
+        meeting_id = meeting["id"]
+
+        # list meetings scoped to the company
+        self.assertEqual(len(store.list_meetings(company_id=1)), 1)
+        self.assertEqual(len(store.list_meetings(company_id=2)), 0)
+
+        # cancel from SCHEDULED
+        cancelled = store.cancel_meeting(meeting_id, operator_company_id=1)
+        self.assertEqual(cancelled["status"], "CANCELLED")
+        self.assertEqual(store.get_meeting(meeting_id)["status"], "CANCELLED")
+
+        # complete from SCHEDULED (must be SCHEDULED to transition)
+        store.update_meeting(meeting_id, status="SCHEDULED")
+        completed = store.complete_meeting(meeting_id, operator_company_id=1)
+        self.assertEqual(completed["status"], "COMPLETED")
+
+        # a company cannot list meetings from another company
+        self.assertEqual(len(store.list_meetings(company_id=2)), 0)
+
+    def test_meetings_api_cross_tenant_isolation(self):
+        headers = self.admin_headers()
+        self.client.post("/api/companies", json={"name": "MeetingCo", "region": "Maharashtra", "industry": "agri-tech"}, headers=headers)
+        self.client.post("/api/prospects", json={"company_id": 1, "region": "Maharashtra", "industry": "agri-tech", "company_name": "MeetingCo"}, headers=headers)
+        self.client.post("/api/companies", json={"name": "OtherCo", "region": "Maharashtra", "industry": "agri-tech"}, headers=headers)
+        self.client.post("/api/prospects", json={"company_id": 2, "region": "Maharashtra", "industry": "agri-tech", "company_name": "OtherCo"}, headers=headers)
+
+        # create a company-scoped operator for company 1
+        self.client.post("/api/auth/register", json={"email": "alice@local", "password": "pw", "name": "Alice", "role": "operator", "company_id": 1}, headers=headers)
+        r = self.client.post("/api/auth/login", json={"email": "alice@local", "password": "pw"})
+        self.assertEqual(r.status_code, 200)
+        alice = {"Authorization": f"Bearer {r.json()['token']}"}
+
+        meeting = self.client.post("/api/meetings", json={"prospect_id": 1, "title": "Intro", "scheduled_at": "2026-11-01T10:00:00Z", "timezone": "UTC"}, headers=alice).json()
+        meeting_id = meeting["id"]
+        self.assertEqual(meeting["status"], "SCHEDULED")
+
+        # unauthenticated request -> 401
+        self.assertEqual(self.client.get(f"/api/meetings/{meeting_id}").status_code, 401)
+
+        # company 2 operator cannot view company 1 meeting -> 404
+        self.client.post("/api/auth/register", json={"email": "bob@local", "password": "pw", "name": "Bob", "role": "operator", "company_id": 2}, headers=headers)
+        r = self.client.post("/api/auth/login", json={"email": "bob@local", "password": "pw"})
+        self.assertEqual(r.status_code, 200)
+        bob = {"Authorization": f"Bearer {r.json()['token']}"}
+        resp = self.client.get(f"/api/meetings/{meeting_id}", headers=bob)
+        self.assertEqual(resp.status_code, 404)
+
+        # cross-tenant update -> 404
+        resp = self.client.patch(f"/api/meetings/{meeting_id}", json={"status": "CANCELLED"}, headers=bob)
+        self.assertEqual(resp.status_code, 404)
+
+        # the rejected cross-tenant update must not have changed the meeting
+        current = self.client.get(f"/api/meetings/{meeting_id}", headers=alice).json()
+        self.assertEqual(current["status"], "SCHEDULED")
+
+        # cancel as the owning company: the actor is preserved, status changes
+        cancelled = self.client.post(f"/api/meetings/{meeting_id}/cancel", headers=alice)
+        self.assertEqual(cancelled.status_code, 200)
+        self.assertEqual(cancelled.json()["status"], "CANCELLED")
+        self.assertEqual(cancelled.json()["created_by"], "Alice")
+
+        # invalid status transition -> 400 (as the owning company)
+        resp = self.client.post(f"/api/meetings/{meeting_id}/complete", headers=alice)
+        self.assertEqual(resp.status_code, 400)
+
+    def test_meetings_create_validation_rejects_bad_input(self):
+        headers = self.admin_headers()
+        for company_id, name in ((1, "CreateCo"), (2, "OtherCo")):
+            self.client.post("/api/companies", json={"name": name, "region": "Maharashtra", "industry": "agri-tech"}, headers=headers)
+            self.client.post("/api/prospects", json={"company_id": company_id, "region": "Maharashtra", "industry": "agri-tech", "company_name": name}, headers=headers)
+        self.client.post("/api/auth/register", json={"email": "alice@local", "password": "pw", "name": "Alice", "role": "operator", "company_id": 1}, headers=headers)
+        r = self.client.post("/api/auth/login", json={"email": "alice@local", "password": "pw"})
+        self.assertEqual(r.status_code, 200)
+        alice = {"Authorization": f"Bearer {r.json()['token']}"}
+
+        base = {"prospect_id": 1, "title": "Intro", "scheduled_at": "2026-11-01T10:00:00Z", "timezone": "UTC"}
+
+        def create(payload):
+            return self.client.post("/api/meetings", json=payload, headers=alice)
+
+        # prospect_id: missing, wrong type, bool, non-positive
+        missing_prospect = dict(base)
+        missing_prospect.pop("prospect_id")
+        self.assertEqual(create(missing_prospect).status_code, 400)
+        for bad_prospect in ("1", 1.5, True, 0, -3, None):
+            payload = dict(base)
+            payload["prospect_id"] = bad_prospect
+            self.assertEqual(create(payload).status_code, 400)
+
+        # title: missing, blank, wrong type
+        missing_title = dict(base)
+        missing_title.pop("title")
+        self.assertEqual(create(missing_title).status_code, 400)
+        for bad_title in ("", "   ", 5, None, ["Intro"]):
+            payload = dict(base)
+            payload["title"] = bad_title
+            self.assertEqual(create(payload).status_code, 400)
+
+        # timezone: blank, wrong type (a missing timezone is allowed and defaults)
+        for bad_timezone in ("", "   ", 123, None):
+            payload = dict(base)
+            payload["timezone"] = bad_timezone
+            self.assertEqual(create(payload).status_code, 400)
+
+        # scheduled_at: missing or wrong type
+        missing_scheduled = dict(base)
+        missing_scheduled.pop("scheduled_at")
+        self.assertEqual(create(missing_scheduled).status_code, 400)
+        payload = dict(base)
+        payload["scheduled_at"] = 20261101
+        self.assertEqual(create(payload).status_code, 400)
+
+        # nonexistent and cross-tenant prospects fail closed instead of 500
+        payload = dict(base)
+        payload["prospect_id"] = 999
+        self.assertEqual(create(payload).status_code, 404)
+        payload = dict(base)
+        payload["prospect_id"] = 2
+        self.assertEqual(create(payload).status_code, 404)
+
+        # unknown meeting ids are 404, not 500, on every read/write path
+        self.assertEqual(self.client.get("/api/meetings/9999", headers=alice).status_code, 404)
+        self.assertEqual(self.client.patch("/api/meetings/9999", json={"title": "Ghost"}, headers=alice).status_code, 404)
+        self.assertEqual(self.client.post("/api/meetings/9999/cancel", headers=alice).status_code, 404)
+
+        # none of the rejected requests created a meeting
+        self.assertEqual(self.client.get("/api/meetings", headers=alice).json(), [])
+
+        # a valid create still works, normalizes the datetime and defaults the timezone
+        payload = dict(base)
+        payload["scheduled_at"] = "2026-11-01T10:00:00+00:00"
+        ok = create(payload)
+        self.assertEqual(ok.status_code, 201)
+        self.assertEqual(ok.json()["scheduled_at"], "2026-11-01T10:00:00Z")
+        self.assertEqual(ok.json()["created_by"], "Alice")
+        no_tz = dict(base)
+        no_tz.pop("timezone")
+        defaulted = create(no_tz)
+        self.assertEqual(defaulted.status_code, 201)
+        self.assertEqual(defaulted.json()["timezone"], "UTC")
+
+    def test_meetings_reject_naive_scheduled_at(self):
+        headers = self.admin_headers()
+        self.client.post("/api/companies", json={"name": "TzCo", "region": "Maharashtra", "industry": "agri-tech"}, headers=headers)
+        self.client.post("/api/prospects", json={"company_id": 1, "region": "Maharashtra", "industry": "agri-tech", "company_name": "TzCo"}, headers=headers)
+        self.client.post("/api/auth/register", json={"email": "alice@local", "password": "pw", "name": "Alice", "role": "operator", "company_id": 1}, headers=headers)
+        r = self.client.post("/api/auth/login", json={"email": "alice@local", "password": "pw"})
+        self.assertEqual(r.status_code, 200)
+        alice = {"Authorization": f"Bearer {r.json()['token']}"}
+
+        body = {"prospect_id": 1, "title": "Naive", "scheduled_at": "2026-11-01T10:00:00", "timezone": "UTC"}
+        self.assertEqual(self.client.post("/api/meetings", json=body, headers=alice).status_code, 400)
+
+        # an explicit offset is accepted and normalized to UTC, independent of host zone
+        body["scheduled_at"] = "2026-11-01T10:00:00+05:30"
+        created = self.client.post("/api/meetings", json=body, headers=alice)
+        self.assertEqual(created.status_code, 201)
+        self.assertEqual(created.json()["scheduled_at"], "2026-11-01T04:30:00Z")
+        meeting_id = created.json()["id"]
+
+        # PATCH applies the same rule
+        r = self.client.patch(f"/api/meetings/{meeting_id}", json={"scheduled_at": "2026-11-02T09:00:00"}, headers=alice)
+        self.assertEqual(r.status_code, 400)
+        patched = self.client.patch(f"/api/meetings/{meeting_id}", json={"scheduled_at": "2026-11-02T09:00:00Z"}, headers=alice)
+        self.assertEqual(patched.status_code, 200)
+        self.assertEqual(patched.json()["scheduled_at"], "2026-11-02T09:00:00Z")
+
+    def test_meetings_create_requires_company_scope(self):
+        headers = self.admin_headers()
+        self.client.post("/api/companies", json={"name": "ScopeCo", "region": "Maharashtra", "industry": "agri-tech"}, headers=headers)
+        self.client.post("/api/prospects", json={"company_id": 1, "region": "Maharashtra", "industry": "agri-tech", "company_name": "ScopeCo"}, headers=headers)
+        body = {"prospect_id": 1, "title": "Admin attempt", "scheduled_at": "2026-11-01T10:00:00Z", "timezone": "UTC"}
+
+        # the bootstrap admin has no company, so it cannot create a meeting it could not read
+        self.assertEqual(self.client.post("/api/meetings", json=body, headers=headers).status_code, 403)
+
+        self.client.post("/api/auth/register", json={"email": "alice@local", "password": "pw", "name": "Alice", "role": "operator", "company_id": 1}, headers=headers)
+        r = self.client.post("/api/auth/login", json={"email": "alice@local", "password": "pw"})
+        self.assertEqual(r.status_code, 200)
+        alice = {"Authorization": f"Bearer {r.json()['token']}"}
+
+        created = self.client.post("/api/meetings", json=body, headers=alice)
+        self.assertEqual(created.status_code, 201)
+        self.assertEqual(self.client.get(f"/api/meetings/{created.json()['id']}", headers=headers).status_code, 403)
+
+        # only the operator's meeting exists; the rejected admin create wrote nothing
+        self.assertEqual(len(self.client.get("/api/meetings", headers=alice).json()), 1)
+
+    def test_meetings_invalid_dates_and_timezones_rejected(self):
+        headers = self.admin_headers()
+        self.client.post("/api/companies", json={"name": "TimeCo", "region": "Maharashtra", "industry": "agri-tech"}, headers=headers)
+        self.client.post("/api/prospects", json={"company_id": 1, "region": "Maharashtra", "industry": "agri-tech", "company_name": "TimeCo"}, headers=headers)
+        self.client.post("/api/auth/register", json={"email": "alice@local", "password": "pw", "name": "Alice", "role": "operator", "company_id": 1}, headers=headers)
+        r = self.client.post("/api/auth/login", json={"email": "alice@local", "password": "pw"})
+        self.assertEqual(r.status_code, 200)
+        alice = {"Authorization": f"Bearer {r.json()['token']}"}
+        body = {"prospect_id": 1, "title": "Bad", "scheduled_at": "not-a-date", "timezone": "UTC"}
+        r = self.client.post("/api/meetings", json=body, headers=alice)
+        self.assertEqual(r.status_code, 400)
+
+    def test_meetings_patch_validation_and_prospect_scope(self):
+        headers = self.admin_headers()
+        for company_id, name in ((1, "ScopeCo"), (2, "OtherCo")):
+            self.client.post("/api/companies", json={"name": name, "region": "Maharashtra", "industry": "agri-tech"}, headers=headers)
+            self.client.post("/api/prospects", json={"company_id": company_id, "region": "Maharashtra", "industry": "agri-tech", "company_name": name}, headers=headers)
+        self.client.post("/api/auth/register", json={"email": "alice@local", "password": "pw", "name": "Alice", "role": "operator", "company_id": 1}, headers=headers)
+        r = self.client.post("/api/auth/login", json={"email": "alice@local", "password": "pw"})
+        self.assertEqual(r.status_code, 200)
+        alice = {"Authorization": f"Bearer {r.json()['token']}"}
+
+        created = self.client.post("/api/meetings", json={"prospect_id": 1, "title": "Kickoff", "scheduled_at": "2026-11-02T10:00:00Z", "timezone": "UTC"}, headers=alice)
+        self.assertEqual(created.status_code, 201)
+        meeting_id = created.json()["id"]
+
+        # prospect filter: own company works, another company fails closed
+        self.assertEqual(len(self.client.get("/api/meetings", headers=alice).json()), 1)
+        self.assertEqual(len(self.client.get("/api/meetings?prospect_id=1", headers=alice).json()), 1)
+        self.assertEqual(self.client.get("/api/meetings?prospect_id=2", headers=alice).status_code, 404)
+        self.assertEqual(self.client.get("/api/meetings?prospect_id=999", headers=alice).status_code, 404)
+
+        # PATCH validation: malformed datetime, unknown status, non-updatable field, empty body, blank title
+        self.assertEqual(self.client.patch(f"/api/meetings/{meeting_id}", json={"scheduled_at": "31-02-2026"}, headers=alice).status_code, 400)
+        self.assertEqual(self.client.patch(f"/api/meetings/{meeting_id}", json={"status": "DONE"}, headers=alice).status_code, 400)
+        self.assertEqual(self.client.patch(f"/api/meetings/{meeting_id}", json={"send_performed": 1}, headers=alice).status_code, 400)
+        self.assertEqual(self.client.patch(f"/api/meetings/{meeting_id}", json={}, headers=alice).status_code, 400)
+        self.assertEqual(self.client.patch(f"/api/meetings/{meeting_id}", json={"title": "   "}, headers=alice).status_code, 400)
+
+        # every rejected write left the meeting untouched
+        unchanged = self.client.get(f"/api/meetings/{meeting_id}", headers=alice).json()
+        self.assertEqual(unchanged["title"], "Kickoff")
+        self.assertEqual(unchanged["scheduled_at"], "2026-11-02T10:00:00Z")
+        self.assertEqual(unchanged["status"], "SCHEDULED")
+
+        # a valid PATCH normalizes the datetime and records the actor
+        r = self.client.patch(f"/api/meetings/{meeting_id}", json={"scheduled_at": "2026-11-03T09:30:00+00:00", "title": "Moved"}, headers=alice)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["scheduled_at"], "2026-11-03T09:30:00Z")
+        self.assertEqual(r.json()["title"], "Moved")
+        self.assertEqual(r.json()["created_by"], "Alice")
+
+        # a terminal meeting cannot be reopened through PATCH
+        self.assertEqual(self.client.post(f"/api/meetings/{meeting_id}/cancel", headers=alice).status_code, 200)
+        self.assertEqual(self.client.patch(f"/api/meetings/{meeting_id}", json={"status": "SCHEDULED"}, headers=alice).status_code, 400)
+        self.assertEqual(self.client.patch(f"/api/meetings/{meeting_id}", json={"status": "COMPLETED"}, headers=alice).status_code, 400)
 
     def test_proposal_and_invoice_workflow(self):
         headers = self.admin_headers()

@@ -247,6 +247,23 @@ CREATE INDEX IF NOT EXISTS client_requirements_prospect_index ON client_requirem
 CREATE INDEX IF NOT EXISTS client_requirements_status_index ON client_requirements(status);
 CREATE INDEX IF NOT EXISTS client_requirements_created_index ON client_requirements(created_at DESC);
 
+CREATE TABLE IF NOT EXISTS meetings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    prospect_id INTEGER REFERENCES prospects(id) ON DELETE SET NULL,
+    title TEXT NOT NULL,
+    scheduled_at TEXT NOT NULL,
+    timezone TEXT NOT NULL DEFAULT 'UTC',
+    status TEXT NOT NULL
+        CHECK (status IN ('SCHEDULED', 'COMPLETED', 'CANCELLED', 'NO_SHOW')),
+    agenda TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    created_by TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    send_performed INTEGER NOT NULL DEFAULT 0
+        CHECK (send_performed = 0)
+);
+
 CREATE TABLE IF NOT EXISTS proposals (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     prospect_id INTEGER REFERENCES prospects(id) ON DELETE SET NULL,
@@ -1832,6 +1849,91 @@ class MediaHouseStore:
         if row is None:
             raise NotFoundError(f"client requirements {id} was not found")
         return self._requirement_row(row)
+
+    # ------------------------------------------------------------------ #
+    # Meetings (customer meetings)                                       #
+    # ------------------------------------------------------------------ #
+
+    def create_meeting(self, prospect_id: int, title: str, scheduled_at: str, timezone: str = "UTC", agenda: str = "", notes: str = "", created_by: str | None = None, operator_company_id: int | None = None) -> dict:
+        now = utc_now()
+        # When a company scope is supplied, the prospect must belong to it.
+        if operator_company_id is not None:
+            prospect = self.get_prospect(prospect_id)
+            if prospect["company_id"] != operator_company_id:
+                raise ValidationError(f"Prospect {prospect_id} does not belong to this company", errors=["cross_tenant_prospect"])
+        self.connection.execute(
+            "INSERT INTO meetings (prospect_id, title, scheduled_at, timezone, status, agenda, notes, created_by, created_at, updated_at, send_performed) VALUES (?, ?, ?, ?, 'SCHEDULED', ?, ?, ?, ?, ?, 0)",
+            (prospect_id, title, scheduled_at, timezone, agenda, notes, created_by, now, now),
+        )
+        self.connection.commit()
+        return self.get_meeting(int(self.connection.execute("SELECT last_insert_rowid()").fetchone()[0]))
+
+    def get_meeting(self, meeting_id: int) -> dict[str, Any]:
+        row = self.connection.execute("SELECT * FROM meetings WHERE id = ?", (meeting_id,)).fetchone()
+        if row is None:
+            raise NotFoundError(f"meeting {meeting_id} was not found")
+        return self._meeting_row(row)
+
+    def list_meetings(self, *, company_id: int | None = None, prospect_id: int | None = None) -> list[dict[str, Any]]:
+        if company_id is not None and prospect_id is not None:
+            raise ValidationError("provide only one of company_id or prospect_id", errors=["cross_tenant_scope"])
+        if company_id is not None:
+            rows = self.connection.execute("SELECT * FROM meetings WHERE prospect_id IN (SELECT id FROM prospects WHERE company_id = ?) ORDER BY id", (company_id,)).fetchall()
+        elif prospect_id is not None:
+            rows = self.connection.execute("SELECT * FROM meetings WHERE prospect_id = ? ORDER BY id", (prospect_id,)).fetchall()
+        else:
+            # Fail closed: a full meeting list must be scoped to a company.
+            raise ValidationError("meetings require a company scope; provide current company_id or prospect_id", errors=["cross_tenant_scope"])
+        return [self._meeting_row(r) for r in rows]
+
+    def update_meeting(self, meeting_id: int, *, title: str | None = None, scheduled_at: str | None = None, timezone: str | None = None, agenda: str | None = None, notes: str | None = None, status: str | None = None, created_by: str | None = None) -> dict[str, Any]:
+        pending = {k: v for k, v in locals().items() if v is not None and k != "self" and k != "meeting_id"}
+        if not pending:
+            raise ValidationError("No updatable fields supplied", errors=["expect at least one of title, scheduled_at, timezone, agenda, notes, status, created_by"])
+        set_clauses = {
+            "title": "title = ?",
+            "scheduled_at": "scheduled_at = ?",
+            "timezone": "timezone = ?",
+            "agenda": "agenda = ?",
+            "notes": "notes = ?",
+            "status": "status = ?",
+            "created_by": "created_by = ?",
+        }
+        # Always refresh the last-updated timestamp.
+        set_keys = list(pending.keys())
+        sql = "UPDATE meetings SET " + ", ".join(set_clauses[k] for k in set_keys) + ", updated_at = ? WHERE id = ?"
+        values = [pending[k] for k in set_keys] + [utc_now(), meeting_id]
+        self.connection.execute(sql, values)
+        self.connection.commit()
+        return self.get_meeting(meeting_id)
+
+    def cancel_meeting(self, meeting_id: int, *, operator_company_id: int | None = None) -> dict[str, Any]:
+        return self._transition_meeting(meeting_id, "CANCELLED", operator_company_id=operator_company_id)
+
+    def complete_meeting(self, meeting_id: int, *, operator_company_id: int | None = None) -> dict[str, Any]:
+        return self._transition_meeting(meeting_id, "COMPLETED", operator_company_id=operator_company_id)
+
+    def no_show_meeting(self, meeting_id: int, *, operator_company_id: int | None = None) -> dict[str, Any]:
+        return self._transition_meeting(meeting_id, "NO_SHOW", operator_company_id=operator_company_id)
+
+    def _transition_meeting(self, meeting_id: int, target: str, *, operator_company_id: int | None = None) -> dict[str, Any]:
+        """Move a SCHEDULED meeting to COMPLETED, CANCELLED or NO_SHOW."""
+        meeting = self.get_meeting(meeting_id)
+        if meeting["status"] != "SCHEDULED":
+            raise ValidationError(
+                f"cannot move meeting {meeting_id} to {target}: status is {meeting['status']!r}",
+                errors=["invalid_status"],
+            )
+        if operator_company_id is not None:
+            prospect = self.get_prospect(meeting["prospect_id"])
+            if prospect["company_id"] != operator_company_id:
+                raise ValidationError(f"Meeting {meeting_id} does not belong to this company", errors=["cross_tenant_scope"])
+        return self.update_meeting(meeting_id, status=target)
+
+    def _meeting_row(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["send_performed"] = bool(d.pop("send_performed"))
+        return d
 
     def list_client_requirements(self, prospect_id: int | None = None) -> list[dict[str, Any]]:
         if prospect_id is not None:
