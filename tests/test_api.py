@@ -165,6 +165,36 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(fresh.status_code, 200, fresh.text)
         self.assertEqual(fresh.json()["user"]["email"], "reset@local")
 
+    def test_admin_reset_password_advances_updated_at(self):
+        admin = self.admin_headers()
+        r = self.client.post(
+            "/api/auth/register",
+            json={"email": "stamp@local", "password": "old-pw", "name": "Stamp", "role": "viewer"},
+            headers=admin,
+        )
+        self.assertEqual(r.status_code, 201, r.text)
+
+        # updated_at has one-second resolution, so backdate the row to keep the
+        # assertion independent of how fast registration and reset run.
+        auth = self.client.app.state.auth
+        user = auth.get_user_by_email("stamp@local")
+        stale = "2020-01-01T00:00:00Z"
+        auth.connection.execute(
+            "UPDATE users SET updated_at = ? WHERE id = ?", (stale, user["id"])
+        )
+        auth.connection.commit()
+
+        r = self.client.post(
+            "/api/auth/reset-password",
+            json={"email": "stamp@local", "password": "new-pw"},
+            headers=admin,
+        )
+        self.assertEqual(r.status_code, 204, r.text)
+
+        reset = auth.get_user_by_email("stamp@local")
+        self.assertGreater(reset["updated_at"], stale)
+        self.assertGreaterEqual(reset["updated_at"], reset["created_at"])
+
     def test_reset_password_requires_admin_and_known_user(self):
         admin = self.admin_headers()
         body = {"email": ADMIN_EMAIL, "password": "hijacked"}
