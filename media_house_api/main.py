@@ -64,7 +64,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     store = MediaHouseStore(settings.database_path)
     auth = AuthStore(settings.auth_database_path)
-    _ensure_admin(auth)
+    _ensure_admin(auth, settings)
 
     app = FastAPI(title="Media House API", version="0.1.0")
 
@@ -127,7 +127,9 @@ def create_app_for_prod() -> FastAPI:
         production_mode=production.production_mode,
         cors_origins=production.cors_origins,
     )
-    return create_app(settings)
+    # Build the app from the validated production settings so the runtime
+    # actually reflects production mode rather than the loaded defaults.
+    return create_app(production)
 
 
 def _production_settings(settings: Settings) -> Settings:
@@ -151,18 +153,45 @@ def _production_settings(settings: Settings) -> Settings:
     )
 
 
-def _ensure_admin(auth: AuthStore) -> str:
-    password = os.environ.get("MEDIA_HOUSE_ADMIN_PASSWORD")
+def _ensure_admin(auth: AuthStore, settings: Settings) -> str | None:
+    """Provision the bootstrap administrator from the configured password.
+
+    An existing ``admin@local`` account is left untouched, so a restart never
+    overwrites credentials that have already been set.
+
+    Otherwise the account is created from ``settings.admin_password``, which
+    ``load_settings`` populates from ``settings.admin_password_env``. Reading the
+    already-resolved setting keeps startup consistent with
+    ``validate_prod_settings``, which checks the same value. In production mode
+    that value is required: there is no other way to obtain a working
+    credential, so bootstrap creation is refused rather than leaving an
+    administrator with a password nobody knows. Development keeps a usable
+    fallback, and the generated value is never written to stdout or stderr.
+    """
+    if auth.get_user_by_email("admin@local") is not None:
+        return None
+
+    password = settings.admin_password
     if not password:
+        if settings.production_mode:
+            raise ValidationError(
+                f"{settings.admin_password_env} must be set in production mode; "
+                "the bootstrap administrator cannot be provisioned without it."
+            )
         print(
-            "[media_house_api] MEDIA_HOUSE_ADMIN_PASSWORD is not set; a local admin "
-            "account (admin@local) was created with a generated password.",
+            "[media_house_api] "
+            f"{settings.admin_password_env} is not set; a local admin account "
+            "(admin@local) was created with a generated password. Set "
+            f"{settings.admin_password_env} in the environment to supply a "
+            "known password. The generated value is not logged, so set the "
+            "variable and delete the auth database to choose your own.",
             file=sys.stderr,
         )
         password = secrets.token_urlsafe(18)
-        print(f"MEDIA_HOUSE_ADMIN_PASSWORD={password}", file=sys.stderr)
-    if auth.get_user_by_email("admin@local") is None:
-        auth.create_user(email="admin@local", password=password, name="Admin", role="admin", company_id=None)
+
+    auth.create_user(
+        email="admin@local", password=password, name="Admin", role="admin", company_id=None
+    )
     return password
 
 

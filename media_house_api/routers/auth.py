@@ -112,9 +112,28 @@ def reset_password(
     current: dict = Depends(admin_only()),
     auth: AuthStore = Depends(get_auth),
 ) -> None:
-    """Admin-only: reset a user's password; caller's own session is not revoked."""
+    """Admin-only: reset a user's password and invalidate all sessions atomically."""
     user = auth.get_user_by_email(payload.email)
     if user is None:
         raise not_found("not_found", "User not found")
-    user["password_hash"] = hash_password(payload.password)
-    auth.connection.commit()
+
+    # A company-scoped administrator may only reset passwords inside its own
+    # company. The bootstrap ``admin@local`` account has no company, so it stays
+    # reachable only by an unscoped administrator.
+    scope = company_scope(current)
+    if scope is not None and user.get("company_id") != scope:
+        raise forbidden("cross_tenant_scope", "you may only reset passwords for your own company")
+
+    # Begin transaction: update password hash and invalidate sessions atomically
+    try:
+        # Update password hash in database
+        auth.connection.execute(
+            "UPDATE users SET password_hash = ? WHERE id = ?",
+            (hash_password(payload.password), user["id"]),
+        )
+        # Invalidate all sessions for this user after password change - atomic with password update
+        auth.connection.execute("DELETE FROM sessions WHERE user_id = ?", (user["id"],))
+        auth.connection.commit()
+    except Exception:
+        auth.connection.rollback()
+        raise

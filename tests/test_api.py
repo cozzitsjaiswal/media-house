@@ -37,9 +37,9 @@ def _app(retries: int = 3):
         auth_database_path=str(auth_db),
         cors_origins="*",
         api_prefix="/api",
+        # Bootstrap the admin account for every test.
+        admin_password=ADMIN_PASSWORD,
     )
-    # Bootstrap the admin account for every test.
-    os.environ["MEDIA_HOUSE_ADMIN_PASSWORD"] = ADMIN_PASSWORD
     app = create_app(settings)
     return TestClient(app), tmp
 
@@ -125,6 +125,142 @@ class APIHighLevelTest(unittest.TestCase):
             headers=admin,
         )
         self.assertEqual(r.status_code, 201)
+
+    def test_admin_reset_password_changes_it_and_revokes_sessions(self):
+        admin = self.admin_headers()
+        r = self.client.post(
+            "/api/auth/register",
+            json={"email": "reset@local", "password": "old-pw", "name": "Reset", "role": "viewer"},
+            headers=admin,
+        )
+        self.assertEqual(r.status_code, 201, r.text)
+        victim = self.client.post(
+            "/api/auth/login", json={"email": "reset@local", "password": "old-pw"}
+        )
+        self.assertEqual(victim.status_code, 200, victim.text)
+        victim_headers = {"Authorization": f"Bearer {victim.json()['token']}"}
+
+        r = self.client.post(
+            "/api/auth/reset-password",
+            json={"email": "reset@local", "password": "new-pw"},
+            headers=admin,
+        )
+        self.assertEqual(r.status_code, 204, r.text)
+
+        # The old password no longer authenticates...
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login", json={"email": "reset@local", "password": "old-pw"}
+            ).status_code,
+            401,
+        )
+        # ...every session issued before the reset is revoked...
+        self.assertEqual(
+            self.client.get("/api/auth/me", headers=victim_headers).status_code, 401
+        )
+        # ...and the new password works.
+        fresh = self.client.post(
+            "/api/auth/login", json={"email": "reset@local", "password": "new-pw"}
+        )
+        self.assertEqual(fresh.status_code, 200, fresh.text)
+        self.assertEqual(fresh.json()["user"]["email"], "reset@local")
+
+    def test_reset_password_requires_admin_and_known_user(self):
+        admin = self.admin_headers()
+        body = {"email": ADMIN_EMAIL, "password": "hijacked"}
+        self.assertEqual(self.client.post("/api/auth/reset-password", json=body).status_code, 401)
+
+        r = self.client.post(
+            "/api/auth/register",
+            json={"email": "op@local", "password": "pw", "name": "Op", "role": "operator"},
+            headers=admin,
+        )
+        self.assertEqual(r.status_code, 201, r.text)
+        op = self.client.post("/api/auth/login", json={"email": "op@local", "password": "pw"})
+        op_headers = {"Authorization": f"Bearer {op.json()['token']}"}
+        self.assertEqual(
+            self.client.post("/api/auth/reset-password", json=body, headers=op_headers).status_code,
+            403,
+        )
+
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/reset-password",
+                json={"email": "missing@local", "password": "pw"},
+                headers=admin,
+            ).status_code,
+            404,
+        )
+        # The bootstrap admin's password is untouched by the rejected attempts.
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login", json={"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}
+            ).status_code,
+            200,
+        )
+
+    def test_scoped_admin_cannot_reset_other_tenants(self):
+        admin, _alice = self._two_tenant_fixture()
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/register",
+                json={"email": "beta@local", "password": "beta-pw", "name": "Beta", "role": "viewer", "company_id": 2},
+                headers=admin,
+            ).status_code,
+            201,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/register",
+                json={"email": "admin1@local", "password": "pw", "name": "Admin One", "role": "admin", "company_id": 1},
+                headers=admin,
+            ).status_code,
+            201,
+        )
+        r = self.client.post("/api/auth/login", json={"email": "admin1@local", "password": "pw"})
+        self.assertEqual(r.status_code, 200, r.text)
+        scoped_admin = {"Authorization": f"Bearer {r.json()['token']}"}
+
+        def reset(email: str, password: str = "pwned") -> int:
+            return self.client.post(
+                "/api/auth/reset-password",
+                json={"email": email, "password": password},
+                headers=scoped_admin,
+            ).status_code
+
+        # Another tenant's user is out of reach...
+        self.assertEqual(reset("beta@local"), 403)
+        # ...and so is the company-less install administrator.
+        self.assertEqual(reset(ADMIN_EMAIL), 403)
+        # Its own company is allowed.
+        self.assertEqual(reset("alice@local"), 204)
+
+        # The rejected attempts changed nothing: both still log in.
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login", json={"email": "beta@local", "password": "beta-pw"}
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login", json={"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}
+            ).status_code,
+            200,
+        )
+        # The in-company reset took effect.
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login", json={"email": "alice@local", "password": "pw"}
+            ).status_code,
+            401,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login", json={"email": "alice@local", "password": "pwned"}
+            ).status_code,
+            200,
+        )
 
     # -- companies ---------------------------------------------------------- #
 
