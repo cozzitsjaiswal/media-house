@@ -127,8 +127,7 @@ def create_app_for_prod() -> FastAPI:
         production_mode=production.production_mode,
         cors_origins=production.cors_origins,
     )
-    # Build the app from the validated production settings so the runtime
-    # actually reflects production mode rather than the loaded defaults.
+    # Build from the validated settings so production mode is what runs.
     return create_app(production)
 
 
@@ -153,23 +152,18 @@ def _production_settings(settings: Settings) -> Settings:
     )
 
 
-def _ensure_admin(auth: AuthStore, settings: Settings) -> str | None:
-    """Provision the bootstrap administrator from the configured password.
+def _ensure_admin(auth: AuthStore, settings: Settings) -> None:
+    """Provision ``admin@local`` from the configured password.
 
-    An existing ``admin@local`` account is left untouched, so a restart never
-    overwrites credentials that have already been set.
-
-    Otherwise the account is created from ``settings.admin_password``, which
-    ``load_settings`` populates from ``settings.admin_password_env``. Reading the
-    already-resolved setting keeps startup consistent with
-    ``validate_prod_settings``, which checks the same value. In production mode
-    that value is required: there is no other way to obtain a working
-    credential, so bootstrap creation is refused rather than leaving an
-    administrator with a password nobody knows. Development keeps a usable
-    fallback, and the generated value is never written to stdout or stderr.
+    An existing account is left untouched, so a restart never overwrites
+    credentials that were already set. The password comes from the resolved
+    setting that ``validate_prod_settings`` checks, so startup cannot bootstrap
+    a different value than the one validated. Production refuses to create the
+    account without it; development falls back to a generated password that is
+    never logged.
     """
     if auth.get_user_by_email("admin@local") is not None:
-        return None
+        return
 
     password = settings.admin_password
     if not password:
@@ -179,12 +173,9 @@ def _ensure_admin(auth: AuthStore, settings: Settings) -> str | None:
                 "the bootstrap administrator cannot be provisioned without it."
             )
         print(
-            "[media_house_api] "
-            f"{settings.admin_password_env} is not set; a local admin account "
-            "(admin@local) was created with a generated password. Set "
-            f"{settings.admin_password_env} in the environment to supply a "
-            "known password. The generated value is not logged, so set the "
-            "variable and delete the auth database to choose your own.",
+            f"[media_house_api] {settings.admin_password_env} is not set; created "
+            "admin@local with a generated password. Set the variable and delete the "
+            "auth database to choose your own.",
             file=sys.stderr,
         )
         password = secrets.token_urlsafe(18)
@@ -192,7 +183,6 @@ def _ensure_admin(auth: AuthStore, settings: Settings) -> str | None:
     auth.create_user(
         email="admin@local", password=password, name="Admin", role="admin", company_id=None
     )
-    return password
 
 
 def main() -> None:

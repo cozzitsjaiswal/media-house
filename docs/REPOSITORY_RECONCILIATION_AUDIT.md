@@ -148,6 +148,7 @@ Findings use the requested classes: **Verified blocker**, **Likely blocker — n
 File: `media_house_api/main.py`, `main()`. `uvicorn.run(create_app, ...)` calls `create_app`, **not** `create_app_for_prod`. `create_app_for_prod()` calls `validate_prod_settings()` but is never used by the server entry point.
 - Effect: in production, the dev defaults are accepted: `secret_key="dev-only-change-me-before-prod"`, `cors_origins="*"`, and `admin_password` unset (a random admin password is then auto-generated and printed to stderr). The fail-fast guards in `validate_prod_settings` exist but are not on the hot path.
 - Evidence: `main.py:110-124` (`create_app_for_prod`) vs `main.py:142-145` (`main`). Production users starting the container with defaults will get a dev-configured server.
+- **Resolved in P10D:** `main()` now runs `create_app_for_prod` as the uvicorn factory, and that factory builds the app from the validated production settings instead of the loaded defaults, so the guards are on the runtime path. `create_app_for_prod` itself is still untested: the suite covers `validate_prod_settings` and `create_app` with production settings, not the factory that reads the environment.
 
 **S-2 — Audit identity is caller-supplied and schema-incomplete (Verified at API surface; store-level audit_events schema not verified).**
 File: `media_house_api/routers/audit.py`; `models/schemas.py` (`AuditOut`). `AuditOut` exposes `actor: str` (free text) with **no** `actor_id` (authenticated user id), `tenant_id`, or `request_id`.
@@ -169,15 +170,15 @@ File: `media_house/store.py` (`backup` at line 2237, `restore` at 2260). `test_s
 
 ### Improvements
 
-**S-5 — CORS wildcard is active by default.** `config.py` defaults `cors_origins="*"` and `main.py` mounts `CORSMiddleware` with it directly. `validate_prod_settings` rejects it only on the unused `create_app_for_prod` path. Dev-only but enabled by default. **Improvement** (hardening).
+**S-5 — CORS wildcard is active by default.** `config.py` defaults `cors_origins="*"` and `main.py` mounts `CORSMiddleware` with it directly. `validate_prod_settings` rejects it only on the `create_app_for_prod` path. Dev-only but enabled by default. **Improvement** (hardening).
 
 **S-6 — Session revocation is per-user, not per-session.** `DELETE /auth/revoke` calls `delete_sessions_for_user` (revokes all sessions for the user). There is no per-token logout. **Improvement** (it also revokes every device session for one user).
 
 **S-7 — Audit events schema extrapolation.** `AuditOut` lacks `tenant_id`/`actor_id`; retention policy is documented as "draft for founder decision" (`docs/DATA_RETENTION.md`) and no retention job exists. **Improvement**.
 
-**S-9 — Password reset is tenant-scoped and revokes sessions (verified, resolved).** `POST /auth/reset-password` is admin-only and resolves the target by email. A company-scoped administrator may only reset users in its own company; any other target is rejected with `403 cross_tenant_scope`, so the company-less bootstrap account `admin@local` stays reachable only by an unscoped administrator. The change is a single transaction: `UPDATE users SET password_hash = ?, updated_at = ?` plus `DELETE FROM sessions WHERE user_id = ?`, with a rollback if either statement fails. Every session of the target user is therefore invalidated, including the target's own current session; the caller's session is untouched because it belongs to a different user. The row's `updated_at` now reflects the reset, matching the change timestamp `AuthStore` writes on role updates.
-
 **S-8 — A's `operations.py` backup/restore is more validated than B's store methods.** A's `database_health` checks `integrity_check` + `foreign_key_check` + `schema_version == 2` before copying; B's `backup()`/`restore()` perform a raw online backup and reconnect without a post-restore integrity/schema check. When B's store methods are completed into CLI/API, B's methods should be hardened along the lines of A's `operations.py` (this is a genuine synergy, not a conflict).
+
+**S-9 — Password reset is tenant-scoped and revokes sessions (verified, resolved).** `POST /auth/reset-password` is admin-only and resolves the target by email. A company-scoped administrator may only reset users in its own company; any other target is rejected with `403 cross_tenant_scope`, so the company-less bootstrap account `admin@local` stays reachable only by an unscoped administrator. The password change and the session revocation are one transaction (`UPDATE users SET password_hash = ?, updated_at = ?` plus `DELETE FROM sessions WHERE user_id = ?`), so all of the target's sessions are invalidated, including the target's own current one; the caller's session survives because it belongs to a different user. The row's `updated_at` now reflects the reset, matching what `AuthStore` writes on role updates.
 
 ### Not yet assessed (specific, attributable)
 
