@@ -13,7 +13,7 @@ from ..db import AuthStore
 from ..deps import admin_only, company_scope, get_auth, get_current_user, get_store
 from ..exceptions import bad_request, conflict, forbidden, not_found, unauthorized
 from ..models.schemas import LoginRequest, RegisterRequest
-from ..security import hash_password
+from ..security import hash_password, now_iso
 
 router = APIRouter()
 
@@ -128,8 +128,8 @@ def reset_password(
     try:
         # Update password hash in database
         auth.connection.execute(
-            "UPDATE users SET password_hash = ? WHERE id = ?",
-            (hash_password(payload.password), user["id"]),
+            "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?",
+            (hash_password(payload.password), now_iso(), user["id"]),
         )
         # Invalidate all sessions for this user after password change - atomic with password update
         auth.connection.execute("DELETE FROM sessions WHERE user_id = ?", (user["id"],))

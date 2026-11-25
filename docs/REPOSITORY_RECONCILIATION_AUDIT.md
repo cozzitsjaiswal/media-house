@@ -175,12 +175,13 @@ File: `media_house/store.py` (`backup` at line 2237, `restore` at 2260). `test_s
 
 **S-7 — Audit events schema extrapolation.** `AuditOut` lacks `tenant_id`/`actor_id`; retention policy is documented as "draft for founder decision" (`docs/DATA_RETENTION.md`) and no retention job exists. **Improvement**.
 
+**S-9 — Password reset is tenant-scoped and revokes sessions (verified, resolved).** `POST /auth/reset-password` is admin-only and resolves the target by email. A company-scoped administrator may only reset users in its own company; any other target is rejected with `403 cross_tenant_scope`, so the company-less bootstrap account `admin@local` stays reachable only by an unscoped administrator. The change is a single transaction: `UPDATE users SET password_hash = ?, updated_at = ?` plus `DELETE FROM sessions WHERE user_id = ?`, with a rollback if either statement fails. Every session of the target user is therefore invalidated, including the target's own current session; the caller's session is untouched because it belongs to a different user. The row's `updated_at` now reflects the reset, matching the change timestamp `AuthStore` writes on role updates.
+
 **S-8 — A's `operations.py` backup/restore is more validated than B's store methods.** A's `database_health` checks `integrity_check` + `foreign_key_check` + `schema_version == 2` before copying; B's `backup()`/`restore()` perform a raw online backup and reconnect without a post-restore integrity/schema check. When B's store methods are completed into CLI/API, B's methods should be hardened along the lines of A's `operations.py` (this is a genuine synergy, not a conflict).
 
 ### Not yet assessed (specific, attributable)
 
 - B's `audit_events` table columns (does it have `tenant_id`/`user_id`?). Verify by reading the schema near `audit_events` in B's `store.py` and comparing with A's `audit_events` (`actor` only).
-- B's `reset-password` endpoint does not invalidate the caller's own session (documented in the code comment). Acceptable design decision, but requires founder confirmation.
 - A's `store.py` audit-write behavior (which operations call `audit_events` and with what `actor` value).
 
 ---
