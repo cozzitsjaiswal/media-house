@@ -21,6 +21,13 @@ _SALT_BYTES = 16
 _TOKEN_TTL_DAYS = 7
 INVITATION_TTL_DAYS = 7
 PASSWORD_RESET_TTL_DAYS = 1
+
+# Password length policy for every path that sets a password. The minimum keeps
+# trivially guessable credentials out of the database; the maximum bounds the
+# PBKDF2 work spent on caller-supplied input. Sign-in deliberately does not
+# enforce this, so accounts that predate the policy keep working.
+MIN_PASSWORD_LENGTH = 8
+MAX_PASSWORD_LENGTH = 128
 _ROLE_ADMIN = "admin"
 _ROLE_OPERATOR = "operator"
 _ROLE_VIEWER = "viewer"
@@ -55,6 +62,15 @@ def verify_password(password: str, stored: str) -> bool:
 # response time does not reveal whether an email address is registered. The
 # salt and derived key are random and discarded; no password matches them.
 DUMMY_PASSWORD_HASH = hash_password(secrets.token_urlsafe(32))
+
+
+def password_policy_error(password: str) -> str | None:
+    """Return why ``password`` may not be stored, or ``None`` when it may."""
+    if len(password) < MIN_PASSWORD_LENGTH:
+        return f"password must be at least {MIN_PASSWORD_LENGTH} characters"
+    if len(password) > MAX_PASSWORD_LENGTH:
+        return f"password must be at most {MAX_PASSWORD_LENGTH} characters"
+    return None
 
 
 def new_token() -> str:

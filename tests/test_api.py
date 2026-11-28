@@ -58,7 +58,7 @@ class APIHighLevelTest(unittest.TestCase):
         return {"Authorization": f"Bearer {r.json()['token']}"}
 
     def operator_headers(self):
-        r = self.client.post("/api/auth/login", json={"email": "operator@local", "password": "pw"})
+        r = self.client.post("/api/auth/login", json={"email": "operator@local", "password": "correct-horse"})
         self.assertEqual(r.status_code, 200, r.text)
         return {"Authorization": f"Bearer {r.json()['token']}"}
 
@@ -93,11 +93,11 @@ class APIHighLevelTest(unittest.TestCase):
         admin = self.admin_headers()
         r = self.client.post(
             "/api/auth/register",
-            json={"email": "extra@local", "password": "pw", "name": "Extra", "role": "viewer"},
+            json={"email": "extra@local", "password": "correct-horse", "name": "Extra", "role": "viewer"},
             headers=admin,
         )
         self.assertEqual(r.status_code, 201)
-        r = self.client.post("/api/auth/login", json={"email": "extra@local", "password": "pw"})
+        r = self.client.post("/api/auth/login", json={"email": "extra@local", "password": "correct-horse"})
         self.assertEqual(r.status_code, 200)
         me = self.client.get("/api/auth/me", headers={"Authorization": f"Bearer {r.json()['token']}"})
         self.assertEqual(me.status_code, 200)
@@ -107,22 +107,22 @@ class APIHighLevelTest(unittest.TestCase):
         admin = self.admin_headers()
         r = self.client.post(
             "/api/auth/register",
-            json={"email": "viewer@local", "password": "pw", "name": "Viewer", "role": "viewer"},
+            json={"email": "viewer@local", "password": "correct-horse", "name": "Viewer", "role": "viewer"},
             headers=admin,
         )
         self.assertEqual(r.status_code, 201)
-        r = self.client.post("/api/auth/login", json={"email": "viewer@local", "password": "pw"})
+        r = self.client.post("/api/auth/login", json={"email": "viewer@local", "password": "correct-horse"})
         self.assertEqual(r.status_code, 200)
         viewer_headers = {"Authorization": f"Bearer {r.json()['token']}"}
         r = self.client.post(
             "/api/auth/register",
-            json={"email": "another@local", "password": "pw", "name": "Another", "role": "admin"},
+            json={"email": "another@local", "password": "correct-horse", "name": "Another", "role": "admin"},
             headers=viewer_headers,
         )
         self.assertEqual(r.status_code, 403)
         r = self.client.post(
             "/api/auth/register",
-            json={"email": "owner@local", "password": "pw", "name": "Owner", "role": "admin"},
+            json={"email": "owner@local", "password": "correct-horse", "name": "Owner", "role": "admin"},
             headers=admin,
         )
         self.assertEqual(r.status_code, 201)
@@ -131,19 +131,19 @@ class APIHighLevelTest(unittest.TestCase):
         admin = self.admin_headers()
         r = self.client.post(
             "/api/auth/register",
-            json={"email": "reset@local", "password": "old-pw", "name": "Reset", "role": "viewer"},
+            json={"email": "reset@local", "password": "old-password-1", "name": "Reset", "role": "viewer"},
             headers=admin,
         )
         self.assertEqual(r.status_code, 201, r.text)
         victim = self.client.post(
-            "/api/auth/login", json={"email": "reset@local", "password": "old-pw"}
+            "/api/auth/login", json={"email": "reset@local", "password": "old-password-1"}
         )
         self.assertEqual(victim.status_code, 200, victim.text)
         victim_headers = {"Authorization": f"Bearer {victim.json()['token']}"}
 
         r = self.client.post(
             "/api/auth/reset-password",
-            json={"email": "reset@local", "password": "new-pw"},
+            json={"email": "reset@local", "password": "new-password-1"},
             headers=admin,
         )
         self.assertEqual(r.status_code, 204, r.text)
@@ -151,7 +151,7 @@ class APIHighLevelTest(unittest.TestCase):
         # The old password no longer authenticates...
         self.assertEqual(
             self.client.post(
-                "/api/auth/login", json={"email": "reset@local", "password": "old-pw"}
+                "/api/auth/login", json={"email": "reset@local", "password": "old-password-1"}
             ).status_code,
             401,
         )
@@ -161,7 +161,7 @@ class APIHighLevelTest(unittest.TestCase):
         )
         # ...and the new password works.
         fresh = self.client.post(
-            "/api/auth/login", json={"email": "reset@local", "password": "new-pw"}
+            "/api/auth/login", json={"email": "reset@local", "password": "new-password-1"}
         )
         self.assertEqual(fresh.status_code, 200, fresh.text)
         self.assertEqual(fresh.json()["user"]["email"], "reset@local")
@@ -170,7 +170,7 @@ class APIHighLevelTest(unittest.TestCase):
         admin = self.admin_headers()
         r = self.client.post(
             "/api/auth/register",
-            json={"email": "stamp@local", "password": "old-pw", "name": "Stamp", "role": "viewer"},
+            json={"email": "stamp@local", "password": "old-password-1", "name": "Stamp", "role": "viewer"},
             headers=admin,
         )
         self.assertEqual(r.status_code, 201, r.text)
@@ -187,7 +187,7 @@ class APIHighLevelTest(unittest.TestCase):
 
         r = self.client.post(
             "/api/auth/reset-password",
-            json={"email": "stamp@local", "password": "new-pw"},
+            json={"email": "stamp@local", "password": "new-password-1"},
             headers=admin,
         )
         self.assertEqual(r.status_code, 204, r.text)
@@ -203,11 +203,11 @@ class APIHighLevelTest(unittest.TestCase):
 
         r = self.client.post(
             "/api/auth/register",
-            json={"email": "op@local", "password": "pw", "name": "Op", "role": "operator"},
+            json={"email": "op@local", "password": "correct-horse", "name": "Op", "role": "operator"},
             headers=admin,
         )
         self.assertEqual(r.status_code, 201, r.text)
-        op = self.client.post("/api/auth/login", json={"email": "op@local", "password": "pw"})
+        op = self.client.post("/api/auth/login", json={"email": "op@local", "password": "correct-horse"})
         op_headers = {"Authorization": f"Bearer {op.json()['token']}"}
         self.assertEqual(
             self.client.post("/api/auth/reset-password", json=body, headers=op_headers).status_code,
@@ -217,7 +217,7 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(
             self.client.post(
                 "/api/auth/reset-password",
-                json={"email": "missing@local", "password": "pw"},
+                json={"email": "missing@local", "password": "correct-horse"},
                 headers=admin,
             ).status_code,
             404,
@@ -226,6 +226,168 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(
             self.client.post(
                 "/api/auth/login", json={"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}
+            ).status_code,
+            200,
+        )
+
+    def test_register_enforces_password_length_policy(self):
+        admin = self.admin_headers()
+        for password in ("", "short", "x" * 129):
+            with self.subTest(length=len(password)):
+                self.assertEqual(
+                    self.client.post(
+                        "/api/auth/register",
+                        json={
+                            "email": "policy@local",
+                            "password": password,
+                            "name": "Policy",
+                            "role": "viewer",
+                        },
+                        headers=admin,
+                    ).json()["detail"]["code"],
+                    "invalid_password",
+                )
+        self.assertIsNone(self.client.app.state.auth.get_user_by_email("policy@local"))
+
+        # The boundaries themselves are accepted.
+        for password in ("x" * 8, "x" * 128):
+            with self.subTest(length=len(password)):
+                created = self.client.post(
+                    "/api/auth/register",
+                    json={
+                        "email": f"policy{len(password)}@local",
+                        "password": password,
+                        "name": "Policy",
+                        "role": "viewer",
+                    },
+                    headers=admin,
+                )
+                self.assertEqual(created.status_code, 201, created.text)
+
+    def test_invitation_accept_enforces_password_length_policy(self):
+        headers, _alice = self._two_tenant_fixture()
+        scoped_admin = self._scoped_admin(headers)
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/invitations",
+                json={"email": "hire@local", "name": "Hire", "role": "operator", "company_id": 1},
+                headers=scoped_admin,
+            ).status_code,
+            202,
+        )
+        invitations = self.client.get("/api/auth/invitations", headers=scoped_admin).json()
+        invitation_id = next(row["id"] for row in invitations if row["email"] == "hire@local")
+        token = self.client.post(
+            f"/api/auth/invitations/{invitation_id}/link", headers=headers
+        ).json()["token"]
+
+        for password in ("", "short", "x" * 129):
+            with self.subTest(length=len(password)):
+                rejected = self.client.post(
+                    f"/api/auth/invitations/{token}/accept", json={"password": password}
+                )
+                self.assertEqual(rejected.status_code, 400, rejected.text)
+                self.assertEqual(rejected.json()["detail"]["code"], "invalid_password")
+        self.assertIsNone(self.client.app.state.auth.get_user_by_email("hire@local"))
+
+        # A rejected attempt does not consume the single-use link.
+        accepted = self.client.post(
+            f"/api/auth/invitations/{token}/accept", json={"password": "x" * 8}
+        )
+        self.assertEqual(accepted.status_code, 201, accepted.text)
+
+    def test_password_reset_accept_enforces_password_length_policy(self):
+        headers, _alice = self._two_tenant_fixture()
+        created = self.client.post(
+            "/api/auth/register",
+            json={
+                "email": "reset@local",
+                "password": "old-password-1",
+                "name": "Reset",
+                "role": "viewer",
+                "company_id": 1,
+            },
+            headers=headers,
+        )
+        user_id = created.json()["user"]["id"]
+        requested = self.client.post(
+            f"/api/auth/users/{user_id}/password-reset", headers=headers
+        )
+        reset_id = requested.json()["reset_id"]
+        token = self.client.post(
+            f"/api/auth/password-resets/{reset_id}/link", headers=headers
+        ).json()["token"]
+
+        for password in ("", "short", "x" * 129):
+            with self.subTest(length=len(password)):
+                rejected = self.client.post(
+                    f"/api/auth/password-resets/{token}/accept", json={"password": password}
+                )
+                self.assertEqual(rejected.status_code, 400, rejected.text)
+                self.assertEqual(rejected.json()["detail"]["code"], "invalid_password")
+
+        # The original password still works, and the link is still redeemable.
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login", json={"email": "reset@local", "password": "old-password-1"}
+            ).status_code,
+            200,
+        )
+        accepted = self.client.post(
+            f"/api/auth/password-resets/{token}/accept", json={"password": "x" * 8}
+        )
+        self.assertEqual(accepted.status_code, 200, accepted.text)
+
+    def test_direct_admin_reset_enforces_password_length_policy(self):
+        admin = self.admin_headers()
+        created = self.client.post(
+            "/api/auth/register",
+            json={
+                "email": "direct@local",
+                "password": "old-password-1",
+                "name": "Direct",
+                "role": "viewer",
+            },
+            headers=admin,
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+
+        for password in ("", "short", "x" * 129):
+            with self.subTest(length=len(password)):
+                rejected = self.client.post(
+                    "/api/auth/reset-password",
+                    json={"email": "direct@local", "password": password},
+                    headers=admin,
+                )
+                self.assertEqual(rejected.status_code, 400, rejected.text)
+                self.assertEqual(rejected.json()["detail"]["code"], "invalid_password")
+
+        # Every rejection left the old password in place and no session revoked
+        # to no purpose; an in-policy reset still works.
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login", json={"email": "direct@local", "password": "old-password-1"}
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/reset-password",
+                json={"email": "direct@local", "password": "x" * 8},
+                headers=admin,
+            ).status_code,
+            204,
+        )
+
+    def test_sign_in_does_not_enforce_the_password_policy(self):
+        # Accounts created before the policy keep their short password and can
+        # still sign in; only setting a password is now policed.
+        self.client.app.state.auth.create_user(
+            email="legacy@local", password="pw", name="Legacy", role="viewer"
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login", json={"email": "legacy@local", "password": "pw"}
             ).status_code,
             200,
         )
@@ -242,7 +404,7 @@ class APIHighLevelTest(unittest.TestCase):
         )
         r = self.client.post(
             "/api/auth/register",
-            json={"email": "created@local", "password": "pw", "name": "Created", "role": "operator", "company_id": 1},
+            json={"email": "created@local", "password": "correct-horse", "name": "Created", "role": "operator", "company_id": 1},
             headers=admin,
         )
         self.assertEqual(r.status_code, 201, r.text)
@@ -273,7 +435,7 @@ class APIHighLevelTest(unittest.TestCase):
         )
         r = self.client.post(
             "/api/auth/register",
-            json={"email": "audit@local", "password": "old-pw", "name": "Audit", "role": "viewer", "company_id": 1},
+            json={"email": "audit@local", "password": "old-password-1", "name": "Audit", "role": "viewer", "company_id": 1},
             headers=admin,
         )
         self.assertEqual(r.status_code, 201, r.text)
@@ -281,7 +443,7 @@ class APIHighLevelTest(unittest.TestCase):
 
         r = self.client.post(
             "/api/auth/reset-password",
-            json={"email": "audit@local", "password": "new-pw"},
+            json={"email": "audit@local", "password": "new-password-1"},
             headers=admin,
         )
         self.assertEqual(r.status_code, 204, r.text)
@@ -315,14 +477,14 @@ class APIHighLevelTest(unittest.TestCase):
         # must still answer 201 and leave the account usable.
         r = self.client.post(
             "/api/auth/register",
-            json={"email": "auditfail@local", "password": "pw", "name": "AF", "role": "viewer"},
+            json={"email": "auditfail@local", "password": "correct-horse", "name": "AF", "role": "viewer"},
             headers=admin,
         )
         self.assertEqual(r.status_code, 201, r.text)
         self.assertEqual(r.headers["X-Audit-Recorded"], "false")
         self.assertEqual(
             self.client.post(
-                "/api/auth/login", json={"email": "auditfail@local", "password": "pw"}
+                "/api/auth/login", json={"email": "auditfail@local", "password": "correct-horse"}
             ).status_code,
             200,
         )
@@ -330,14 +492,14 @@ class APIHighLevelTest(unittest.TestCase):
         # A password reset already changed the credential; it must not 500.
         r = self.client.post(
             "/api/auth/reset-password",
-            json={"email": "auditfail@local", "password": "new-pw"},
+            json={"email": "auditfail@local", "password": "new-password-1"},
             headers=admin,
         )
         self.assertEqual(r.status_code, 204, r.text)
         self.assertEqual(r.headers["X-Audit-Recorded"], "false")
         self.assertEqual(
             self.client.post(
-                "/api/auth/login", json={"email": "auditfail@local", "password": "new-pw"}
+                "/api/auth/login", json={"email": "auditfail@local", "password": "new-password-1"}
             ).status_code,
             200,
         )
@@ -371,7 +533,7 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(
             self.client.post(
                 "/api/auth/register",
-                json={"email": "throttle@local", "password": "pw", "name": "T", "role": "viewer"},
+                json={"email": "throttle@local", "password": "correct-horse", "name": "T", "role": "viewer"},
                 headers=admin,
             ).status_code,
             201,
@@ -394,7 +556,7 @@ class APIHighLevelTest(unittest.TestCase):
         # Even the correct password is refused while the lockout is active.
         self.assertEqual(
             self.client.post(
-                "/api/auth/login", json={"email": "throttle@local", "password": "pw"}
+                "/api/auth/login", json={"email": "throttle@local", "password": "correct-horse"}
             ).status_code,
             429,
         )
@@ -453,7 +615,7 @@ class APIHighLevelTest(unittest.TestCase):
             self.assertEqual(
                 self.client.post(
                     "/api/auth/register",
-                    json={"email": email, "password": "pw", "name": email, "role": "viewer"},
+                    json={"email": email, "password": "correct-horse", "name": email, "role": "viewer"},
                     headers=admin,
                 ).status_code,
                 201,
@@ -469,7 +631,7 @@ class APIHighLevelTest(unittest.TestCase):
         # A successful sign-in resets that account's counter...
         self.assertEqual(
             self.client.post(
-                "/api/auth/login", json={"email": "one@local", "password": "pw"}
+                "/api/auth/login", json={"email": "one@local", "password": "correct-horse"}
             ).status_code,
             200,
         )
@@ -483,7 +645,7 @@ class APIHighLevelTest(unittest.TestCase):
         # ...so it is one short of the lockout, and other accounts are untouched.
         self.assertEqual(
             self.client.post(
-                "/api/auth/login", json={"email": "two@local", "password": "pw"}
+                "/api/auth/login", json={"email": "two@local", "password": "correct-horse"}
             ).status_code,
             200,
         )
@@ -509,7 +671,7 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(
             self.client.post(
                 "/api/auth/register",
-                json={"email": "beta@local", "password": "beta-pw", "name": "Beta", "role": "viewer", "company_id": 2},
+                json={"email": "beta@local", "password": "beta-password-1", "name": "Beta", "role": "viewer", "company_id": 2},
                 headers=admin,
             ).status_code,
             201,
@@ -517,16 +679,16 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(
             self.client.post(
                 "/api/auth/register",
-                json={"email": "admin1@local", "password": "pw", "name": "Admin One", "role": "admin", "company_id": 1},
+                json={"email": "admin1@local", "password": "correct-horse", "name": "Admin One", "role": "admin", "company_id": 1},
                 headers=admin,
             ).status_code,
             201,
         )
-        r = self.client.post("/api/auth/login", json={"email": "admin1@local", "password": "pw"})
+        r = self.client.post("/api/auth/login", json={"email": "admin1@local", "password": "correct-horse"})
         self.assertEqual(r.status_code, 200, r.text)
         scoped_admin = {"Authorization": f"Bearer {r.json()['token']}"}
 
-        def reset(email: str, password: str = "pwned") -> int:
+        def reset(email: str, password: str = "pwned-password") -> int:
             return self.client.post(
                 "/api/auth/reset-password",
                 json={"email": email, "password": password},
@@ -541,12 +703,12 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(
             self.client.post(
                 "/api/auth/reset-password",
-                json={"email": "nobody@local", "password": "pwned"},
+                json={"email": "nobody@local", "password": "pwned-password"},
                 headers=scoped_admin,
             ).json(),
             self.client.post(
                 "/api/auth/reset-password",
-                json={"email": "beta@local", "password": "pwned"},
+                json={"email": "beta@local", "password": "pwned-password"},
                 headers=scoped_admin,
             ).json(),
         )
@@ -556,7 +718,7 @@ class APIHighLevelTest(unittest.TestCase):
         # The rejected attempts changed nothing: both still log in.
         self.assertEqual(
             self.client.post(
-                "/api/auth/login", json={"email": "beta@local", "password": "beta-pw"}
+                "/api/auth/login", json={"email": "beta@local", "password": "beta-password-1"}
             ).status_code,
             200,
         )
@@ -569,13 +731,13 @@ class APIHighLevelTest(unittest.TestCase):
         # The in-company reset took effect.
         self.assertEqual(
             self.client.post(
-                "/api/auth/login", json={"email": "alice@local", "password": "pw"}
+                "/api/auth/login", json={"email": "alice@local", "password": "correct-horse"}
             ).status_code,
             401,
         )
         self.assertEqual(
             self.client.post(
-                "/api/auth/login", json={"email": "alice@local", "password": "pwned"}
+                "/api/auth/login", json={"email": "alice@local", "password": "pwned-password"}
             ).status_code,
             200,
         )
@@ -635,10 +797,10 @@ class APIHighLevelTest(unittest.TestCase):
         )
         self.client.post(
             "/api/auth/register",
-            json={"email": "viewer@local", "password": "pw", "name": "Viewer", "role": "viewer", "company_id": 1},
+            json={"email": "viewer@local", "password": "correct-horse", "name": "Viewer", "role": "viewer", "company_id": 1},
             headers=headers,
         )
-        r = self.client.post("/api/auth/login", json={"email": "viewer@local", "password": "pw"})
+        r = self.client.post("/api/auth/login", json={"email": "viewer@local", "password": "correct-horse"})
         viewer_headers = {"Authorization": f"Bearer {r.json()['token']}"}
         r = self.client.post(
             "/api/prospects",
@@ -796,24 +958,24 @@ class APIHighLevelTest(unittest.TestCase):
         # operator with a machine actor name is rejected
         self.client.post(
             "/api/auth/register",
-            json={"email": "ai-agent@local", "password": "pw", "name": "ai-agent", "role": "operator", "company_id": 1},
+            json={"email": "ai-agent@local", "password": "correct-horse", "name": "ai-agent", "role": "operator", "company_id": 1},
             headers=headers,
         )
         r = self.client.post(
             f"/api/client-requirements/{rid}/approve",
-            headers={"Authorization": f"Bearer {self.client.post('/api/auth/login', json={'email': 'ai-agent@local', 'password': 'pw'}).json()['token']}"},
+            headers={"Authorization": f"Bearer {self.client.post('/api/auth/login', json={'email': 'ai-agent@local', 'password': 'correct-horse'}).json()['token']}"},
         )
         self.assertEqual(r.status_code, 401)
 
         # viewer is not a member of the approval role
         self.client.post(
             "/api/auth/register",
-            json={"email": "staff@local", "password": "pw", "name": "Staff", "role": "viewer", "company_id": 1},
+            json={"email": "staff@local", "password": "correct-horse", "name": "Staff", "role": "viewer", "company_id": 1},
             headers=headers,
         )
         r = self.client.post(
             f"/api/client-requirements/{rid}/approve",
-            headers={"Authorization": f"Bearer {self.client.post('/api/auth/login', json={'email': 'staff@local', 'password': 'pw'}).json()['token']}"},
+            headers={"Authorization": f"Bearer {self.client.post('/api/auth/login', json={'email': 'staff@local', 'password': 'correct-horse'}).json()['token']}"},
         )
         self.assertEqual(r.status_code, 403)
 
@@ -856,12 +1018,12 @@ class APIHighLevelTest(unittest.TestCase):
 
         self.client.post(
             "/api/auth/register",
-            json={"email": "agent@local", "password": "pw", "name": "agent", "role": "operator", "company_id": 1},
+            json={"email": "agent@local", "password": "correct-horse", "name": "agent", "role": "operator", "company_id": 1},
             headers=headers,
         )
         r = self.client.post(
             f"/api/client-requirements/{rid}/approve",
-            headers={"Authorization": f"Bearer {self.client.post('/api/auth/login', json={'email': 'agent@local', 'password': 'pw'}).json()['token']}"},
+            headers={"Authorization": f"Bearer {self.client.post('/api/auth/login', json={'email': 'agent@local', 'password': 'correct-horse'}).json()['token']}"},
         )
         self.assertEqual(r.status_code, 401)
 
@@ -915,8 +1077,8 @@ class APIHighLevelTest(unittest.TestCase):
         self.client.post("/api/prospects", json={"company_id": 2, "region": "Maharashtra", "industry": "agri-tech", "company_name": "OtherCo"}, headers=headers)
 
         # create a company-scoped operator for company 1
-        self.client.post("/api/auth/register", json={"email": "alice@local", "password": "pw", "name": "Alice", "role": "operator", "company_id": 1}, headers=headers)
-        r = self.client.post("/api/auth/login", json={"email": "alice@local", "password": "pw"})
+        self.client.post("/api/auth/register", json={"email": "alice@local", "password": "correct-horse", "name": "Alice", "role": "operator", "company_id": 1}, headers=headers)
+        r = self.client.post("/api/auth/login", json={"email": "alice@local", "password": "correct-horse"})
         self.assertEqual(r.status_code, 200)
         alice = {"Authorization": f"Bearer {r.json()['token']}"}
 
@@ -928,8 +1090,8 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(self.client.get(f"/api/meetings/{meeting_id}").status_code, 401)
 
         # company 2 operator cannot view company 1 meeting -> 404
-        self.client.post("/api/auth/register", json={"email": "bob@local", "password": "pw", "name": "Bob", "role": "operator", "company_id": 2}, headers=headers)
-        r = self.client.post("/api/auth/login", json={"email": "bob@local", "password": "pw"})
+        self.client.post("/api/auth/register", json={"email": "bob@local", "password": "correct-horse", "name": "Bob", "role": "operator", "company_id": 2}, headers=headers)
+        r = self.client.post("/api/auth/login", json={"email": "bob@local", "password": "correct-horse"})
         self.assertEqual(r.status_code, 200)
         bob = {"Authorization": f"Bearer {r.json()['token']}"}
         resp = self.client.get(f"/api/meetings/{meeting_id}", headers=bob)
@@ -958,8 +1120,8 @@ class APIHighLevelTest(unittest.TestCase):
         for company_id, name in ((1, "CreateCo"), (2, "OtherCo")):
             self.client.post("/api/companies", json={"name": name, "region": "Maharashtra", "industry": "agri-tech"}, headers=headers)
             self.client.post("/api/prospects", json={"company_id": company_id, "region": "Maharashtra", "industry": "agri-tech", "company_name": name}, headers=headers)
-        self.client.post("/api/auth/register", json={"email": "alice@local", "password": "pw", "name": "Alice", "role": "operator", "company_id": 1}, headers=headers)
-        r = self.client.post("/api/auth/login", json={"email": "alice@local", "password": "pw"})
+        self.client.post("/api/auth/register", json={"email": "alice@local", "password": "correct-horse", "name": "Alice", "role": "operator", "company_id": 1}, headers=headers)
+        r = self.client.post("/api/auth/login", json={"email": "alice@local", "password": "correct-horse"})
         self.assertEqual(r.status_code, 200)
         alice = {"Authorization": f"Bearer {r.json()['token']}"}
 
@@ -1033,8 +1195,8 @@ class APIHighLevelTest(unittest.TestCase):
         headers = self.admin_headers()
         self.client.post("/api/companies", json={"name": "TzCo", "region": "Maharashtra", "industry": "agri-tech"}, headers=headers)
         self.client.post("/api/prospects", json={"company_id": 1, "region": "Maharashtra", "industry": "agri-tech", "company_name": "TzCo"}, headers=headers)
-        self.client.post("/api/auth/register", json={"email": "alice@local", "password": "pw", "name": "Alice", "role": "operator", "company_id": 1}, headers=headers)
-        r = self.client.post("/api/auth/login", json={"email": "alice@local", "password": "pw"})
+        self.client.post("/api/auth/register", json={"email": "alice@local", "password": "correct-horse", "name": "Alice", "role": "operator", "company_id": 1}, headers=headers)
+        r = self.client.post("/api/auth/login", json={"email": "alice@local", "password": "correct-horse"})
         self.assertEqual(r.status_code, 200)
         alice = {"Authorization": f"Bearer {r.json()['token']}"}
 
@@ -1064,8 +1226,8 @@ class APIHighLevelTest(unittest.TestCase):
         # the bootstrap admin has no company, so it cannot create a meeting
         self.assertEqual(self.client.post("/api/meetings", json=body, headers=headers).status_code, 403)
 
-        self.client.post("/api/auth/register", json={"email": "alice@local", "password": "pw", "name": "Alice", "role": "operator", "company_id": 1}, headers=headers)
-        r = self.client.post("/api/auth/login", json={"email": "alice@local", "password": "pw"})
+        self.client.post("/api/auth/register", json={"email": "alice@local", "password": "correct-horse", "name": "Alice", "role": "operator", "company_id": 1}, headers=headers)
+        r = self.client.post("/api/auth/login", json={"email": "alice@local", "password": "correct-horse"})
         self.assertEqual(r.status_code, 200)
         alice = {"Authorization": f"Bearer {r.json()['token']}"}
 
@@ -1085,8 +1247,8 @@ class APIHighLevelTest(unittest.TestCase):
         headers = self.admin_headers()
         self.client.post("/api/companies", json={"name": "LifeCo", "region": "Maharashtra", "industry": "agri-tech"}, headers=headers)
         self.client.post("/api/prospects", json={"company_id": 1, "region": "Maharashtra", "industry": "agri-tech", "company_name": "LifeCo"}, headers=headers)
-        self.client.post("/api/auth/register", json={"email": "alice@local", "password": "pw", "name": "Alice", "role": "operator", "company_id": 1}, headers=headers)
-        r = self.client.post("/api/auth/login", json={"email": "alice@local", "password": "pw"})
+        self.client.post("/api/auth/register", json={"email": "alice@local", "password": "correct-horse", "name": "Alice", "role": "operator", "company_id": 1}, headers=headers)
+        r = self.client.post("/api/auth/login", json={"email": "alice@local", "password": "correct-horse"})
         self.assertEqual(r.status_code, 200)
         alice = {"Authorization": f"Bearer {r.json()['token']}"}
 
@@ -1116,11 +1278,11 @@ class APIHighLevelTest(unittest.TestCase):
         for company_id, name in ((1, "DetachedCo"), (2, "RivalCo")):
             self.client.post("/api/companies", json={"name": name, "region": "Maharashtra", "industry": "agri-tech"}, headers=headers)
             self.client.post("/api/prospects", json={"company_id": company_id, "region": "Maharashtra", "industry": "agri-tech", "company_name": name}, headers=headers)
-        self.client.post("/api/auth/register", json={"email": "alice@local", "password": "pw", "name": "Alice", "role": "operator", "company_id": 1}, headers=headers)
-        self.client.post("/api/auth/register", json={"email": "bob@local", "password": "pw", "name": "Bob", "role": "operator", "company_id": 2}, headers=headers)
-        r = self.client.post("/api/auth/login", json={"email": "alice@local", "password": "pw"})
+        self.client.post("/api/auth/register", json={"email": "alice@local", "password": "correct-horse", "name": "Alice", "role": "operator", "company_id": 1}, headers=headers)
+        self.client.post("/api/auth/register", json={"email": "bob@local", "password": "correct-horse", "name": "Bob", "role": "operator", "company_id": 2}, headers=headers)
+        r = self.client.post("/api/auth/login", json={"email": "alice@local", "password": "correct-horse"})
         alice = {"Authorization": f"Bearer {r.json()['token']}"}
-        r = self.client.post("/api/auth/login", json={"email": "bob@local", "password": "pw"})
+        r = self.client.post("/api/auth/login", json={"email": "bob@local", "password": "correct-horse"})
         bob = {"Authorization": f"Bearer {r.json()['token']}"}
 
         created = self.client.post("/api/meetings", json={"prospect_id": 1, "title": "History", "scheduled_at": "2026-11-01T10:00:00Z", "timezone": "UTC"}, headers=alice)
@@ -1168,8 +1330,8 @@ class APIHighLevelTest(unittest.TestCase):
         headers = self.admin_headers()
         self.client.post("/api/companies", json={"name": "ZoneCo", "region": "Maharashtra", "industry": "agri-tech"}, headers=headers)
         self.client.post("/api/prospects", json={"company_id": 1, "region": "Maharashtra", "industry": "agri-tech", "company_name": "ZoneCo"}, headers=headers)
-        self.client.post("/api/auth/register", json={"email": "alice@local", "password": "pw", "name": "Alice", "role": "operator", "company_id": 1}, headers=headers)
-        r = self.client.post("/api/auth/login", json={"email": "alice@local", "password": "pw"})
+        self.client.post("/api/auth/register", json={"email": "alice@local", "password": "correct-horse", "name": "Alice", "role": "operator", "company_id": 1}, headers=headers)
+        r = self.client.post("/api/auth/login", json={"email": "alice@local", "password": "correct-horse"})
         alice = {"Authorization": f"Bearer {r.json()['token']}"}
 
         base = {"prospect_id": 1, "title": "Zoned", "scheduled_at": "2026-11-01T10:00:00Z"}
@@ -1253,8 +1415,8 @@ class APIHighLevelTest(unittest.TestCase):
         headers = self.admin_headers()
         self.client.post("/api/companies", json={"name": "TimeCo", "region": "Maharashtra", "industry": "agri-tech"}, headers=headers)
         self.client.post("/api/prospects", json={"company_id": 1, "region": "Maharashtra", "industry": "agri-tech", "company_name": "TimeCo"}, headers=headers)
-        self.client.post("/api/auth/register", json={"email": "alice@local", "password": "pw", "name": "Alice", "role": "operator", "company_id": 1}, headers=headers)
-        r = self.client.post("/api/auth/login", json={"email": "alice@local", "password": "pw"})
+        self.client.post("/api/auth/register", json={"email": "alice@local", "password": "correct-horse", "name": "Alice", "role": "operator", "company_id": 1}, headers=headers)
+        r = self.client.post("/api/auth/login", json={"email": "alice@local", "password": "correct-horse"})
         self.assertEqual(r.status_code, 200)
         alice = {"Authorization": f"Bearer {r.json()['token']}"}
         body = {"prospect_id": 1, "title": "Bad", "scheduled_at": "not-a-date", "timezone": "UTC"}
@@ -1266,8 +1428,8 @@ class APIHighLevelTest(unittest.TestCase):
         for company_id, name in ((1, "ScopeCo"), (2, "OtherCo")):
             self.client.post("/api/companies", json={"name": name, "region": "Maharashtra", "industry": "agri-tech"}, headers=headers)
             self.client.post("/api/prospects", json={"company_id": company_id, "region": "Maharashtra", "industry": "agri-tech", "company_name": name}, headers=headers)
-        self.client.post("/api/auth/register", json={"email": "alice@local", "password": "pw", "name": "Alice", "role": "operator", "company_id": 1}, headers=headers)
-        r = self.client.post("/api/auth/login", json={"email": "alice@local", "password": "pw"})
+        self.client.post("/api/auth/register", json={"email": "alice@local", "password": "correct-horse", "name": "Alice", "role": "operator", "company_id": 1}, headers=headers)
+        r = self.client.post("/api/auth/login", json={"email": "alice@local", "password": "correct-horse"})
         self.assertEqual(r.status_code, 200)
         alice = {"Authorization": f"Bearer {r.json()['token']}"}
 
@@ -1326,11 +1488,11 @@ class APIHighLevelTest(unittest.TestCase):
         # whose company matches the proposal's prospect.
         r = self.client.post(
             "/api/auth/register",
-            json={"email": "alice@local", "password": "pw", "name": "Alice", "role": "operator", "company_id": 1},
+            json={"email": "alice@local", "password": "correct-horse", "name": "Alice", "role": "operator", "company_id": 1},
             headers=headers,
         )
         self.assertEqual(r.status_code, 201)
-        r = self.client.post("/api/auth/login", json={"email": "alice@local", "password": "pw"})
+        r = self.client.post("/api/auth/login", json={"email": "alice@local", "password": "correct-horse"})
         self.assertEqual(r.status_code, 200)
         approve_headers = {"Authorization": f"Bearer {r.json()['token']}"}
 
@@ -1419,11 +1581,11 @@ class APIHighLevelTest(unittest.TestCase):
         # Approve: use a company-scoped operator (admin has no company scope)
         r = self.client.post(
             "/api/auth/register",
-            json={"email": "alice@local", "password": "pw", "name": "Alice", "role": "operator", "company_id": 1},
+            json={"email": "alice@local", "password": "correct-horse", "name": "Alice", "role": "operator", "company_id": 1},
             headers=headers,
         )
         self.assertEqual(r.status_code, 201)
-        r = self.client.post("/api/auth/login", json={"email": "alice@local", "password": "pw"})
+        r = self.client.post("/api/auth/login", json={"email": "alice@local", "password": "correct-horse"})
         self.assertEqual(r.status_code, 200)
         approve_headers = {"Authorization": f"Bearer {r.json()['token']}"}
 
@@ -1437,11 +1599,11 @@ class APIHighLevelTest(unittest.TestCase):
         # Transition to SENT: use a company-scoped operator (admin has no company scope)
         r = self.client.post(
             "/api/auth/register",
-            json={"email": "bob@local", "password": "pw", "name": "Bob", "role": "operator", "company_id": 1},
+            json={"email": "bob@local", "password": "correct-horse", "name": "Bob", "role": "operator", "company_id": 1},
             headers=headers,
         )
         self.assertEqual(r.status_code, 201)
-        r = self.client.post("/api/auth/login", json={"email": "bob@local", "password": "pw"})
+        r = self.client.post("/api/auth/login", json={"email": "bob@local", "password": "correct-horse"})
         self.assertEqual(r.status_code, 200)
         bob_headers = {"Authorization": f"Bearer {r.json()['token']}"}
 
@@ -1468,10 +1630,10 @@ class APIHighLevelTest(unittest.TestCase):
         # operator alice is scoped to company Alpha (company_id=1)
         self.client.post(
             "/api/auth/register",
-            json={"email": "alice@local", "password": "pw", "name": "Alice", "role": "operator", "company_id": 1},
+            json={"email": "alice@local", "password": "correct-horse", "name": "Alice", "role": "operator", "company_id": 1},
             headers=headers,
         )
-        r = self.client.post("/api/auth/login", json={"email": "alice@local", "password": "pw"})
+        r = self.client.post("/api/auth/login", json={"email": "alice@local", "password": "correct-horse"})
         self.assertEqual(r.status_code, 200)
         alice = {"Authorization": f"Bearer {r.json()['token']}"}
 
@@ -1486,7 +1648,7 @@ class APIHighLevelTest(unittest.TestCase):
         # beta operator can also serve its own company's prospect (positive control)
         r = self.client.post(
             "/api/auth/register",
-            json={"email": "beta@local", "password": "pw", "name": "Beta User", "role": "operator", "company_id": 2},
+            json={"email": "beta@local", "password": "correct-horse", "name": "Beta User", "role": "operator", "company_id": 2},
             headers=headers,
         )
         self.assertEqual(r.status_code, 201)
@@ -1501,8 +1663,8 @@ class APIHighLevelTest(unittest.TestCase):
         self.client.post("/api/proposals", json={"title": "Alpha SOW", "prospect_id": 1}, headers=headers)
         self.client.post("/api/invoices", json={"proposal_id": 1, "amount": 1000}, headers=headers)
 
-        self.client.post("/api/auth/register", json={"email": "beta@local", "password": "pw", "name": "Beta", "role": "operator", "company_id": 2}, headers=headers)
-        r = self.client.post("/api/auth/login", json={"email": "beta@local", "password": "pw"})
+        self.client.post("/api/auth/register", json={"email": "beta@local", "password": "correct-horse", "name": "Beta", "role": "operator", "company_id": 2}, headers=headers)
+        r = self.client.post("/api/auth/login", json={"email": "beta@local", "password": "correct-horse"})
         self.assertEqual(r.status_code, 200)
         beta = {"Authorization": f"Bearer {r.json()['token']}"}
 
@@ -1590,12 +1752,12 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(
             self.client.post(
                 "/api/auth/register",
-                json={"email": "alice@local", "password": "pw", "name": "Alice", "role": "operator", "company_id": 1},
+                json={"email": "alice@local", "password": "correct-horse", "name": "Alice", "role": "operator", "company_id": 1},
                 headers=headers,
             ).status_code,
             201,
         )
-        r = self.client.post("/api/auth/login", json={"email": "alice@local", "password": "pw"})
+        r = self.client.post("/api/auth/login", json={"email": "alice@local", "password": "correct-horse"})
         self.assertEqual(r.status_code, 200)
         return headers, {"Authorization": f"Bearer {r.json()['token']}"}
 
@@ -2074,10 +2236,10 @@ class APIHighLevelTest(unittest.TestCase):
         )
         self.client.post(
             "/api/auth/register",
-            json={"email": "bob@local", "password": "pw", "name": "Bob", "role": "operator", "company_id": 2},
+            json={"email": "bob@local", "password": "correct-horse", "name": "Bob", "role": "operator", "company_id": 2},
             headers=headers,
         )
-        r = self.client.post("/api/auth/login", json={"email": "bob@local", "password": "pw"})
+        r = self.client.post("/api/auth/login", json={"email": "bob@local", "password": "correct-horse"})
         bob = {"Authorization": f"Bearer {r.json()['token']}"}
         self.assertEqual(self.client.get(f"/api/meetings/{meeting_id}", headers=bob).status_code, 404)
 
@@ -2086,10 +2248,10 @@ class APIHighLevelTest(unittest.TestCase):
         # A viewer with no company is not an owner: it must not name a client.
         self.client.post(
             "/api/auth/register",
-            json={"email": "guest@local", "password": "pw", "name": "Guest", "role": "viewer"},
+            json={"email": "guest@local", "password": "correct-horse", "name": "Guest", "role": "viewer"},
             headers=headers,
         )
-        r = self.client.post("/api/auth/login", json={"email": "guest@local", "password": "pw"})
+        r = self.client.post("/api/auth/login", json={"email": "guest@local", "password": "correct-horse"})
         guest = {"Authorization": f"Bearer {r.json()['token']}"}
         for path in (
             "/api/portal/prospects",
@@ -2117,7 +2279,7 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(
             self.client.post(
                 "/api/auth/register",
-                json={"email": "admin1@local", "password": "pw", "name": "Admin One", "role": "admin", "company_id": 1},
+                json={"email": "admin1@local", "password": "correct-horse", "name": "Admin One", "role": "admin", "company_id": 1},
                 headers=headers,
             ).status_code,
             201,
@@ -2126,19 +2288,19 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(
             self.client.post(
                 "/api/auth/register",
-                json={"email": "beta@local", "password": "pw", "name": "Beta", "role": "viewer", "company_id": 2},
+                json={"email": "beta@local", "password": "correct-horse", "name": "Beta", "role": "viewer", "company_id": 2},
                 headers=headers,
             ).status_code,
             201,
         )
-        r = self.client.post("/api/auth/login", json={"email": "admin1@local", "password": "pw"})
+        r = self.client.post("/api/auth/login", json={"email": "admin1@local", "password": "correct-horse"})
         self.assertEqual(r.status_code, 200)
         scoped_admin = {"Authorization": f"Bearer {r.json()['token']}"}
 
         def attempt(email, *, company_id=1, role="viewer"):
             return self.client.post(
                 "/api/auth/register",
-                json={"email": email, "password": "pw", "name": "X", "role": role, "company_id": company_id},
+                json={"email": email, "password": "correct-horse", "name": "X", "role": role, "company_id": company_id},
                 headers=scoped_admin,
             )
 
@@ -2159,7 +2321,7 @@ class APIHighLevelTest(unittest.TestCase):
         for email in ("ghost@local", "x1@local", "x2@local"):
             self.assertEqual(
                 self.client.post(
-                    "/api/auth/login", json={"email": email, "password": "pw"}
+                    "/api/auth/login", json={"email": email, "password": "correct-horse"}
                 ).status_code,
                 401,
             )
@@ -2168,7 +2330,7 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(
             self.client.post(
                 "/api/auth/register",
-                json={"email": "x3@local", "password": "pw", "name": "X", "role": "operator", "company_id": 1},
+                json={"email": "x3@local", "password": "correct-horse", "name": "X", "role": "operator", "company_id": 1},
                 headers=headers,
             ).status_code,
             201,
@@ -2176,7 +2338,7 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(
             self.client.post(
                 "/api/auth/register",
-                json={"email": "x4@local", "password": "pw", "name": "X", "role": "viewer", "company_id": 999},
+                json={"email": "x4@local", "password": "correct-horse", "name": "X", "role": "viewer", "company_id": 999},
                 headers=headers,
             ).status_code,
             400,
@@ -2190,14 +2352,14 @@ class APIHighLevelTest(unittest.TestCase):
             ("solo@local", "viewer", None),
         )
         for email, role, company_id in registrations:
-            body = {"email": email, "password": "pw", "name": email, "role": role}
+            body = {"email": email, "password": "correct-horse", "name": email, "role": role}
             if company_id is not None:
                 body["company_id"] = company_id
             self.assertEqual(
                 self.client.post("/api/auth/register", json=body, headers=headers).status_code,
                 201,
             )
-        r = self.client.post("/api/auth/login", json={"email": "admin1@local", "password": "pw"})
+        r = self.client.post("/api/auth/login", json={"email": "admin1@local", "password": "correct-horse"})
         self.assertEqual(r.status_code, 200)
         scoped_admin = {"Authorization": f"Bearer {r.json()['token']}"}
 
@@ -2246,7 +2408,7 @@ class APIHighLevelTest(unittest.TestCase):
             "/api/auth/register",
             json={
                 "email": "reset@local",
-                "password": "old-pw",
+                "password": "old-password-1",
                 "name": "Reset",
                 "role": "viewer",
                 "company_id": 1,
@@ -2259,7 +2421,7 @@ class APIHighLevelTest(unittest.TestCase):
         old_sessions = []
         for _ in range(2):
             login = self.client.post(
-                "/api/auth/login", json={"email": "reset@local", "password": "old-pw"}
+                "/api/auth/login", json={"email": "reset@local", "password": "old-password-1"}
             )
             self.assertEqual(login.status_code, 200, login.text)
             old_sessions.append({"Authorization": f"Bearer {login.json()['token']}"})
@@ -2299,7 +2461,7 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(
             self.client.post(
                 f"/api/auth/password-resets/{stale_token}/accept",
-                json={"password": "new-pw"},
+                json={"password": "new-password-1"},
             ).status_code,
             400,
         )
@@ -2308,7 +2470,7 @@ class APIHighLevelTest(unittest.TestCase):
         ).json()["token"]
 
         accepted = self.client.post(
-            f"/api/auth/password-resets/{token}/accept", json={"password": "new-pw"}
+            f"/api/auth/password-resets/{token}/accept", json={"password": "new-password-1"}
         )
         self.assertEqual(accepted.status_code, 200, accepted.text)
         self.assertEqual(accepted.headers["X-Audit-Recorded"], "true")
@@ -2319,13 +2481,13 @@ class APIHighLevelTest(unittest.TestCase):
             self.assertEqual(self.client.get("/api/auth/me", headers=session).status_code, 401)
         self.assertEqual(
             self.client.post(
-                "/api/auth/login", json={"email": "reset@local", "password": "old-pw"}
+                "/api/auth/login", json={"email": "reset@local", "password": "old-password-1"}
             ).status_code,
             401,
         )
         self.assertEqual(
             self.client.post(
-                "/api/auth/login", json={"email": "reset@local", "password": "new-pw"}
+                "/api/auth/login", json={"email": "reset@local", "password": "new-password-1"}
             ).status_code,
             200,
         )
@@ -2333,7 +2495,7 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(
             self.client.post(
                 f"/api/auth/password-resets/{token}/accept",
-                json={"password": "third-pw"},
+                json={"password": "third-password-1"},
             ).status_code,
             400,
         )
@@ -2345,7 +2507,7 @@ class APIHighLevelTest(unittest.TestCase):
             "/api/auth/register",
             json={
                 "email": "beta@local",
-                "password": "pw",
+                "password": "correct-horse",
                 "name": "Beta",
                 "role": "viewer",
                 "company_id": 2,
@@ -2388,12 +2550,12 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(
             self.client.post(
                 "/api/auth/register",
-                json={"email": email, "password": "pw", "name": email, "role": "admin", "company_id": company_id},
+                json={"email": email, "password": "correct-horse", "name": email, "role": "admin", "company_id": company_id},
                 headers=headers,
             ).status_code,
             201,
         )
-        r = self.client.post("/api/auth/login", json={"email": email, "password": "pw"})
+        r = self.client.post("/api/auth/login", json={"email": email, "password": "correct-horse"})
         self.assertEqual(r.status_code, 200, r.text)
         return {"Authorization": f"Bearer {r.json()['token']}"}
 
@@ -2402,7 +2564,7 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(
             self.client.post(
                 "/api/auth/register",
-                json={"email": "beta@local", "password": "pw", "name": "Beta", "role": "viewer", "company_id": 2},
+                json={"email": "beta@local", "password": "correct-horse", "name": "Beta", "role": "viewer", "company_id": 2},
                 headers=headers,
             ).status_code,
             201,
@@ -2454,7 +2616,7 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(self.client.post("/api/auth/login", json={"email": "hire@local", "password": "new-pass"}).status_code, 200)
 
         # The token is single use, and the scoped roster now includes the hire.
-        replay = self.client.post(f"/api/auth/invitations/{token}/accept", json={"password": "again"})
+        replay = self.client.post(f"/api/auth/invitations/{token}/accept", json={"password": "again-password"})
         self.assertEqual(replay.status_code, 400)
         self.assertEqual(replay.json()["detail"]["code"], "invalid_invitation")
         emails = {u["email"] for u in self.client.get("/api/auth/users", headers=scoped_admin).json()}
@@ -2509,15 +2671,15 @@ class APIHighLevelTest(unittest.TestCase):
 
         # An existing address is not duplicated and its password is untouched.
         token = invite_and_link("alice@local")
-        rejected = self.client.post(f"/api/auth/invitations/{token}/accept", json={"password": "hijack"})
+        rejected = self.client.post(f"/api/auth/invitations/{token}/accept", json={"password": "hijack-password"})
         self.assertEqual(rejected.status_code, 400)
         self.assertEqual(rejected.json()["detail"]["code"], "invalid_invitation")
         self.assertEqual(
-            self.client.post("/api/auth/login", json={"email": "alice@local", "password": "pw"}).status_code,
+            self.client.post("/api/auth/login", json={"email": "alice@local", "password": "correct-horse"}).status_code,
             200,
         )
         self.assertEqual(
-            self.client.post("/api/auth/login", json={"email": "alice@local", "password": "hijack"}).status_code,
+            self.client.post("/api/auth/login", json={"email": "alice@local", "password": "hijack-password"}).status_code,
             401,
         )
 
@@ -2529,18 +2691,18 @@ class APIHighLevelTest(unittest.TestCase):
         )
         self.client.app.state.auth.connection.commit()
         expired = self.client.post(
-            f"/api/auth/invitations/{expired_token}/accept", json={"password": "pw"}
+            f"/api/auth/invitations/{expired_token}/accept", json={"password": "correct-horse"}
         )
         self.assertEqual(expired.status_code, 400)
         self.assertEqual(expired.content, rejected.content)
         self.assertEqual(
-            self.client.post("/api/auth/login", json={"email": "late@local", "password": "pw"}).status_code,
+            self.client.post("/api/auth/login", json={"email": "late@local", "password": "correct-horse"}).status_code,
             401,
         )
         # Unknown tokens get the same body.
         self.assertEqual(
             self.client.post(
-                "/api/auth/invitations/not-a-real-token/accept", json={"password": "pw"}
+                "/api/auth/invitations/not-a-real-token/accept", json={"password": "correct-horse"}
             ).content,
             rejected.content,
         )
@@ -2586,7 +2748,7 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(revoked.headers["X-Audit-Recorded"], "true")
         # The link minted before revocation no longer works.
         self.assertEqual(
-            self.client.post(f"/api/auth/invitations/{token}/accept", json={"password": "pw"}).status_code,
+            self.client.post(f"/api/auth/invitations/{token}/accept", json={"password": "correct-horse"}).status_code,
             400,
         )
         rows = {
@@ -2647,7 +2809,7 @@ class APIHighLevelTest(unittest.TestCase):
         # The pre-refresh link is dead; a fresh link grants the updated role.
         self.assertEqual(
             self.client.post(
-                f"/api/auth/invitations/{stale_token}/accept", json={"password": "pw"}
+                f"/api/auth/invitations/{stale_token}/accept", json={"password": "correct-horse"}
             ).status_code,
             400,
         )
@@ -2655,7 +2817,7 @@ class APIHighLevelTest(unittest.TestCase):
             f"/api/auth/invitations/{first_id}/link", headers=headers
         ).json()["token"]
         accepted = self.client.post(
-            f"/api/auth/invitations/{fresh_token}/accept", json={"password": "pw"}
+            f"/api/auth/invitations/{fresh_token}/accept", json={"password": "correct-horse"}
         )
         self.assertEqual(accepted.status_code, 201, accepted.text)
         self.assertEqual(accepted.json()["user"]["role"], "operator")
@@ -2714,12 +2876,12 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(
             self.client.post(
                 "/api/auth/register",
-                json={"email": "vic@local", "password": "pw", "name": "Vic", "role": "viewer", "company_id": 1},
+                json={"email": "vic@local", "password": "correct-horse", "name": "Vic", "role": "viewer", "company_id": 1},
                 headers=headers,
             ).status_code,
             201,
         )
-        r = self.client.post("/api/auth/login", json={"email": "vic@local", "password": "pw"})
+        r = self.client.post("/api/auth/login", json={"email": "vic@local", "password": "correct-horse"})
         viewer = {"Authorization": f"Bearer {r.json()['token']}"}
 
         # Reading stays available to the viewer...
@@ -2852,10 +3014,10 @@ class APIHighLevelTest(unittest.TestCase):
 
         self.client.post(
             "/api/auth/register",
-            json={"email": "vic2@local", "password": "pw", "name": "Vic", "role": "viewer", "company_id": 1},
+            json={"email": "vic2@local", "password": "correct-horse", "name": "Vic", "role": "viewer", "company_id": 1},
             headers=headers,
         )
-        r = self.client.post("/api/auth/login", json={"email": "vic2@local", "password": "pw"})
+        r = self.client.post("/api/auth/login", json={"email": "vic2@local", "password": "correct-horse"})
         viewer = {"Authorization": f"Bearer {r.json()['token']}"}
 
         self.assertEqual(
@@ -2902,10 +3064,10 @@ class APIHighLevelTest(unittest.TestCase):
         }
         self.client.post(
             "/api/auth/register",
-            json={"email": "vic3@local", "password": "pw", "name": "Vic", "role": "viewer", "company_id": 1},
+            json={"email": "vic3@local", "password": "correct-horse", "name": "Vic", "role": "viewer", "company_id": 1},
             headers=headers,
         )
-        r = self.client.post("/api/auth/login", json={"email": "vic3@local", "password": "pw"})
+        r = self.client.post("/api/auth/login", json={"email": "vic3@local", "password": "correct-horse"})
         viewer = {"Authorization": f"Bearer {r.json()['token']}"}
 
         self.assertEqual(
@@ -2975,10 +3137,10 @@ class APIHighLevelTest(unittest.TestCase):
         )
         self.client.post(
             "/api/auth/register",
-            json={"email": "scopeless@local", "password": "pw", "name": "Scopeless", "role": "viewer"},
+            json={"email": "scopeless@local", "password": "correct-horse", "name": "Scopeless", "role": "viewer"},
             headers=headers,
         )
-        r = self.client.post("/api/auth/login", json={"email": "scopeless@local", "password": "pw"})
+        r = self.client.post("/api/auth/login", json={"email": "scopeless@local", "password": "correct-horse"})
         self.assertEqual(r.status_code, 200)
         scopeless = {"Authorization": f"Bearer {r.json()['token']}"}
 

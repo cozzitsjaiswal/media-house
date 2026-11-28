@@ -242,6 +242,16 @@ digests: `sessions.token` holds the digest, the raw bearer token is returned onc
 by sign-in, and auth files from earlier builds are rewritten on first open under
 `PRAGMA user_version = 1`.
 
+**Password length policy.** Every path that sets a password enforces 8 to 128
+characters (`security.MIN_PASSWORD_LENGTH` / `MAX_PASSWORD_LENGTH`) and returns
+`400 invalid_password` otherwise: `POST /auth/register`, invitation acceptance,
+reset-link acceptance and the direct admin `POST /auth/reset-password`. Rejected
+accept attempts do not consume the single-use token, and the direct reset checks
+the policy after the tenant lookup so a scoped admin still cannot distinguish an
+unknown address from a foreign one. Sign-in deliberately does not enforce the
+policy, so accounts created before it keep working; the bootstrap administrator
+comes from configuration and is not policed either.
+
 ---
 
 ## 9. Explicit non-actions in this phase

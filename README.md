@@ -138,6 +138,10 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
   /api/auth/password-resets/{token}/accept` (public) sets the new password and
   revokes every session for that user in the same transaction. Invalid, used and
   expired links share one `400 invalid_reset` response.
+- Every path that sets a password — registration, invitation acceptance, reset
+  link redemption and the direct admin reset — requires 8 to 128 characters and
+  answers `400 invalid_password` otherwise. Sign-in is exempt, so accounts that
+  predate the policy can still authenticate and change their password.
 
 Credential changes are written to `audit_events`: successful registrations
 record `user_created`, direct resets record `password_reset`, and link-based

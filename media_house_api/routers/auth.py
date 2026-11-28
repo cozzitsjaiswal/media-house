@@ -37,7 +37,7 @@ from ..models.schemas import (
     RegisterRequest,
 )
 from ..net import IPNetwork, resolve_client_ip
-from ..security import hash_password, now_iso
+from ..security import hash_password, now_iso, password_policy_error
 from ..throttle import LoginThrottle
 
 router = APIRouter()
@@ -48,6 +48,13 @@ router = APIRouter()
 # and reported to the caller, but it never turns a completed write into an
 # error response (clients would retry a register that already succeeded).
 AUDIT_HEADER = "X-Audit-Recorded"
+
+
+def _require_password_policy(password: str) -> None:
+    """Reject a password outside the length policy before it is hashed."""
+    message = password_policy_error(password)
+    if message is not None:
+        raise bad_request("invalid_password", message)
 
 
 def _write_audit(
@@ -136,6 +143,7 @@ def register(
 ) -> JSONResponse:
     if payload.role not in ("admin", "operator", "viewer"):
         raise bad_request("invalid_role", "role must be admin, operator, or viewer")
+    _require_password_policy(payload.password)
     # Account creation is install-wide only. A company-scoped administrator who
     # could submit addresses would learn whether one exists in *any* tenant by
     # reading 409 user_exists versus 201, and masking that is impossible while
@@ -359,6 +367,7 @@ def accept_invitation(
     store: MediaHouseStore = Depends(get_store),
 ) -> dict:
     """Redeem an invitation. Role and company come from the invitation row."""
+    _require_password_policy(payload.password)
     user = auth.accept_invitation(token, payload.password)
     if user is None:
         raise bad_request("invalid_invitation", "Invitation is invalid or expired")
@@ -427,6 +436,10 @@ def reset_password(
     scope = company_scope(current)
     if user is None or (scope is not None and user["company_id"] != scope):
         raise not_found("not_found", "User not found")
+
+    # The policy runs after the lookup so a scoped admin still cannot tell an
+    # unknown address (404) from an existing one by sending a short password.
+    _require_password_policy(payload.password)
 
     # The password change and the session revocation commit together.
     with auth.connection:
@@ -540,6 +553,7 @@ def accept_password_reset(
     store: MediaHouseStore = Depends(get_store),
 ) -> dict:
     """Redeem a reset link: set the password and drop every live session."""
+    _require_password_policy(payload.password)
     user = auth.accept_password_reset(token, payload.password)
     if user is None:
         raise bad_request("invalid_reset", "Password reset link is invalid or expired")
