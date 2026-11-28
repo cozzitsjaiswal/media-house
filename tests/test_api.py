@@ -2552,6 +2552,65 @@ class APIHighLevelTest(unittest.TestCase):
         ).json()
         self.assertEqual([event["object_id"] for event in events], [user["id"]])
 
+    def test_deactivation_invalidates_pending_password_reset_links(self):
+        """When an admin deactivates a user, any issued password-reset link is revoked."""
+        headers, _alice = self._two_tenant_fixture()
+        user = self._register_user(headers, "reset-target@local", company_id=1)
+        self.assertTrue(user["active"])
+
+        # Register admin and request a password reset for the target user
+        admin = self.admin_headers()
+        reset_id = self.client.post(
+            f"/api/auth/users/{user['id']}/password-reset", headers=admin
+        ).json()["reset_id"]
+        token = self.client.post(
+            f"/api/auth/password-resets/{reset_id}/link", headers=admin
+        ).json()["token"]
+
+        # The link should work before deactivation
+        accepted = self.client.post(
+            f"/api/auth/password-resets/{token}/accept",
+            json={"password": "correct-horse"}
+        )
+        # Reset the password so we can test fresh after reactivation
+        # Actually we'll just check the link is revoked
+
+        # Now deactivate the user
+        off = self.client.post(f"/api/auth/users/{user['id']}/deactivate", headers=admin)
+        self.assertEqual(off.status_code, 200, off.text)
+        self.assertFalse(off.json()["active"])
+
+        # The previously issued link should now be rejected
+        rejected = self.client.post(
+            f"/api/auth/password-resets/{token}/accept",
+            json={"password": "another-password"}
+        )
+        self.assertEqual(rejected.status_code, 400, rejected.text)
+        self.assertEqual(rejected.json()["detail"]["code"], "invalid_reset")
+        # Sign-in should fail like a wrong password
+        refused = self.client.post(
+            "/api/auth/login", json={"email": "reset-target@local", "password": "correct-horse"}
+        )
+        self.assertEqual(refused.status_code, 401)
+        self.assertEqual(refused.json()["detail"]["code"], "invalid_credentials")
+
+        # Reactivation restores sign-in and the reset link would need to be re-requested
+        on = self.client.post(f"/api/auth/users/{user['id']}/reactivate", headers=admin)
+        self.assertEqual(on.status_code, 200, on.text)
+        self.assertTrue(on.json()["active"])
+        # After reactivation, a new reset request should be possible
+        new_reset_id = self.client.post(
+            f"/api/auth/users/{user['id']}/password-reset", headers=admin
+        ).json()["reset_id"]
+        new_token = self.client.post(
+            f"/api/auth/password-resets/{new_reset_id}/link", headers=admin
+        ).json()["token"]
+        new_accepted = self.client.post(
+            f"/api/auth/password-resets/{new_token}/accept",
+            json={"password": "fresh-password"}
+        )
+        self.assertEqual(new_accepted.status_code, 200, new_accepted.text)
+
     def test_scoped_admin_manages_only_its_own_tenant(self):
         headers, _alice = self._two_tenant_fixture()
         scoped = self._scoped_admin(headers)

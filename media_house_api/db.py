@@ -250,7 +250,8 @@ class AuthStore:
 
         Deactivation writes a timestamp and drops every session in the same
         transaction, so an offline copy of the user's token stops working at
-        the same moment the account flips to inactive.
+        the same moment the account flips to inactive. Any pending password-reset
+        links are also invalidated so they can no longer be used.
         """
         now = now_iso()
         with self.connection:
@@ -260,6 +261,10 @@ class AuthStore:
             )
             if not active:
                 self.connection.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+                self.connection.execute(
+                    "UPDATE password_resets SET token_hash = NULL WHERE user_id = ? AND used_at IS NULL",
+                    (user_id,),
+                )
         return self.get_user(user_id)
 
     # -- session helpers ---------------------------------------------------
