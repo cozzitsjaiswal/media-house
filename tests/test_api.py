@@ -258,10 +258,23 @@ class APIHighLevelTest(unittest.TestCase):
                 headers=scoped_admin,
             ).status_code
 
-        # Another tenant's user is out of reach...
-        self.assertEqual(reset("beta@local"), 403)
+        # Another tenant's user is out of reach, and must be indistinguishable
+        # from an address that does not exist at all.
+        self.assertEqual(reset("beta@local"), 404)
         # ...and so is the company-less install administrator.
-        self.assertEqual(reset(ADMIN_EMAIL), 403)
+        self.assertEqual(reset(ADMIN_EMAIL), 404)
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/reset-password",
+                json={"email": "nobody@local", "password": "pwned"},
+                headers=scoped_admin,
+            ).json(),
+            self.client.post(
+                "/api/auth/reset-password",
+                json={"email": "beta@local", "password": "pwned"},
+                headers=scoped_admin,
+            ).json(),
+        )
         # Its own company is allowed.
         self.assertEqual(reset("alice@local"), 204)
 

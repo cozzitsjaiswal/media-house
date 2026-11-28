@@ -114,15 +114,16 @@ def reset_password(
 ) -> None:
     """Admin-only: reset a user's password and invalidate all sessions atomically."""
     user = auth.get_user_by_email(payload.email)
-    if user is None:
-        raise not_found("not_found", "User not found")
 
     # A company-scoped administrator may only reset passwords inside its own
     # company. The bootstrap ``admin@local`` account has no company, so it stays
     # reachable only by an unscoped administrator.
+    #
+    # Out-of-scope targets are reported exactly like unknown addresses: a scoped
+    # admin must not be able to tell whether another tenant's email exists.
     scope = company_scope(current)
-    if scope is not None and user["company_id"] != scope:
-        raise forbidden("cross_tenant_scope", "you may only reset passwords for your own company")
+    if user is None or (scope is not None and user["company_id"] != scope):
+        raise not_found("not_found", "User not found")
 
     # The password change and the session revocation commit together.
     with auth.connection:
