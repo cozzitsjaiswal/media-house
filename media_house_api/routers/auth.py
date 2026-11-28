@@ -108,21 +108,17 @@ def register(
 ) -> JSONResponse:
     if payload.role not in ("admin", "operator", "viewer"):
         raise bad_request("invalid_role", "role must be admin, operator, or viewer")
-    if payload.role in ("operator", "admin") and current["role"] != "admin":
-        raise forbidden("insufficient_role", "Only admins may create operator/admin users")
-    scope = company_scope(current)
-    # Admin rights are install-wide, so only the unscoped owner may hand them
-    # out: a tenant admin must not be able to mint peer admins that could then
-    # act beyond the tenant.
-    if payload.role == "admin" and scope is not None:
+    # Account creation is install-wide only. A company-scoped administrator who
+    # could submit addresses would learn whether one exists in *any* tenant by
+    # reading 409 user_exists versus 201, and masking that is impossible while
+    # the account can be verified by signing in afterwards. The refusal runs
+    # before any email or company lookup, so the target is never inspected and
+    # every attempt gets the same response.
+    if company_scope(current) is not None:
         raise forbidden(
             "insufficient_role",
-            "only an install-wide administrator may create admin users",
+            "only an install-wide administrator may create users",
         )
-    # A company-scoped administrator may only provision users in its own
-    # company, and must not be able to create a company-less (install-wide) user.
-    if scope is not None and payload.company_id != scope:
-        raise forbidden("cross_tenant_scope", "you may only create users for your own company")
     if payload.company_id is not None:
         try:
             store.get_company(payload.company_id)

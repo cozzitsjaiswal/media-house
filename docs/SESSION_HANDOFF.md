@@ -189,9 +189,14 @@ sliding window and both thresholds (`tests/test_throttle.py`), and
 `tests/test_client_ip.py` covers spoofing, chained and malformed headers.
 
 **Admin creation.** Only an unscoped (company-less) administrator may create
-`role: "admin"`; tenant administrators still create `operator`/`viewer` accounts
-in their own company. Out-of-company reset targets return `404` with the same
-body as an unknown address.
+accounts at all. A company-scoped administrator receives
+`403 insufficient_role` for every registration, refused before any email or
+company lookup, because `409 user_exists` versus `201` let a tenant admin probe
+whether an address existed in another tenant (and an opaque response would
+still be detectable by registering and then signing in). Company-scoped roles
+are created by an install-wide administrator, which sets `company_id` at
+provisioning time. Out-of-company reset targets return `404` with the same body
+as an unknown address.
 
 ---
 

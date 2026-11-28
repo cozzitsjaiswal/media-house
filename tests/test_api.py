@@ -2111,52 +2111,67 @@ class APIHighLevelTest(unittest.TestCase):
             400,
         )
 
-    def test_register_cannot_grant_a_foreign_scope(self):
+    def test_scoped_admin_cannot_probe_addresses_via_register(self):
         headers, _alice = self._two_tenant_fixture()
-        self.client.post(
-            "/api/auth/register",
-            json={"email": "admin1@local", "password": "pw", "name": "Admin One", "role": "admin", "company_id": 1},
-            headers=headers,
-        )
-        r = self.client.post("/api/auth/login", json={"email": "admin1@local", "password": "pw"})
-        scoped_admin = {"Authorization": f"Bearer {r.json()['token']}"}
-
-        def provision(body):
-            return self.client.post("/api/auth/register", json=body, headers=scoped_admin)
-
-        # A company-scoped admin cannot provision into another company...
         self.assertEqual(
-            provision(
-                {"email": "x1@local", "password": "pw", "name": "X", "role": "viewer", "company_id": 2}
-            ).status_code,
-            403,
-        )
-        # ...nor create a company-less (install-wide) user.
-        self.assertEqual(
-            provision({"email": "x2@local", "password": "pw", "name": "X", "role": "viewer"}).status_code,
-            403,
-        )
-        # Its own company is allowed, but only below admin level: admin rights
-        # are install-wide, so a tenant admin cannot mint a peer admin.
-        self.assertEqual(
-            provision(
-                {"email": "x3@local", "password": "pw", "name": "X", "role": "operator", "company_id": 1}
+            self.client.post(
+                "/api/auth/register",
+                json={"email": "admin1@local", "password": "pw", "name": "Admin One", "role": "admin", "company_id": 1},
+                headers=headers,
             ).status_code,
             201,
         )
-        self.assertEqual(
-            provision(
-                {"email": "x5@local", "password": "pw", "name": "X", "role": "admin", "company_id": 1}
-            ).status_code,
-            403,
-        )
+        # A user in the other tenant, whose address must stay unprobeable.
         self.assertEqual(
             self.client.post(
-                "/api/auth/login", json={"email": "x5@local", "password": "pw"}
+                "/api/auth/register",
+                json={"email": "beta@local", "password": "pw", "name": "Beta", "role": "viewer", "company_id": 2},
+                headers=headers,
             ).status_code,
-            401,
+            201,
         )
-        # A company id that does not exist is rejected, not stored.
+        r = self.client.post("/api/auth/login", json={"email": "admin1@local", "password": "pw"})
+        self.assertEqual(r.status_code, 200)
+        scoped_admin = {"Authorization": f"Bearer {r.json()['token']}"}
+
+        def attempt(email, *, company_id=1, role="viewer"):
+            return self.client.post(
+                "/api/auth/register",
+                json={"email": email, "password": "pw", "name": "X", "role": role, "company_id": company_id},
+                headers=scoped_admin,
+            )
+
+        foreign = attempt("beta@local")
+        nonexistent = attempt("ghost@local")
+        own = attempt("alice@local")
+        admin_role = attempt("x1@local", role="admin")
+        company_less = attempt("x2@local", company_id=None)
+        for response in (foreign, nonexistent, own, admin_role, company_less):
+            self.assertEqual(response.status_code, 403, response.text)
+            self.assertEqual(response.json()["detail"]["code"], "insufficient_role")
+        # A foreign address, an own-tenant address and a missing address produce
+        # byte-identical refusals, so registration cannot be used to probe any
+        # tenant for account existence.
+        self.assertEqual(foreign.content, nonexistent.content)
+        self.assertEqual(foreign.content, own.content)
+        # The refused attempts created nothing.
+        for email in ("ghost@local", "x1@local", "x2@local"):
+            self.assertEqual(
+                self.client.post(
+                    "/api/auth/login", json={"email": email, "password": "pw"}
+                ).status_code,
+                401,
+            )
+        # Install-wide administrators keep provisioning, and a bad company id is
+        # still rejected rather than stored.
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/register",
+                json={"email": "x3@local", "password": "pw", "name": "X", "role": "operator", "company_id": 1},
+                headers=headers,
+            ).status_code,
+            201,
+        )
         self.assertEqual(
             self.client.post(
                 "/api/auth/register",

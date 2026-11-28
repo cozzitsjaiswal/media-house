@@ -93,9 +93,11 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
   else behind the proxy. When the variable is unset the header is ignored and
   the TCP peer is the key; behind a proxy that means all visitors share one IP
   bucket, so configure it before exposing the API.
-- `POST /api/auth/register` (admin only) creates accounts. Only a company-less
-  (install-wide) administrator can create another `admin`; a tenant
-  administrator may create `operator` and `viewer` accounts in its own company.
+- `POST /api/auth/register` (admin only) creates accounts, and only a
+  company-less (install-wide) administrator may do so. A company-scoped
+  administrator gets `403 insufficient_role` for every attempt, before any
+  address is looked up, so registration cannot be used to probe whether an
+  address exists in any tenant.
 - `POST /api/auth/reset-password` (admin only) changes a password, revokes the
   target's sessions, and answers `404` for targets outside the caller's company
   using the same body as an unknown address, so an administrator cannot probe
