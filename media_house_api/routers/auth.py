@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse
 
 from media_house.errors import NotFoundError
@@ -12,10 +12,49 @@ from ..config import Settings
 from ..db import AuthStore
 from ..deps import admin_only, company_scope, get_auth, get_current_user, get_store
 from ..exceptions import bad_request, conflict, forbidden, not_found, unauthorized
+from ..logging import logger
 from ..models.schemas import LoginRequest, RegisterRequest
 from ..security import hash_password, now_iso
 
 router = APIRouter()
+
+# Audit rows are written to the CRM database after the auth database has
+# already committed the user/session change. The two files cannot share a
+# transaction, so the audit write is best-effort: a failure is logged loudly
+# and reported to the caller, but it never turns a completed write into an
+# error response (clients would retry a register that already succeeded).
+AUDIT_HEADER = "X-Audit-Recorded"
+
+
+def _write_audit(
+    store: MediaHouseStore,
+    *,
+    actor: str,
+    action: str,
+    object_type: str,
+    object_id: int,
+    metadata: dict,
+) -> bool:
+    """Best-effort audit write; returns whether the row was persisted."""
+    try:
+        store.record_audit(
+            actor=actor,
+            action=action,
+            object_type=object_type,
+            object_id=object_id,
+            metadata=metadata,
+        )
+    except Exception as exc:  # the domain write already committed
+        logger.error(
+            "audit write failed after a committed change",
+            exc=exc,
+            action=action,
+            actor=actor,
+            object_type=object_type,
+            object_id=object_id,
+        )
+        return False
+    return True
 
 
 def _user_payload(user: dict) -> dict:
@@ -81,7 +120,22 @@ def register(
         )
     except ValueError as exc:
         raise conflict("user_exists", str(exc))
-    return JSONResponse(status_code=201, content={"user": _user_payload(created)})
+    recorded = _write_audit(
+        store,
+        actor=current["email"],
+        action="user_created",
+        object_type="user",
+        object_id=created["id"],
+        metadata={
+            "actor_id": current["id"],
+            "target_email": created["email"],
+            "role": created["role"],
+            "company_id": created["company_id"],
+        },
+    )
+    response = JSONResponse(status_code=201, content={"user": _user_payload(created)})
+    response.headers[AUDIT_HEADER] = "true" if recorded else "false"
+    return response
 
 
 @router.post("/auth/login", status_code=200)
@@ -117,6 +171,7 @@ def revoke(current: dict = Depends(get_current_user), auth: AuthStore = Depends(
 @router.post("/auth/reset-password", status_code=204)
 def reset_password(
     payload: LoginRequest,
+    response: Response,
     current: dict = Depends(admin_only()),
     auth: AuthStore = Depends(get_auth),
     store: MediaHouseStore = Depends(get_store),
@@ -142,7 +197,8 @@ def reset_password(
         )
         auth.connection.execute("DELETE FROM sessions WHERE user_id = ?", (user["id"],))
 
-    store.record_audit(
+    recorded = _write_audit(
+        store,
         actor=current["email"],
         action="password_reset",
         object_type="user",
@@ -154,3 +210,4 @@ def reset_password(
             "company_id": user["company_id"],
         },
     )
+    response.headers[AUDIT_HEADER] = "true" if recorded else "false"

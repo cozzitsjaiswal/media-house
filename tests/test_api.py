@@ -229,6 +229,37 @@ class APIHighLevelTest(unittest.TestCase):
             200,
         )
 
+    def test_admin_register_is_audited(self):
+        admin = self.admin_headers()
+        self.assertEqual(
+            self.client.post(
+                "/api/companies",
+                json={"name": "Alpha", "region": "Maharashtra", "industry": "agri-tech"},
+                headers=admin,
+            ).status_code,
+            201,
+        )
+        r = self.client.post(
+            "/api/auth/register",
+            json={"email": "created@local", "password": "pw", "name": "Created", "role": "operator", "company_id": 1},
+            headers=admin,
+        )
+        self.assertEqual(r.status_code, 201, r.text)
+        self.assertEqual(r.headers["X-Audit-Recorded"], "true")
+        created = r.json()["user"]
+
+        events = self.client.get("/api/audit-events?action=user_created", headers=admin)
+        self.assertEqual(events.status_code, 200, events.text)
+        rows = events.json()
+        self.assertEqual(len(rows), 1, rows)
+        event = rows[0]
+        self.assertEqual(event["actor"], ADMIN_EMAIL)
+        self.assertEqual(event["object_type"], "user")
+        self.assertEqual(event["object_id"], created["id"])
+        self.assertEqual(event["metadata"]["target_email"], "created@local")
+        self.assertEqual(event["metadata"]["role"], "operator")
+        self.assertEqual(event["metadata"]["company_id"], 1)
+
     def test_admin_reset_password_is_audited(self):
         admin = self.admin_headers()
         self.assertEqual(
@@ -253,6 +284,7 @@ class APIHighLevelTest(unittest.TestCase):
             headers=admin,
         )
         self.assertEqual(r.status_code, 204, r.text)
+        self.assertEqual(r.headers["X-Audit-Recorded"], "true")
 
         events = self.client.get("/api/audit-events?action=password_reset", headers=admin)
         self.assertEqual(events.status_code, 200, events.text)
@@ -265,6 +297,53 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(event["metadata"]["target_email"], "audit@local")
         self.assertEqual(event["metadata"]["target_user_id"], target["id"])
         self.assertEqual(event["metadata"]["company_id"], 1)
+
+    def test_audit_failure_does_not_fail_a_committed_write(self):
+        admin = self.admin_headers()
+        auth = self.client.app.state.auth
+        store = self.client.app.state.store
+        original = store.record_audit
+
+        def unavailable(**kwargs):
+            raise RuntimeError("audit database unavailable")
+
+        store.record_audit = unavailable
+        self.addCleanup(setattr, store, "record_audit", original)
+
+        # Registration commits in the auth DB first, so a failed audit write
+        # must still answer 201 and leave the account usable.
+        r = self.client.post(
+            "/api/auth/register",
+            json={"email": "auditfail@local", "password": "pw", "name": "AF", "role": "viewer"},
+            headers=admin,
+        )
+        self.assertEqual(r.status_code, 201, r.text)
+        self.assertEqual(r.headers["X-Audit-Recorded"], "false")
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login", json={"email": "auditfail@local", "password": "pw"}
+            ).status_code,
+            200,
+        )
+
+        # A password reset already changed the credential; it must not 500.
+        r = self.client.post(
+            "/api/auth/reset-password",
+            json={"email": "auditfail@local", "password": "new-pw"},
+            headers=admin,
+        )
+        self.assertEqual(r.status_code, 204, r.text)
+        self.assertEqual(r.headers["X-Audit-Recorded"], "false")
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login", json={"email": "auditfail@local", "password": "new-pw"}
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.get("/api/audit-events?action=user_created", headers=admin).json(), []
+        )
+        self.assertIsNotNone(auth.get_user_by_email("auditfail@local"))
 
     def test_scoped_admin_cannot_reset_other_tenants(self):
         admin, _alice = self._two_tenant_fixture()
