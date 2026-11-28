@@ -232,6 +232,26 @@ class APIHighLevelTest(unittest.TestCase):
         for secret in ("correct-horse", "wrong-password", token, hash_token(token)):
             self.assertNotIn(secret, trail)
 
+    def test_unknown_address_is_audited_as_a_failed_sign_in(self):
+        admin = self.admin_headers()
+        rejected = self.client.post(
+            "/api/auth/login",
+            json={"email": "Ghost@Local", "password": "bad-password"},
+        )
+        self.assertEqual(rejected.status_code, 401, rejected.text)
+
+        events = self.client.get(
+            "/api/audit-events?action=login_failed", headers=admin
+        ).json()
+        self.assertEqual(len(events), 1, events)
+        self.assertEqual(events[0]["actor"], "unauthenticated")
+        self.assertEqual(events[0]["object_type"], "login")
+        self.assertIsNone(events[0]["object_id"])
+        # No account exists for this address, and it is stored canonicalized.
+        self.assertEqual(events[0]["metadata"]["email"], "ghost@local")
+        self.assertEqual(events[0]["metadata"]["reason"], "invalid_credentials")
+        self.assertNotIn("bad-password", repr(events[0]))
+
     def test_lockout_is_audited_when_the_threshold_is_crossed(self):
         admin = self.admin_headers()
         for _ in range(4):

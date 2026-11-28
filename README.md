@@ -201,7 +201,8 @@ successful registrations record `user_created`, direct resets record
 revocation records `session_revoked` or `sessions_revoked`, with the acting
 administrator in `actor` and target identifiers in `metadata`. Sign-in records
 `login_succeeded` (the account in `actor`, plus `ip` and `user_agent`), every
-rejected password records `login_failed` (actor `unauthenticated`, with the
+rejected sign-in — unknown address, wrong password or deactivated account —
+records `login_failed` (actor `unauthenticated`, with the
 submitted address and client address in `metadata`), the attempt that crosses a
 throttle threshold additionally records `login_locked_out`, and
 `DELETE /api/auth/revoke` records `logout_succeeded`. No row ever contains a
