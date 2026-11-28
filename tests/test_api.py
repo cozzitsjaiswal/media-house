@@ -2181,6 +2181,43 @@ class APIHighLevelTest(unittest.TestCase):
             400,
         )
 
+    def test_scoped_admin_lists_only_own_company_users(self):
+        headers, alice = self._two_tenant_fixture()
+        registrations = (
+            ("admin1@local", "admin", 1),
+            ("beta@local", "viewer", 2),
+            ("solo@local", "viewer", None),
+        )
+        for email, role, company_id in registrations:
+            body = {"email": email, "password": "pw", "name": email, "role": role}
+            if company_id is not None:
+                body["company_id"] = company_id
+            self.assertEqual(
+                self.client.post("/api/auth/register", json=body, headers=headers).status_code,
+                201,
+            )
+        r = self.client.post("/api/auth/login", json={"email": "admin1@local", "password": "pw"})
+        self.assertEqual(r.status_code, 200)
+        scoped_admin = {"Authorization": f"Bearer {r.json()['token']}"}
+
+        response = self.client.get("/api/auth/users", headers=scoped_admin)
+        self.assertEqual(response.status_code, 200, response.text)
+        users = response.json()
+        # Only the caller's company: no company-less accounts, no other tenant.
+        self.assertEqual({u["email"] for u in users}, {"admin1@local", "alice@local"})
+        self.assertEqual(set(users[0]), {"id", "email", "name", "role", "created_at"})
+        self.assertEqual([u["id"] for u in users], sorted(u["id"] for u in users))
+
+        # The install-wide administrator still sees every account.
+        all_users = self.client.get("/api/auth/users", headers=headers)
+        self.assertEqual(all_users.status_code, 200)
+        self.assertLessEqual(
+            {"admin@local", "admin1@local", "alice@local", "beta@local", "solo@local"},
+            {u["email"] for u in all_users.json()},
+        )
+        # Listing is admin-only; a company-scoped operator is refused.
+        self.assertEqual(self.client.get("/api/auth/users", headers=alice).status_code, 403)
+
     def test_tenant_scoped_support_tickets(self):
         headers, alice = self._two_tenant_fixture()
         ticket = {"subject": "help", "body": "world", "priority": "low", "channel": "email"}

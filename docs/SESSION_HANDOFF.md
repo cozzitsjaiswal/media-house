@@ -195,8 +195,10 @@ company lookup, because `409 user_exists` versus `201` let a tenant admin probe
 whether an address existed in another tenant (and an opaque response would
 still be detectable by registering and then signing in). Company-scoped roles
 are created by an install-wide administrator, which sets `company_id` at
-provisioning time. Out-of-company reset targets return `404` with the same body
-as an unknown address.
+provisioning time. `GET /auth/users` is admin-only and scoped: a company-scoped
+administrator gets only its own company's accounts (no company-less accounts,
+no other tenant), while an unscoped administrator sees all. Out-of-company
+reset targets return `404` with the same body as an unknown address.
 
 ---
 

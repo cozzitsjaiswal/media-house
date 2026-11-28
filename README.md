@@ -97,7 +97,10 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
   company-less (install-wide) administrator may do so. A company-scoped
   administrator gets `403 insufficient_role` for every attempt, before any
   address is looked up, so registration cannot be used to probe whether an
-  address exists in any tenant.
+  address exists in any tenant. `GET /api/auth/users` is admin-only: a scoped
+  administrator sees only its own company's accounts, while company-less
+  accounts and other tenants' users are never included; only the install-wide
+  administrator sees every account.
 - `POST /api/auth/reset-password` (admin only) changes a password, revokes the
   target's sessions, and answers `404` for targets outside the caller's company
   using the same body as an unknown address, so an administrator cannot probe

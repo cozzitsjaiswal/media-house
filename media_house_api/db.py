@@ -113,6 +113,14 @@ class AuthStore:
         rows = self.connection.execute("SELECT id, email, name, role, created_at FROM users ORDER BY id").fetchall()
         return [dict(row) for row in rows]
 
+    def list_users_for_company(self, company_id: int) -> list[dict]:
+        """List accounts in one company only; company-less users are excluded."""
+        rows = self.connection.execute(
+            "SELECT id, email, name, role, created_at FROM users WHERE company_id = ? ORDER BY id",
+            (company_id,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
     def update_user_role(self, user_id: int, role: str) -> dict | None:
         if role not in ("admin", "operator", "viewer"):
             raise ValueError("role must be admin, operator, or viewer")
