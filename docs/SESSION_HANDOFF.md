@@ -280,3 +280,77 @@ either.
 No reset, clean, stash, branch switch, commit, push, merge, deploy, destructive
 migration, or customer contact. All test data is synthetic and generated inside
 per-test temporary databases.
+
+---
+
+## 10. P10D addendum — session listing and revocation (commit `d1fb09f`)
+
+This section supersedes the HEAD and working-tree notes in §1 and the HEAD line
+in §8 for the session work. Current state: branch `fix/p8-workflow-increment`,
+HEAD `d1fb09f` ("P10D: scope session listing and revocation to the caller's
+company"), clean working tree, not pushed.
+
+**What changed.** The uncommitted session endpoints had a cross-tenant hole, a
+token-digest leak and no audit trail. They are now company-scoped, column
+allowlisted and audited:
+
+- `GET /auth/sessions` (admin only) returns `id`, `user_id`, `user_email`,
+  `company_id`, `created_at`, `expires_at`, `ip` and `user_agent` for live
+  sessions, ordered by id. The query selects an explicit column list, so
+  `sessions.token` (the SHA-256 bearer-token digest) is never read into the
+  response. Rows with `expires_at <= now` are filtered in the query, so the
+  listing agrees with the revocation paths on what an active session is. A
+  company-scoped administrator lists only accounts with
+  `users.company_id = <caller's company>`; the install-wide (company-less)
+  administrator lists every company.
+- `POST /auth/sessions/{session_id}/revoke` (admin only) deletes one session and
+  answers `204`. The store joins `sessions` to `users` and applies the same
+  `company_id` predicate, so a foreign id resolves to no row and the router
+  raises `404 session_not_found` — byte-identical to an unknown id, which keeps
+  the endpoint from probing or cutting off other tenants. Absence is still
+  checked before deletion. A successful call writes `session_revoked` with
+  `actor_id`, `target_user_id`, `target_email` and `company_id`, and sets
+  `X-Audit-Recorded`.
+- `POST /auth/users/{user_id}/sessions/revoke` (admin only) replaces the earlier
+  `POST /auth/sessions/revoke-all`, which was `admin_only` but self-only and
+  duplicated `DELETE /auth/revoke`. It revokes every live session of a target
+  account *without* changing the password or deactivating the account: the
+  account keeps working and can sign in again. The target passes through the
+  same `_scoped_target_user` lookup as the other account-management routes, so
+  other tenants get `404 user_not_found` identical to an unknown id. The
+  response is `200 {"revoked": <count>}`, the row is audited as
+  `sessions_revoked` (with `revoked` in `metadata`), and `X-Audit-Recorded`
+  reports the outcome.
+- `DELETE /auth/revoke` is unchanged: any authenticated caller can revoke all of
+  its own sessions (`204`, or `401 missing_or_invalid_token` when none are
+  live). It is the self-service path; the two admin endpoints are for another
+  account.
+
+**Implementation notes.** `AuthStore.list_sessions(company_id=None)` and
+`AuthStore.revoke_session(session_id, company_id=None)` take the optional scope
+and apply it in SQL (`u.company_id = ?` on the `sessions`↔`users` join), not in
+Python, so the row never leaves the database when it is out of scope. The bulk
+path reuses the existing `delete_sessions_for_user` rather than adding a second
+helper; the duplicate `revoke_sessions_for_user` store method was removed.
+Audit writes remain best-effort and post-commit, because the auth and CRM
+databases are separate SQLite files. As with other integer path parameters, a
+non-numeric `{session_id}` is a `422`, not a `404`.
+
+**Tests added in `tests/test_api.py`.** `test_session_listing_is_scoped_and_hides_token_digests`,
+`test_session_listing_skips_expired_sessions`, `test_session_revocation_is_scoped_and_audited`,
+and `test_bulk_session_revocation_is_scoped_and_audited`. They use the two-tenant
+fixture, assert the digest is absent from the listing, assert expired rows are
+excluded, assert a foreign id returns the same `404 session_not_found` as an
+unknown id and does not delete the row, assert bulk revocation is
+company-scoped and leaves the target able to sign in, and read the audit events
+back through `GET /api/audit-events?action=...`.
+
+**Verification (actual output).**
+
+| Command | Exit | Result |
+|---|---|---|
+| `.venv/bin/python -m pytest tests -q` | 0 | 185 passed, 51 skipped, 1 warning, 78 subtests passed |
+| `.venv/bin/python -m pytest tests/test_api.py -q -k session` | 0 | 7 passed, 92 deselected |
+
+Not verified: no live server, HTTP client, browser or concurrency test. All
+evidence is the in-process `TestClient` suite.

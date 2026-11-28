@@ -134,6 +134,29 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
   target's sessions, and answers `404` for targets outside the caller's company
   using the same body as an unknown address, so an administrator cannot probe
   another tenant's email address.
+- `GET /api/auth/sessions` (admin only) lists live sessions: id, `user_id`,
+  `user_email`, `company_id`, `created_at`, `expires_at`, `ip` and `user_agent`.
+  A company-scoped administrator sees only sessions belonging to accounts in its
+  own company; the install-wide administrator sees all of them. Expired rows are
+  excluded, and the bearer-token digest stored in `sessions.token` is never
+  selected or returned. A scoped administrator's listing therefore cannot
+  enumerate another tenant's sessions.
+- `POST /api/auth/sessions/{id}/revoke` (admin only) revokes one session with
+  `204`. The session is looked up through its account's company, so a session
+  outside the caller's company answers `404 session_not_found` exactly like an
+  unknown id; a scoped administrator can neither probe nor cut off another
+  tenant. A successful revocation writes `session_revoked` and reports it with
+  `X-Audit-Recorded`.
+- `POST /api/auth/users/{id}/sessions/revoke` (admin only) revokes every live
+  session of one account without changing its password or deactivating it, the
+  surgical response to a suspected token leak; the account stays usable and a
+  new sign-in works immediately. It uses the same company-scoped target lookup
+  as the other account-management routes (`404 user_not_found` for other
+  tenants, identical to an unknown id) and returns `{"revoked": <count>}`. The
+  change writes `sessions_revoked` and reports it with `X-Audit-Recorded`.
+- `DELETE /api/auth/revoke` (any authenticated caller) is the self-service
+  counterpart: it deletes the caller's own sessions and answers `204`, or `401
+  missing_or_invalid_token` when the caller holds no live session.
 - Session tokens are stored as SHA-256 digests in `sessions.token`; the raw
   bearer token is returned once at sign-in and never persisted. Databases from
   older builds have their existing tokens hashed in place on first open, guarded
@@ -156,9 +179,10 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
   password.
 
 Credential changes are written to `audit_events`: successful registrations
-record `user_created`, direct resets record `password_reset`, and link-based
-resets record `password_reset_requested`, `password_reset_link_issued` and
-`password_reset_completed`, with the acting administrator in `actor` and target
+record `user_created`, direct resets record `password_reset`, link-based resets
+record `password_reset_requested`, `password_reset_link_issued` and
+`password_reset_completed`, and session revocation records `session_revoked` or
+`sessions_revoked`, with the acting administrator in `actor` and target
 identifiers in `metadata`.
 Because the auth database and the CRM database are separate SQLite files, the
 audit row is written after the committed change and is best-effort — the
