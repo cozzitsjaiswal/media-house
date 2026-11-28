@@ -73,6 +73,38 @@ class InvitationMigrationTest(unittest.TestCase):
         self.assertEqual(user["company_id"], 1)
         migrated.close()
 
+    def test_case_variant_pending_invitations_are_merged_case_insensitively(self):
+        store = AuthStore(self.path)
+        # Simulate a pre-constraint file whose index compared case-sensitively.
+        store.connection.execute("DROP INDEX idx_invitations_pending")
+        self._insert_pending(store, "Case@Local", "oldest-token")
+        self._insert_pending(store, "case@local", "middle-token")
+        self._insert_pending(store, "CASE@LOCAL", "newest-token")
+        store.close()
+
+        migrated = AuthStore(self.path)
+        rows = migrated.connection.execute(
+            "SELECT id, email, token_hash, revoked_at FROM invitations ORDER BY id"
+        ).fetchall()
+        # Every stored address is canonical, and only the newest row is pending.
+        self.assertEqual([row["email"] for row in rows], ["case@local"] * 3)
+        self.assertEqual(
+            [row["revoked_at"] is None for row in rows], [False, False, True]
+        )
+        self.assertEqual([row["token_hash"] for row in rows], [None, None, rows[2]["token_hash"]])
+        self.assertIsNotNone(rows[2]["token_hash"])
+
+        # The case-insensitive constraint rejects another spelling.
+        with self.assertRaises(sqlite3.IntegrityError):
+            self._insert_pending(migrated, "cAsE@lOcAl", "another-token")
+
+        # Only the newest link still redeems, and it creates the canonical user.
+        self.assertIsNone(migrated.accept_invitation("oldest-token", "pw"))
+        self.assertIsNone(migrated.accept_invitation("middle-token", "pw"))
+        user = migrated.accept_invitation("newest-token", "pw")
+        self.assertEqual(user["email"], "case@local")
+        migrated.close()
+
     def test_plaintext_session_tokens_are_hashed_once_on_open(self):
         store = AuthStore(self.path)
         user = store.create_user(email="sess@local", password="pw", name="Sess", role="viewer")

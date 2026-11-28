@@ -90,7 +90,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_password_resets_pending
 
 _PENDING_INVITATION_INDEX = """
 CREATE UNIQUE INDEX IF NOT EXISTS idx_invitations_pending
-    ON invitations(company_id, email)
+    ON invitations(company_id, email COLLATE NOCASE)
     WHERE accepted_at IS NULL AND revoked_at IS NULL
 """
 
@@ -194,20 +194,34 @@ class AuthStore:
     def _ensure_pending_invitation_index(self) -> None:
         """Create the one-pending-invite index, deduplicating legacy rows.
 
-        The index cannot be created over an auth database that already holds
-        several pending invitations for one company and address. Such rows can
-        only come from a build before the constraint existed, so the migration
-        keeps the newest row (the link an operator is most likely to have) and
-        revokes the rest, which clears their tokens. It runs on every startup
-        and is idempotent.
+        The index allows one pending invitation per company and address, with
+        the address compared case-insensitively. Auth files written before that
+        constraint existed can hold several pending invitations for one
+        address, including spellings that differ only by case, and their stored
+        addresses may not be canonical. The migration rewrites every address to
+        its canonical form, keeps the newest pending row per company and
+        address (the link an operator is most likely to have) and revokes the
+        rest, which clears their tokens. It runs on every startup and is
+        idempotent.
         """
-        try:
-            self.connection.execute(_PENDING_INVITATION_INDEX)
-            self.connection.commit()
-            return
-        except sqlite3.IntegrityError:
-            pass
+        existing = self.connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'idx_invitations_pending'"
+        ).fetchone()
         with self.connection:
+            if existing is not None and "COLLATE NOCASE" not in (existing["sql"] or ""):
+                # The older index compared addresses case-sensitively, so it
+                # must go before normalization can collide with it.
+                self.connection.execute("DROP INDEX idx_invitations_pending")
+            for row in self.connection.execute(
+                "SELECT id, email FROM invitations"
+            ).fetchall():
+                canonical = canonical_email(row["email"])
+                if canonical != row["email"]:
+                    self.connection.execute(
+                        "UPDATE invitations SET email = ? WHERE id = ?",
+                        (canonical, row["id"]),
+                    )
             self.connection.execute(
                 """
                 UPDATE invitations

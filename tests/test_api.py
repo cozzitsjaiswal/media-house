@@ -3387,6 +3387,34 @@ class APIHighLevelTest(unittest.TestCase):
             204,
         )
 
+    def test_reinvite_matches_a_case_variant_address(self):
+        headers, _alice = self._two_tenant_fixture()
+
+        def invite(email):
+            return self.client.post(
+                "/api/auth/invitations",
+                json={"email": email, "name": "Hire", "role": "viewer", "company_id": 1},
+                headers=headers,
+            )
+
+        self.assertEqual(invite("Hire@Local").status_code, 202)
+        self.assertEqual(invite("hire@local").status_code, 202)
+        rows = [
+            row
+            for row in self.client.get("/api/auth/invitations", headers=headers).json()
+            if row["email"] == "hire@local"
+        ]
+        self.assertEqual(len(rows), 1, rows)
+        self.assertEqual(rows[0]["email"], "hire@local")
+        pending = self.client.app.state.auth.connection.execute(
+            """
+            SELECT COUNT(*) FROM invitations
+             WHERE company_id = 1 AND email = 'hire@local'
+               AND accepted_at IS NULL AND revoked_at IS NULL
+            """
+        ).fetchone()[0]
+        self.assertEqual(pending, 1)
+
     def test_reinvite_refreshes_single_pending_invitation(self):
         headers, _alice = self._two_tenant_fixture()
         scoped_admin = self._scoped_admin(headers)
