@@ -440,16 +440,17 @@ class AuthStore:
         Another tenant's session answers exactly like a missing id, so a
         company-scoped administrator cannot probe sessions outside its company.
         ``user_id`` applies the same rule for self-service: another account's
-        session resolves to no row.
+        session resolves to no row. An expired row answers the same way too:
+        there is nothing left to revoke, and the startup sweep removes it.
         """
         query = """
             SELECT s.id, s.user_id, s.expires_at,
                    u.email AS user_email, u.company_id
               FROM sessions s
               JOIN users u ON u.id = s.user_id
-             WHERE s.id = ?
+             WHERE s.id = ? AND s.expires_at > ?
         """
-        params: list[Any] = [session_id]
+        params: list[Any] = [session_id, now_iso()]
         if company_id is not None:
             query += " AND u.company_id = ?"
             params.append(company_id)
@@ -615,7 +616,11 @@ class AuthStore:
 
     def accept_invitation(self, token: str, password: str) -> dict | None:
         """Create the invited account; any invalid/used/expired/duplicate
-        invitation returns ``None`` so callers cannot distinguish the reason."""
+        invitation returns ``None`` so callers cannot distinguish the reason.
+
+        The claim matches the presented digest again inside the transaction, so
+        a link rotated after the lookup cannot still create an account.
+        """
         invitation = self.get_invitation_by_token(token)
         now = now_iso()
         if (
@@ -648,9 +653,10 @@ class AuthStore:
                     """
                     UPDATE invitations
                        SET accepted_at = ?, accepted_user_id = ?
-                     WHERE id = ? AND accepted_at IS NULL AND revoked_at IS NULL
+                     WHERE id = ? AND token_hash = ?
+                       AND accepted_at IS NULL AND revoked_at IS NULL
                     """,
-                    (now, user_id, invitation["id"]),
+                    (now, user_id, invitation["id"], hash_token(token)),
                 )
                 if updated.rowcount != 1:
                     raise _InvitationConsumed()
@@ -730,7 +736,11 @@ class AuthStore:
         return self.get_password_reset(reset_id), token
 
     def accept_password_reset(self, token: str, password: str) -> dict | None:
-        """Set the new password and revoke every session in one transaction."""
+        """Set the new password and revoke every session in one transaction.
+
+        The claim matches the presented digest again, so a link rotated after
+        the lookup cannot still set a password.
+        """
         reset = self.get_password_reset_by_token(token)
         now = now_iso()
         if reset is None or reset["used_at"] or reset["expires_at"] <= now:
@@ -738,8 +748,11 @@ class AuthStore:
         password_hash = hash_password(password)
         with self.connection:
             claimed = self.connection.execute(
-                "UPDATE password_resets SET used_at = ? WHERE id = ? AND used_at IS NULL",
-                (now, reset["id"]),
+                """
+                UPDATE password_resets SET used_at = ?
+                 WHERE id = ? AND token_hash = ? AND used_at IS NULL
+                """,
+                (now, reset["id"], hash_token(token)),
             )
             if claimed.rowcount != 1:
                 return None

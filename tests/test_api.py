@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 # Make the repository root importable when run from anywhere.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -88,6 +89,21 @@ class APIHighLevelTest(unittest.TestCase):
         r = self.client.get("/api/auth/me", headers=self.admin_headers())
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.json()["email"], ADMIN_EMAIL)
+
+    def test_bootstrap_admin_password_must_meet_the_policy(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        settings = Settings(
+            database_path=str(Path(tmp.name) / "media.sqlite3"),
+            auth_database_path=str(Path(tmp.name) / "auth.sqlite3"),
+            admin_password="hunter2",
+        )
+        with self.assertRaises(ValidationError) as raised:
+            create_app(settings)
+        # The message names the setting and the rule, never the value.
+        self.assertIn("MEDIA_HOUSE_ADMIN_PASSWORD", str(raised.exception))
+        self.assertIn("at least 8 characters", str(raised.exception))
+        self.assertNotIn("hunter2", str(raised.exception))
 
     def test_register_login_me(self):
         admin = self.admin_headers()
@@ -3448,6 +3464,95 @@ class APIHighLevelTest(unittest.TestCase):
         # The expiry second has arrived, so the token is over even though the
         # session row is still present until the next store open.
         self.assertEqual(self.client.get("/api/auth/me", headers=admin).status_code, 401)
+
+    def test_revoking_an_expired_session_reports_it_missing(self):
+        headers, _alice = self._two_tenant_fixture()
+        self._register_user(headers, "expired-revoke@local", company_id=1)
+        login = self.client.post(
+            "/api/auth/login",
+            json={"email": "expired-revoke@local", "password": "correct-horse"},
+        )
+        self.assertEqual(login.status_code, 200, login.text)
+        auth = self.client.app.state.auth
+        session = auth.get_session_by_token(login.json()["token"])
+        auth.connection.execute(
+            "UPDATE sessions SET expires_at = ? WHERE id = ?",
+            ("2020-01-01T00:00:00Z", session["id"]),
+        )
+        auth.connection.commit()
+
+        refused = self.client.post(
+            f"/api/auth/sessions/{session['id']}/revoke", headers=headers
+        )
+        self.assertEqual(refused.status_code, 404, refused.text)
+        self.assertEqual(refused.json()["detail"]["code"], "session_not_found")
+        # Nothing was revoked on demand; the expired row waits for the sweep.
+        self.assertIsNotNone(auth.get_session(session["id"]))
+
+    def test_a_rotated_invitation_link_cannot_be_redeemed(self):
+        headers, _alice = self._two_tenant_fixture()
+        created = self.client.post(
+            "/api/auth/invitations",
+            json={
+                "email": "rotated@local",
+                "name": "Rotated",
+                "role": "viewer",
+                "company_id": 1,
+            },
+            headers=headers,
+        )
+        self.assertEqual(created.status_code, 202, created.text)
+        invitation_id = next(
+            row["id"]
+            for row in self.client.get("/api/auth/invitations", headers=headers).json()
+            if row["email"] == "rotated@local"
+        )
+        auth = self.client.app.state.auth
+        first = self.client.post(
+            f"/api/auth/invitations/{invitation_id}/link", headers=headers
+        ).json()["token"]
+        # The row as the first link saw it, captured before the rotation.
+        stale = auth.get_invitation_by_token(first)
+        second = self.client.post(
+            f"/api/auth/invitations/{invitation_id}/link", headers=headers
+        ).json()["token"]
+
+        # Simulate a redemption that read the row just before the rotation: the
+        # claim re-checks the digest, so the old link cannot create an account.
+        with mock.patch.object(auth, "get_invitation_by_token", return_value=stale):
+            self.assertIsNone(auth.accept_invitation(first, "correct-horse"))
+        self.assertIsNone(auth.get_user_by_email("rotated@local"))
+        # The current link is unaffected.
+        self.assertIsNotNone(auth.accept_invitation(second, "correct-horse"))
+
+    def test_a_rotated_password_reset_link_cannot_be_redeemed(self):
+        admin = self.admin_headers()
+        user = self._register_user(
+            admin, "rotated-reset@local", company_id=None, password="old-password-1"
+        )
+        reset_id = self.client.post(
+            f"/api/auth/users/{user['id']}/password-reset", headers=admin
+        ).json()["reset_id"]
+        auth = self.client.app.state.auth
+        first = self.client.post(
+            f"/api/auth/password-resets/{reset_id}/link", headers=admin
+        ).json()["token"]
+        stale = auth.get_password_reset_by_token(first)
+        second = self.client.post(
+            f"/api/auth/password-resets/{reset_id}/link", headers=admin
+        ).json()["token"]
+
+        with mock.patch.object(auth, "get_password_reset_by_token", return_value=stale):
+            self.assertIsNone(auth.accept_password_reset(first, "new-password-1"))
+        # The rotated-away link changed no password; the current one still works.
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login",
+                json={"email": "rotated-reset@local", "password": "old-password-1"},
+            ).status_code,
+            200,
+        )
+        self.assertIsNotNone(auth.accept_password_reset(second, "new-password-1"))
 
     def test_session_tokens_are_hashed_at_rest(self):
         login = self.client.post(

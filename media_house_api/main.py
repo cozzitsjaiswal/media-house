@@ -28,6 +28,7 @@ from .db import AuthStore
 from .exceptions import ApiError
 from .logging import logger
 from .net import parse_trusted_proxies
+from .security import password_policy_error
 from .throttle import build_email_throttle, build_ip_throttle
 from .routers import (
     auth as auth_router,
@@ -187,6 +188,16 @@ def _ensure_admin(auth: AuthStore, settings: Settings) -> None:
             file=sys.stderr,
         )
         password = secrets.token_urlsafe(18)
+
+    # A configured password must satisfy the same policy as every other way of
+    # setting one; otherwise the bootstrap account could ship with a credential
+    # the API itself would reject.
+    policy_error = password_policy_error(password)
+    if policy_error is not None:
+        raise ValidationError(
+            f"{settings.admin_password_env} does not meet the password policy "
+            f"({policy_error}); the bootstrap administrator was not created."
+        )
 
     auth.create_user(
         email="admin@local", password=password, name="Admin", role="admin", company_id=None

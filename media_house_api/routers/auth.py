@@ -234,9 +234,19 @@ def login(
     user_agent = request.headers.get("user-agent", "")
 
     # Locked-out keys are refused before the password is even checked, so a
-    # throttled attacker learns nothing new about the account.
-    retry_after = max(email_throttle.retry_after(email_key), ip_throttle.retry_after(client_ip))
+    # throttled attacker learns nothing new about the account. The attempt is
+    # reserved in the same critical section as the check, so a burst of
+    # concurrent guesses cannot all pass before any failure is recorded.
+    email_wait = email_throttle.reserve(email_key)
+    ip_wait = ip_throttle.reserve(client_ip)
+    retry_after = max(email_wait, ip_wait)
     if retry_after:
+        # Give back a reservation that will not be used; the refused key made
+        # the decision.
+        if not email_wait:
+            email_throttle.release(email_key)
+        if not ip_wait:
+            ip_throttle.release(client_ip)
         # The lockout was recorded when its threshold was crossed. Repeating a
         # locked attempt writes nothing, so an attacker cannot grow the audit
         # table without bound from this unauthenticated endpoint.
@@ -246,12 +256,19 @@ def login(
             retry_after,
         )
 
-    result = auth.authenticate(
-        payload.email,
-        payload.password,
-        ip=client_ip,
-        user_agent=user_agent,
-    )
+    try:
+        result = auth.authenticate(
+            payload.email,
+            payload.password,
+            ip=client_ip,
+            user_agent=user_agent,
+        )
+    except BaseException:
+        # An unexpected failure produced no sign-in outcome, so it must not
+        # leave the reservations behind counting toward the threshold.
+        email_throttle.release(email_key)
+        ip_throttle.release(client_ip)
+        raise
     if result is None:
         email_lock = email_throttle.record_failure(email_key)
         ip_lock = ip_throttle.record_failure(client_ip)
@@ -767,7 +784,7 @@ def change_own_password(
     request survives so the caller is not signed out mid-change.
     """
     email_key = canonical_email(current["email"])
-    retry_after = email_throttle.retry_after(email_key)
+    retry_after = email_throttle.reserve(email_key)
     if retry_after:
         raise too_many_requests(
             "too_many_attempts",
@@ -783,11 +800,13 @@ def change_own_password(
                 lock,
             )
         raise bad_request("invalid_current_password", "Current password is incorrect")
+    # The password was confirmed, so this attempt no longer counts against the
+    # limit even if the new password is then rejected by the policy.
+    email_throttle.clear(email_key)
     _require_password_policy(payload.new_password)
     revoked = auth.change_password(
         current["id"], payload.new_password, keep_token=get_token(request)
     )
-    email_throttle.clear(email_key)
     recorded = _write_audit(
         store,
         actor=current["email"],

@@ -7,6 +7,7 @@ deterministically instead of by sleeping.
 from __future__ import annotations
 
 import sys
+import threading
 import unittest
 from pathlib import Path
 
@@ -100,6 +101,77 @@ class LoginThrottleTest(unittest.TestCase):
         # And the lockout expires for the blocked address.
         self.clock.advance(IP_LOCKOUT_SECONDS)
         self.assertEqual(throttle.retry_after("203.0.113.7"), 0)
+
+    def test_concurrent_failures_never_exceed_the_threshold(self):
+        throttle = LoginThrottle(
+            max_failures=5,
+            window_seconds=100,
+            lockout_seconds=50,
+            clock=self.clock,
+        )
+        barrier = threading.Barrier(40)
+        results: list[int] = []
+        results_lock = threading.Lock()
+
+        def attempt() -> None:
+            barrier.wait()
+            outcome = throttle.record_failure("burst")
+            with results_lock:
+                results.append(outcome)
+
+        threads = [threading.Thread(target=attempt) for _ in range(40)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        # Exactly four misses were counted; every other thread saw the lockout
+        # instead of appending to a bucket that was already full.
+        self.assertEqual(results.count(0), 4)
+        self.assertEqual(results.count(50), 36)
+        self.assertEqual(throttle.retry_after("burst"), 50)
+
+    def test_concurrent_reservations_are_capped(self):
+        throttle = LoginThrottle(
+            max_failures=3,
+            window_seconds=100,
+            lockout_seconds=50,
+            clock=self.clock,
+        )
+        barrier = threading.Barrier(20)
+        granted: list[int] = []
+        granted_lock = threading.Lock()
+
+        def attempt() -> None:
+            barrier.wait()
+            wait = throttle.reserve("burst")
+            if wait == 0:
+                with granted_lock:
+                    granted.append(wait)
+
+        threads = [threading.Thread(target=attempt) for _ in range(20)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        # The check and the reservation share one critical section, so a burst
+        # cannot squeeze more than the threshold past the check.
+        self.assertEqual(len(granted), 3)
+
+    def test_reservations_count_toward_the_threshold(self):
+        for _ in range(3):
+            self.assertEqual(self.throttle.reserve("k"), 0)
+        # Three attempts are in flight, so a fourth concurrent guess is asked
+        # to retry instead of joining the burst.
+        self.assertEqual(self.throttle.reserve("k"), 1)
+        self.throttle.release("k")
+        self.assertEqual(self.throttle.reserve("k"), 0)
+        # Recording failures resolves the reservations and reaches the limit.
+        self.assertEqual(self.throttle.record_failure("k"), 0)
+        self.assertEqual(self.throttle.record_failure("k"), 0)
+        self.assertEqual(self.throttle.record_failure("k"), 50)
+        self.assertEqual(self.throttle.retry_after("k"), 50)
 
     def test_map_size_is_bounded(self):
         throttle = LoginThrottle(

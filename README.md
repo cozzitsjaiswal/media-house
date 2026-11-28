@@ -85,7 +85,9 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
   value, so response timing does not reveal whether an account exists. The
   counters live
   in the API process: restarting resets them, and multiple workers do not share
-  them.
+  them. The lockout check and the attempt count happen in one critical
+  section, so a burst of concurrent requests cannot all pass before any
+  failure is recorded.
 - Email addresses have one canonical form: surrounding whitespace is removed
   and the value is lowercased. Registration, sign-in, invitations and user
   lookups all compare that form, so `User@Example.com`, `user@example.com` and
@@ -173,8 +175,9 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
   `204`. The session is looked up through its account's company, so a session
   outside the caller's company answers `404 session_not_found` exactly like an
   unknown id; a scoped administrator can neither probe nor cut off another
-  tenant. A successful revocation writes `session_revoked` and reports it with
-  `X-Audit-Recorded`.
+  tenant. An expired session answers the same way, since there is nothing
+  left to revoke. A successful revocation writes `session_revoked` and reports
+  it with `X-Audit-Recorded`.
 - `POST /api/auth/users/{id}/sessions/revoke` (admin only) revokes every live
   session of one account without changing its password or deactivating it, the
   surgical response to a suspected token leak; the account stays usable and a
