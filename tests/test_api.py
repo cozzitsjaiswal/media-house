@@ -173,6 +173,140 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(target[0]["user_agent"], "MediaHouseTest/1.0")
         self.assertEqual(target[0]["ip"], "testclient")
 
+    def test_sign_in_events_are_audited_without_credentials(self):
+        admin = self.admin_headers()
+        created = self.client.post(
+            "/api/auth/register",
+            json={
+                "email": "auditlogin@local",
+                "password": "correct-horse",
+                "name": "Audit Login",
+                "role": "viewer",
+            },
+            headers=admin,
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        user_id = created.json()["user"]["id"]
+
+        rejected = self.client.post(
+            "/api/auth/login",
+            json={"email": "auditlogin@local", "password": "wrong-password"},
+        )
+        self.assertEqual(rejected.status_code, 401, rejected.text)
+
+        signed_in = self.client.post(
+            "/api/auth/login",
+            json={"email": "AUDITLOGIN@local", "password": "correct-horse"},
+            headers={"User-Agent": "AuditTest/1.0"},
+        )
+        self.assertEqual(signed_in.status_code, 200, signed_in.text)
+        self.assertEqual(signed_in.headers["X-Audit-Recorded"], "true")
+        token = signed_in.json()["token"]
+
+        failed = self.client.get("/api/audit-events?action=login_failed", headers=admin).json()
+        self.assertEqual(len(failed), 1, failed)
+        self.assertEqual(failed[0]["actor"], "unauthenticated")
+        self.assertEqual(failed[0]["object_type"], "login")
+        self.assertIsNone(failed[0]["object_id"])
+        self.assertEqual(failed[0]["metadata"]["email"], "auditlogin@local")
+        self.assertEqual(failed[0]["metadata"]["reason"], "invalid_credentials")
+
+        succeeded = [
+            event
+            for event in self.client.get(
+                "/api/audit-events?action=login_succeeded", headers=admin
+            ).json()
+            if event["actor"] == "auditlogin@local"
+        ]
+        self.assertEqual(len(succeeded), 1, succeeded)
+        event = succeeded[0]
+        self.assertEqual(event["object_type"], "user")
+        self.assertEqual(event["object_id"], user_id)
+        self.assertEqual(event["metadata"]["user_id"], user_id)
+        self.assertEqual(event["metadata"]["ip"], "testclient")
+        self.assertEqual(event["metadata"]["user_agent"], "AuditTest/1.0")
+
+        # Neither the password nor the issued bearer token (nor its digest)
+        # may appear anywhere in the audit trail.
+        trail = repr(failed + succeeded)
+        for secret in ("correct-horse", "wrong-password", token, hash_token(token)):
+            self.assertNotIn(secret, trail)
+
+    def test_lockout_is_audited_when_the_threshold_is_crossed(self):
+        admin = self.admin_headers()
+        for _ in range(4):
+            self.assertEqual(
+                self.client.post(
+                    "/api/auth/login",
+                    json={"email": "throttle-audit@local", "password": "bad"},
+                ).status_code,
+                401,
+            )
+        locked = self.client.post(
+            "/api/auth/login",
+            json={"email": "throttle-audit@local", "password": "bad"},
+        )
+        self.assertEqual(locked.status_code, 429, locked.text)
+
+        # An attempt refused while the lockout is already active adds no row.
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login",
+                json={"email": "throttle-audit@local", "password": "bad"},
+            ).status_code,
+            429,
+        )
+
+        events = self.client.get(
+            "/api/audit-events?action=login_locked_out", headers=admin
+        ).json()
+        self.assertEqual(len(events), 1, events)
+        self.assertEqual(events[0]["actor"], "unauthenticated")
+        self.assertEqual(events[0]["metadata"]["email"], "throttle-audit@local")
+        self.assertTrue(events[0]["metadata"]["email_locked"])
+        self.assertGreaterEqual(events[0]["metadata"]["retry_after"], 1)
+
+        failures = self.client.get(
+            "/api/audit-events?action=login_failed", headers=admin
+        ).json()
+        self.assertEqual(len(failures), 5, failures)
+
+    def test_logout_is_audited(self):
+        admin = self.admin_headers()
+        created = self.client.post(
+            "/api/auth/register",
+            json={
+                "email": "logout@local",
+                "password": "correct-horse",
+                "name": "Logout",
+                "role": "viewer",
+            },
+            headers=admin,
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        user_id = created.json()["user"]["id"]
+        signed_in = self.client.post(
+            "/api/auth/login",
+            json={"email": "logout@local", "password": "correct-horse"},
+        )
+        self.assertEqual(signed_in.status_code, 200, signed_in.text)
+        user_headers = {"Authorization": f"Bearer {signed_in.json()['token']}"}
+
+        revoked = self.client.delete("/api/auth/revoke", headers=user_headers)
+        self.assertEqual(revoked.status_code, 204, revoked.text)
+        self.assertEqual(revoked.headers["X-Audit-Recorded"], "true")
+        # The token stops working, and only that account's sessions went.
+        self.assertEqual(self.client.get("/api/auth/me", headers=user_headers).status_code, 401)
+
+        events = self.client.get(
+            "/api/audit-events?action=logout_succeeded", headers=admin
+        ).json()
+        self.assertEqual(len(events), 1, events)
+        self.assertEqual(events[0]["actor"], "logout@local")
+        self.assertEqual(events[0]["object_type"], "user")
+        self.assertEqual(events[0]["object_id"], user_id)
+        self.assertEqual(events[0]["metadata"]["revoked"], 1)
+
     def test_operator_cannot_create_users(self):
         admin = self.admin_headers()
         r = self.client.post(
@@ -658,12 +792,11 @@ class APIHighLevelTest(unittest.TestCase):
         )
         self.assertEqual(r.status_code, 201, r.text)
         self.assertEqual(r.headers["X-Audit-Recorded"], "false")
-        self.assertEqual(
-            self.client.post(
-                "/api/auth/login", json={"email": "auditfail@local", "password": "correct-horse"}
-            ).status_code,
-            200,
+        r = self.client.post(
+            "/api/auth/login", json={"email": "auditfail@local", "password": "correct-horse"}
         )
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.headers["X-Audit-Recorded"], "false")
 
         # A password reset already changed the credential; it must not 500.
         r = self.client.post(

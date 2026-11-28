@@ -52,7 +52,9 @@ router = APIRouter()
 # already committed the user/session change. The two files cannot share a
 # transaction, so the audit write is best-effort: a failure is logged loudly
 # and reported to the caller, but it never turns a completed write into an
-# error response (clients would retry a register that already succeeded).
+# error response (clients would retry a register that already succeeded). The
+# same helper records rejected credentials, where no domain write happened, so
+# its failure path must not assume one did.
 AUDIT_HEADER = "X-Audit-Recorded"
 
 
@@ -69,7 +71,7 @@ def _write_audit(
     actor: str,
     action: str,
     object_type: str,
-    object_id: int,
+    object_id: int | None,
     metadata: dict,
 ) -> bool:
     """Best-effort audit write; returns whether the row was persisted."""
@@ -81,9 +83,9 @@ def _write_audit(
             object_id=object_id,
             metadata=metadata,
         )
-    except Exception as exc:  # the domain write already committed
+    except Exception as exc:  # never fail the request over the audit row
         logger.error(
-            "audit write failed after a committed change",
+            "audit write failed",
             exc=exc,
             action=action,
             actor=actor,
@@ -222,17 +224,22 @@ def login(
     payload: LoginRequest,
     request: Request,
     auth: AuthStore = Depends(get_auth),
+    store: MediaHouseStore = Depends(get_store),
     email_throttle: LoginThrottle = Depends(get_login_email_throttle),
     ip_throttle: LoginThrottle = Depends(get_login_ip_throttle),
     trusted_proxies: tuple[IPNetwork, ...] = Depends(get_trusted_proxies),
 ) -> JSONResponse:
     email_key = canonical_email(payload.email)
     client_ip = resolve_client_ip(request, trusted_proxies)
+    user_agent = request.headers.get("user-agent", "")
 
     # Locked-out keys are refused before the password is even checked, so a
     # throttled attacker learns nothing new about the account.
     retry_after = max(email_throttle.retry_after(email_key), ip_throttle.retry_after(client_ip))
     if retry_after:
+        # The lockout was recorded when its threshold was crossed. Repeating a
+        # locked attempt writes nothing, so an attacker cannot grow the audit
+        # table without bound from this unauthenticated endpoint.
         raise too_many_requests(
             "too_many_attempts",
             "Too many failed sign-in attempts; try again later",
@@ -243,12 +250,42 @@ def login(
         payload.email,
         payload.password,
         ip=client_ip,
-        user_agent=request.headers.get("user-agent", ""),
+        user_agent=user_agent,
     )
     if result is None:
         email_lock = email_throttle.record_failure(email_key)
         ip_lock = ip_throttle.record_failure(client_ip)
+        # The submitted address is a claim, not a verified identity, so it goes
+        # in metadata and the actor stays anonymous. Neither the password nor
+        # any token is recorded.
+        _write_audit(
+            store,
+            actor="unauthenticated",
+            action="login_failed",
+            object_type="login",
+            object_id=None,
+            metadata={
+                "email": email_key,
+                "ip": client_ip,
+                "user_agent": user_agent,
+                "reason": "invalid_credentials",
+            },
+        )
         if email_lock or ip_lock:
+            _write_audit(
+                store,
+                actor="unauthenticated",
+                action="login_locked_out",
+                object_type="login",
+                object_id=None,
+                metadata={
+                    "email": email_key,
+                    "ip": client_ip,
+                    "email_locked": bool(email_lock),
+                    "ip_locked": bool(ip_lock),
+                    "retry_after": max(email_lock, ip_lock),
+                },
+            )
             raise too_many_requests(
                 "too_many_attempts",
                 "Too many failed sign-in attempts; try again later",
@@ -260,7 +297,23 @@ def login(
     email_throttle.clear(email_key)
     ip_throttle.clear(client_ip)
 
-    body = {"token": result["token"], "user": _user_payload(result["user"]), "expires_at": result["expires_at"]}
+    user = result["user"]
+    recorded = _write_audit(
+        store,
+        actor=user["email"],
+        action="login_succeeded",
+        object_type="user",
+        object_id=user["id"],
+        metadata={
+            "user_id": user["id"],
+            "company_id": user["company_id"],
+            "role": user["role"],
+            "ip": client_ip,
+            "user_agent": user_agent,
+        },
+    )
+
+    body = {"token": result["token"], "user": _user_payload(user), "expires_at": result["expires_at"]}
     response = JSONResponse(content=body, status_code=200)
     response.set_cookie(
         "mh_session",
@@ -270,6 +323,7 @@ def login(
         max_age=60 * 60 * 24 * 7,
         path="/",
     )
+    response.headers[AUDIT_HEADER] = "true" if recorded else "false"
     return response
 
 
@@ -553,9 +607,28 @@ def revoke_invitation(
 
 
 @router.delete("/auth/revoke", status_code=204)
-def revoke(current: dict = Depends(get_current_user), auth: AuthStore = Depends(get_auth)) -> None:
-    if auth.delete_sessions_for_user(current["id"]) == 0:
+def revoke(
+    response: Response,
+    current: dict = Depends(get_current_user),
+    auth: AuthStore = Depends(get_auth),
+    store: MediaHouseStore = Depends(get_store),
+) -> None:
+    revoked = auth.delete_sessions_for_user(current["id"])
+    if revoked == 0:
         raise unauthorized("missing_or_invalid_token", "No active session to revoke")
+    recorded = _write_audit(
+        store,
+        actor=current["email"],
+        action="logout_succeeded",
+        object_type="user",
+        object_id=current["id"],
+        metadata={
+            "actor_id": current["id"],
+            "company_id": current["company_id"],
+            "revoked": revoked,
+        },
+    )
+    response.headers[AUDIT_HEADER] = "true" if recorded else "false"
 
 
 @router.get("/auth/sessions", status_code=200)

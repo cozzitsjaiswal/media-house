@@ -194,15 +194,23 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
   so accounts that predate the policy can still authenticate and change their
   password.
 
-Credential changes are written to `audit_events`: successful registrations
-record `user_created`, direct resets record `password_reset`, link-based resets
-record `password_reset_requested`, `password_reset_link_issued` and
-`password_reset_completed`, and session revocation records `session_revoked` or
-`sessions_revoked`, with the acting administrator in `actor` and target
-identifiers in `metadata`.
+Credential changes and credential use are written to `audit_events`:
+successful registrations record `user_created`, direct resets record
+`password_reset`, link-based resets record `password_reset_requested`,
+`password_reset_link_issued` and `password_reset_completed`, and session
+revocation records `session_revoked` or `sessions_revoked`, with the acting
+administrator in `actor` and target identifiers in `metadata`. Sign-in records
+`login_succeeded` (the account in `actor`, plus `ip` and `user_agent`), every
+rejected password records `login_failed` (actor `unauthenticated`, with the
+submitted address and client address in `metadata`), the attempt that crosses a
+throttle threshold additionally records `login_locked_out`, and
+`DELETE /api/auth/revoke` records `logout_succeeded`. No row ever contains a
+password, bearer token or token digest. An attempt refused while a lockout is
+already active is refused before the password check and is not audited again,
+so the unauthenticated endpoint cannot grow the table without bound.
 Because the auth database and the CRM database are separate SQLite files, the
 audit row is written after the committed change and is best-effort — the
-`201`/`204` response reports it with `X-Audit-Recorded: true|false`, and a
+successful `2xx` response reports it with `X-Audit-Recorded: true|false`, and a
 `false` value is also logged at ERROR.
 
 ## Safety boundary
