@@ -441,6 +441,30 @@ class AuthStore:
             self.connection.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
         return dict(row)
 
+    def change_password(
+        self, user_id: int, password: str, *, keep_session_id: int | None = None
+    ) -> int:
+        """Store a new password hash and delete every other session.
+
+        The hash update and the deletion share one transaction, so no token
+        issued before the change can outlive it. ``keep_session_id`` is the
+        session that made the request; passing it keeps the caller signed in
+        instead of logging it out mid-change, and the number of deleted
+        sessions is returned for the audit row.
+        """
+        delete = "DELETE FROM sessions WHERE user_id = ?"
+        params: list[Any] = [user_id]
+        if keep_session_id is not None:
+            delete += " AND id != ?"
+            params.append(keep_session_id)
+        with self.connection:
+            self.connection.execute(
+                "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?",
+                (hash_password(password), now_iso(), user_id),
+            )
+            cursor = self.connection.execute(delete, params)
+        return cursor.rowcount
+
     # -- invitation helpers ------------------------------------------------
 
     def create_invitation(

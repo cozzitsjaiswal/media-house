@@ -157,6 +157,14 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
   excluded, and the bearer-token digest stored in `sessions.token` is never
   selected or returned. A scoped administrator's listing therefore cannot
   enumerate another tenant's sessions.
+- `POST /api/auth/password-change` (any authenticated caller) rotates the
+  caller's own password after confirming `current_password`; a wrong current
+  password is `400 invalid_current_password`, and the new password follows the
+  same policy as every other password write. The hash update and the deletion
+  of the caller's other sessions commit together, so tokens issued before the
+  change stop working while the session that made the call stays signed in. The
+  change writes `password_changed_self` and reports it with
+  `X-Audit-Recorded`.
 - `POST /api/auth/sessions/{id}/revoke` (admin only) revokes one session with
   `204`. The session is looked up through its account's company, so a session
   outside the caller's company answers `404 session_not_found` exactly like an
@@ -196,7 +204,8 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
   revokes every session for that user in the same transaction. Invalid, used and
   expired links share one `400 invalid_reset` response.
 - Every path that sets a password — registration, invitation acceptance, reset
-  link redemption and the direct admin reset — requires 8 to 128 characters and
+  link redemption, the self-service change and the direct admin reset — requires
+  8 to 128 characters and
   at least one non-whitespace character, answering `400 invalid_password`
   otherwise. Whitespace around real characters is allowed. Sign-in is exempt,
   so accounts that predate the policy can still authenticate and change their
@@ -204,7 +213,8 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
 
 Credential changes and credential use are written to `audit_events`:
 successful registrations record `user_created`, direct resets record
-`password_reset`, link-based resets record `password_reset_requested`,
+`password_reset`, a self-service change records `password_changed_self`,
+link-based resets record `password_reset_requested`,
 `password_reset_link_issued` and `password_reset_completed`, and session
 revocation records `session_revoked` or `sessions_revoked`, with the acting
 administrator in `actor` and target identifiers in `metadata`. Sign-in records

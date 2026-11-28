@@ -18,6 +18,7 @@ from ..deps import (
     get_login_email_throttle,
     get_login_ip_throttle,
     get_store,
+    get_token,
     get_trusted_proxies,
 )
 from ..exceptions import (
@@ -33,6 +34,7 @@ from ..models.schemas import (
     InvitationAcceptRequest,
     InvitationRequest,
     LoginRequest,
+    PasswordChangeRequest,
     PasswordResetAcceptRequest,
     RegisterRequest,
     RoleUpdateRequest,
@@ -43,6 +45,7 @@ from ..security import (
     hash_password,
     now_iso,
     password_policy_error,
+    verify_password,
 )
 from ..throttle import LoginThrottle
 
@@ -754,6 +757,47 @@ def revoke_sessions_for_user(
     )
     response.headers[AUDIT_HEADER] = "true" if recorded else "false"
     return {"revoked": revoked}
+
+
+@router.post("/auth/password-change", status_code=204)
+def change_own_password(
+    payload: PasswordChangeRequest,
+    request: Request,
+    response: Response,
+    current: dict = Depends(get_current_user),
+    auth: AuthStore = Depends(get_auth),
+    store: MediaHouseStore = Depends(get_store),
+) -> None:
+    """Rotate the caller's own password and sign out its other sessions.
+
+    Confirming the current password keeps a stolen token from becoming a
+    permanent takeover. The hash update and the deletion of every other session
+    commit together, while the session that made the request survives so the
+    caller is not signed out mid-change.
+    """
+    if not verify_password(payload.current_password, current["password_hash"]):
+        raise bad_request("invalid_current_password", "Current password is incorrect")
+    _require_password_policy(payload.new_password)
+    token = get_token(request)
+    session = auth.get_session_by_token(token) if token else None
+    revoked = auth.change_password(
+        current["id"],
+        payload.new_password,
+        keep_session_id=session["id"] if session is not None else None,
+    )
+    recorded = _write_audit(
+        store,
+        actor=current["email"],
+        action="password_changed_self",
+        object_type="user",
+        object_id=current["id"],
+        metadata={
+            "actor_id": current["id"],
+            "company_id": current["company_id"],
+            "revoked_sessions": revoked,
+        },
+    )
+    response.headers[AUDIT_HEADER] = "true" if recorded else "false"
 
 
 @router.post("/auth/reset-password", status_code=204)

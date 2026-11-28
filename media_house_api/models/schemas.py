@@ -144,6 +144,11 @@ class PasswordResetAcceptRequest(BaseModel):
     password: str
 
 
+class PasswordChangeRequest(BaseModel):
+    current_password: str
+    new_password: str
+
+
 class RoleUpdateRequest(BaseModel):
     role: str
 

@@ -791,6 +791,100 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(event["metadata"]["target_user_id"], target["id"])
         self.assertEqual(event["metadata"]["company_id"], 1)
 
+    def test_password_change_confirms_the_current_password_and_drops_other_sessions(self):
+        admin = self.admin_headers()
+        created = self.client.post(
+            "/api/auth/register",
+            json={
+                "email": "rotate@local",
+                "password": "old-password-1",
+                "name": "Rotate",
+                "role": "viewer",
+            },
+            headers=admin,
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        user_id = created.json()["user"]["id"]
+
+        tokens = []
+        for _ in range(2):
+            login = self.client.post(
+                "/api/auth/login",
+                json={"email": "rotate@local", "password": "old-password-1"},
+            )
+            self.assertEqual(login.status_code, 200, login.text)
+            tokens.append(login.json()["token"])
+        current = {"Authorization": f"Bearer {tokens[0]}"}
+        other = {"Authorization": f"Bearer {tokens[1]}"}
+
+        # Unauthenticated callers never reach the password check.
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/password-change",
+                json={"current_password": "old-password-1", "new_password": "new-password-1"},
+            ).status_code,
+            401,
+        )
+
+        # A stolen token alone cannot rotate the password.
+        wrong = self.client.post(
+            "/api/auth/password-change",
+            json={"current_password": "not-my-password", "new_password": "new-password-1"},
+            headers=current,
+        )
+        self.assertEqual(wrong.status_code, 400, wrong.text)
+        self.assertEqual(wrong.json()["detail"]["code"], "invalid_current_password")
+
+        # The new password still has to satisfy the shared policy.
+        weak = self.client.post(
+            "/api/auth/password-change",
+            json={"current_password": "old-password-1", "new_password": "short"},
+            headers=current,
+        )
+        self.assertEqual(weak.status_code, 400, weak.text)
+        self.assertEqual(weak.json()["detail"]["code"], "invalid_password")
+
+        changed = self.client.post(
+            "/api/auth/password-change",
+            json={"current_password": "old-password-1", "new_password": "new-password-1"},
+            headers=current,
+        )
+        self.assertEqual(changed.status_code, 204, changed.text)
+        self.assertEqual(changed.headers["X-Audit-Recorded"], "true")
+
+        # The session that made the call survives; every other one is gone.
+        self.assertEqual(self.client.get("/api/auth/me", headers=current).status_code, 200)
+        self.assertEqual(self.client.get("/api/auth/me", headers=other).status_code, 401)
+
+        # The old password no longer signs in, the new one does.
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login",
+                json={"email": "rotate@local", "password": "old-password-1"},
+            ).status_code,
+            401,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login",
+                json={"email": "rotate@local", "password": "new-password-1"},
+            ).status_code,
+            200,
+        )
+
+        events = self.client.get(
+            "/api/audit-events?action=password_changed_self", headers=admin
+        ).json()
+        self.assertEqual(len(events), 1, events)
+        event = events[0]
+        self.assertEqual(event["actor"], "rotate@local")
+        self.assertEqual(event["object_type"], "user")
+        self.assertEqual(event["object_id"], user_id)
+        self.assertEqual(
+            event["metadata"],
+            {"actor_id": user_id, "company_id": None, "revoked_sessions": 1},
+        )
+
     def test_audit_failure_does_not_fail_a_committed_write(self):
         admin = self.admin_headers()
         auth = self.client.app.state.auth
