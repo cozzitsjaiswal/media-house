@@ -308,6 +308,53 @@ class AuthStore:
         self.connection.commit()
         return cursor.rowcount
 
+    def list_sessions(self, company_id: int | None = None) -> list[dict]:
+        """List live sessions, optionally narrowed to one company.
+
+        Expired rows are filtered here so the listing and the revocation
+        endpoints agree on what an active session is. The bearer-token digest
+        is never selected: no client needs it, and it is better left in the
+        database than in a response body.
+        """
+        query = """
+            SELECT s.id, s.user_id, u.email AS user_email, u.company_id,
+                   s.created_at, s.expires_at, s.ip, s.user_agent
+              FROM sessions s
+              JOIN users u ON u.id = s.user_id
+             WHERE s.expires_at > ?
+        """
+        params: list[Any] = [now_iso()]
+        if company_id is not None:
+            query += " AND u.company_id = ?"
+            params.append(company_id)
+        rows = self.connection.execute(query + " ORDER BY s.id", params).fetchall()
+        return [dict(row) for row in rows]
+
+    def revoke_session(self, session_id: int, company_id: int | None = None) -> dict | None:
+        """Delete one session and return it, or ``None`` when it is not the
+        caller's to revoke.
+
+        Another tenant's session answers exactly like a missing id, so a
+        company-scoped administrator cannot probe sessions outside its company.
+        """
+        query = """
+            SELECT s.id, s.user_id, s.expires_at,
+                   u.email AS user_email, u.company_id
+              FROM sessions s
+              JOIN users u ON u.id = s.user_id
+             WHERE s.id = ?
+        """
+        params: list[Any] = [session_id]
+        if company_id is not None:
+            query += " AND u.company_id = ?"
+            params.append(company_id)
+        row = self.connection.execute(query, params).fetchone()
+        if row is None:
+            return None
+        with self.connection:
+            self.connection.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+        return dict(row)
+
     # -- invitation helpers ------------------------------------------------
 
     def create_invitation(

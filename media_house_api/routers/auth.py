@@ -548,6 +548,85 @@ def revoke(current: dict = Depends(get_current_user), auth: AuthStore = Depends(
         raise unauthorized("missing_or_invalid_token", "No active session to revoke")
 
 
+@router.get("/auth/sessions", status_code=200)
+def list_sessions(
+    current: dict = Depends(admin_only()),
+    auth: AuthStore = Depends(get_auth),
+) -> list[dict]:
+    """Admin-only: list live sessions.
+
+    A company-scoped administrator sees only its own company's sessions, and
+    expired rows are never listed. The bearer-token digest is not returned.
+    """
+    return auth.list_sessions(company_scope(current))
+
+
+@router.post("/auth/sessions/{session_id}/revoke", status_code=204)
+def revoke_session(
+    session_id: int,
+    response: Response,
+    current: dict = Depends(admin_only()),
+    auth: AuthStore = Depends(get_auth),
+    store: MediaHouseStore = Depends(get_store),
+) -> None:
+    """Admin-only: revoke one session, scoped to the caller's company.
+
+    A session belonging to another tenant answers exactly like an unknown id,
+    so the endpoint cannot be used to probe or cut off other tenants.
+    """
+    session = auth.revoke_session(session_id, company_scope(current))
+    if session is None:
+        raise not_found("session_not_found", "Session not found")
+    recorded = _write_audit(
+        store,
+        actor=current["email"],
+        action="session_revoked",
+        object_type="session",
+        object_id=session["id"],
+        metadata={
+            "actor_id": current["id"],
+            "target_user_id": session["user_id"],
+            "target_email": session["user_email"],
+            "company_id": session["company_id"],
+        },
+    )
+    response.headers[AUDIT_HEADER] = "true" if recorded else "false"
+
+
+@router.post("/auth/users/{user_id}/sessions/revoke", status_code=200)
+def revoke_sessions_for_user(
+    user_id: int,
+    response: Response,
+    current: dict = Depends(admin_only()),
+    auth: AuthStore = Depends(get_auth),
+    store: MediaHouseStore = Depends(get_store),
+) -> dict:
+    """Admin-only: revoke every session of one account without deactivating it.
+
+    This is the surgical answer to "signed in somewhere suspicious": the
+    password and the account stay usable, only the live tokens go. Scoping
+    matches the other account-management endpoints.
+    """
+    user = _scoped_target_user(user_id, current, auth)
+    revoked = auth.delete_sessions_for_user(user_id)
+    recorded = _write_audit(
+        store,
+        actor=current["email"],
+        action="sessions_revoked",
+        object_type="user",
+        object_id=user_id,
+        metadata={
+            "actor_id": current["id"],
+            "target_user_id": user["id"],
+            "target_email": user["email"],
+            "company_id": user["company_id"],
+            "revoked": revoked,
+        },
+    )
+    response.headers[AUDIT_HEADER] = "true" if recorded else "false"
+    return {"revoked": revoked}
+
+
 @router.post("/auth/reset-password", status_code=204)
 def reset_password(
     payload: LoginRequest,

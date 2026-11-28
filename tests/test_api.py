@@ -2742,6 +2742,199 @@ class APIHighLevelTest(unittest.TestCase):
             self.client.post(f"/api/auth/users/{target['id']}/deactivate").status_code, 401
         )
 
+    def test_session_listing_is_scoped_and_hides_token_digests(self):
+        headers, _alice = self._two_tenant_fixture()
+        scoped = self._scoped_admin(headers)
+        self._register_user(headers, "local-session@local", company_id=1)
+        self._register_user(headers, "beta-session@local", company_id=2)
+        for email in ("local-session@local", "beta-session@local"):
+            login = self.client.post(
+                "/api/auth/login", json={"email": email, "password": "correct-horse"}
+            )
+            self.assertEqual(login.status_code, 200, login.text)
+
+        everything = self.client.get("/api/auth/sessions", headers=headers)
+        self.assertEqual(everything.status_code, 200, everything.text)
+        rows = everything.json()
+        self.assertIn("local-session@local", {row["user_email"] for row in rows})
+        self.assertIn("beta-session@local", {row["user_email"] for row in rows})
+        for row in rows:
+            # The token digest is a credential-adjacent value: never returned.
+            self.assertNotIn("token", row)
+            self.assertEqual(
+                set(row),
+                {
+                    "id",
+                    "user_id",
+                    "user_email",
+                    "company_id",
+                    "created_at",
+                    "expires_at",
+                    "ip",
+                    "user_agent",
+                },
+            )
+
+        # A company-scoped administrator sees only its own tenant's sessions.
+        ours = self.client.get("/api/auth/sessions", headers=scoped)
+        self.assertEqual(ours.status_code, 200, ours.text)
+        scoped_emails = {row["user_email"] for row in ours.json()}
+        self.assertIn("local-session@local", scoped_emails)
+        self.assertNotIn("beta-session@local", scoped_emails)
+        self.assertTrue(all(row["company_id"] == 1 for row in ours.json()))
+
+        # Listing is admin-only; an operator is refused.
+        self.assertEqual(
+            self.client.get("/api/auth/sessions", headers=_alice).status_code, 403
+        )
+
+    def test_session_listing_skips_expired_sessions(self):
+        headers, _alice = self._two_tenant_fixture()
+        self._register_user(headers, "stale-session@local", company_id=1)
+        login = self.client.post(
+            "/api/auth/login",
+            json={"email": "stale-session@local", "password": "correct-horse"},
+        )
+        self.assertEqual(login.status_code, 200, login.text)
+        auth = self.client.app.state.auth
+        session = auth.get_session_by_token(login.json()["token"])
+        auth.connection.execute(
+            "UPDATE sessions SET expires_at = ? WHERE id = ?",
+            ("2020-01-01T00:00:00Z", session["id"]),
+        )
+        auth.connection.commit()
+
+        listed = self.client.get("/api/auth/sessions", headers=headers).json()
+        self.assertNotIn(session["id"], {row["id"] for row in listed})
+
+    def test_session_revocation_is_scoped_and_audited(self):
+        headers, _alice = self._two_tenant_fixture()
+        scoped = self._scoped_admin(headers)
+        self._register_user(headers, "local-revoke@local", company_id=1)
+        self._register_user(headers, "beta-revoke@local", company_id=2)
+        logins = {}
+        for email in ("local-revoke@local", "beta-revoke@local"):
+            login = self.client.post(
+                "/api/auth/login", json={"email": email, "password": "correct-horse"}
+            )
+            self.assertEqual(login.status_code, 200, login.text)
+            logins[email] = login.json()["token"]
+
+        rows = {
+            row["user_email"]: row
+            for row in self.client.get("/api/auth/sessions", headers=headers).json()
+        }
+        foreign = rows["beta-revoke@local"]
+        own = rows["local-revoke@local"]
+
+        # Another tenant's session is unreachable, and answers like a missing id.
+        refused = self.client.post(
+            f"/api/auth/sessions/{foreign['id']}/revoke", headers=scoped
+        )
+        self.assertEqual(refused.status_code, 404, refused.text)
+        self.assertEqual(
+            self.client.post("/api/auth/sessions/999999/revoke", headers=scoped).json(),
+            refused.json(),
+        )
+        # The foreign session keeps working.
+        self.assertEqual(
+            self.client.get(
+                "/api/auth/me",
+                headers={"Authorization": f"Bearer {logins['beta-revoke@local']}"},
+            ).status_code,
+            200,
+        )
+
+        revoked = self.client.post(
+            f"/api/auth/sessions/{own['id']}/revoke", headers=scoped
+        )
+        self.assertEqual(revoked.status_code, 204, revoked.text)
+        self.assertEqual(revoked.headers["X-Audit-Recorded"], "true")
+        self.assertEqual(
+            self.client.get(
+                "/api/auth/me",
+                headers={"Authorization": f"Bearer {logins['local-revoke@local']}"},
+            ).status_code,
+            401,
+        )
+
+        events = self.client.get(
+            "/api/audit-events?action=session_revoked", headers=headers
+        ).json()
+        self.assertEqual(len(events), 1, events)
+        self.assertEqual(events[0]["actor"], "admin1@local")
+        self.assertEqual(events[0]["object_type"], "session")
+        self.assertEqual(events[0]["object_id"], own["id"])
+        self.assertEqual(events[0]["metadata"]["target_email"], "local-revoke@local")
+        self.assertEqual(events[0]["metadata"]["company_id"], 1)
+
+    def test_bulk_session_revocation_is_scoped_and_audited(self):
+        headers, _alice = self._two_tenant_fixture()
+        scoped = self._scoped_admin(headers)
+        local = self._register_user(headers, "local-bulk@local", company_id=1)
+        beta = self._register_user(headers, "beta-bulk@local", company_id=2)
+        local_tokens = []
+        for _ in range(2):
+            login = self.client.post(
+                "/api/auth/login",
+                json={"email": "local-bulk@local", "password": "correct-horse"},
+            )
+            self.assertEqual(login.status_code, 200, login.text)
+            local_tokens.append(login.json()["token"])
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login",
+                json={"email": "beta-bulk@local", "password": "correct-horse"},
+            ).status_code,
+            200,
+        )
+
+        # Another tenant's account is unreachable, exactly like an unknown id.
+        self.assertEqual(
+            self.client.post(
+                f"/api/auth/users/{beta['id']}/sessions/revoke", headers=scoped
+            ).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/users/999999/sessions/revoke", headers=scoped
+            ).json(),
+            self.client.post(
+                f"/api/auth/users/{beta['id']}/sessions/revoke", headers=scoped
+            ).json(),
+        )
+
+        response = self.client.post(
+            f"/api/auth/users/{local['id']}/sessions/revoke", headers=scoped
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), {"revoked": 2})
+        self.assertEqual(response.headers["X-Audit-Recorded"], "true")
+        for token in local_tokens:
+            self.assertEqual(
+                self.client.get(
+                    "/api/auth/me", headers={"Authorization": f"Bearer {token}"}
+                ).status_code,
+                401,
+            )
+        # The account itself is untouched: the same password still signs in.
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login",
+                json={"email": "local-bulk@local", "password": "correct-horse"},
+            ).status_code,
+            200,
+        )
+
+        events = self.client.get(
+            "/api/audit-events?action=sessions_revoked", headers=headers
+        ).json()
+        self.assertEqual(len(events), 1, events)
+        self.assertEqual(events[0]["actor"], "admin1@local")
+        self.assertEqual(events[0]["object_id"], local["id"])
+        self.assertEqual(events[0]["metadata"]["revoked"], 2)
+
     def test_session_tokens_are_hashed_at_rest(self):
         login = self.client.post(
             "/api/auth/login", json={"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}
