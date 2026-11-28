@@ -14,6 +14,7 @@ from typing import Any
 
 from .config import Settings
 from .security import (
+    DUMMY_PASSWORD_HASH,
     expires_at,
     hash_password,
     new_token,
@@ -164,6 +165,9 @@ class AuthStore:
     def authenticate(self, email: str, password: str) -> dict | None:
         user = self.get_user_by_email(email)
         if user is None:
+            # Spend the same PBKDF2 work as a real account so response timing
+            # does not tell an anonymous caller which addresses exist.
+            verify_password(password, DUMMY_PASSWORD_HASH)
             return None
         if not verify_password(password, user["password_hash"]):
             return None

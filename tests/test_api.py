@@ -345,6 +345,26 @@ class APIHighLevelTest(unittest.TestCase):
         )
         self.assertIsNotNone(auth.get_user_by_email("auditfail@local"))
 
+    def test_unknown_email_pays_the_same_password_verification_cost(self):
+        from unittest.mock import patch
+
+        import media_house_api.db as auth_db
+
+        from media_house_api.security import DUMMY_PASSWORD_HASH, verify_password
+
+        self.assertFalse(verify_password("anything", DUMMY_PASSWORD_HASH))
+        with patch.object(
+            auth_db, "verify_password", wraps=auth_db.verify_password
+        ) as spy:
+            response = self.client.post(
+                "/api/auth/login",
+                json={"email": "ghost@local", "password": "bad"},
+            )
+        self.assertEqual(response.status_code, 401, response.text)
+        # The unknown address still went through one real PBKDF2 verification.
+        self.assertEqual(spy.call_count, 1)
+        self.assertEqual(spy.call_args.args[1], DUMMY_PASSWORD_HASH)
+
     def test_login_lockout_stops_password_guessing(self):
         admin = self.admin_headers()
         self.assertEqual(

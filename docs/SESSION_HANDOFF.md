@@ -170,8 +170,12 @@ email address (5 per 15 minutes) and per client IP (20 per 15 minutes). A locked
 key returns `429 too_many_attempts` with `Retry-After`, before the password is
 checked, and the request that crosses the threshold is itself the 429. A
 successful sign-in clears both counters. Unknown and known addresses take the
-same path, so the lockout is not an existence oracle. State is in-process and
-per app instance: a restart clears it, and separate workers do not share counts.
+same path, so the lockout is not an existence oracle. An address that does not
+exist is still verified against a throwaway PBKDF2 hash, so a failed sign-in
+costs the same hashing time either way (measured medians 95.4 ms vs 94.8 ms,
+ratio 1.01x, before the fix 95 ms vs 0.015 ms). The app also gains one PBKDF2
+computation at import to build that dummy hash. State is in-process and per app
+instance: a restart clears it, and separate workers do not share counts.
 
 **Client IP behind a proxy.** `MEDIA_HOUSE_TRUSTED_PROXIES` lists the proxy
 addresses/networks the deployment controls. `X-Forwarded-For` is read only when

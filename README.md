@@ -80,7 +80,10 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
   cookie). Failures are throttled: 5 failed attempts for one email address, or
   20 from one client IP, within 15 minutes lock that key for 15 minutes. A
   locked key receives `429` with a `Retry-After` header, even when the password
-  is correct, and a successful sign-in clears both counters. The counters live
+  is correct, and a successful sign-in clears both counters. An unknown email
+  address still runs a full password-hash verification against a throwaway
+  value, so response timing does not reveal whether an account exists. The
+  counters live
   in the API process: restarting resets them, and multiple workers do not share
   them.
 - Behind a reverse proxy, set `MEDIA_HOUSE_TRUSTED_PROXIES` to the proxy

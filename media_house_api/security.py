@@ -48,6 +48,13 @@ def verify_password(password: str, stored: str) -> bool:
         return False
 
 
+# Verification target for addresses that do not exist. Sign-in runs a real
+# PBKDF2 verification against this value even when no account matched, so the
+# response time does not reveal whether an email address is registered. The
+# salt and derived key are random and discarded; no password matches them.
+DUMMY_PASSWORD_HASH = hash_password(secrets.token_urlsafe(32))
+
+
 def new_token() -> str:
     return secrets.token_urlsafe(48)
 
