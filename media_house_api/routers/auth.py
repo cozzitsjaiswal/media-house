@@ -373,6 +373,33 @@ def accept_invitation(
     return {"user": _user_payload(user)}
 
 
+@router.delete("/auth/invitations/{invitation_id}", status_code=204)
+def revoke_invitation(
+    invitation_id: int,
+    response: Response,
+    current: dict = Depends(admin_only()),
+    auth: AuthStore = Depends(get_auth),
+    store: MediaHouseStore = Depends(get_store),
+) -> None:
+    """Revoke a pending invitation; a scoped admin only reaches its own company."""
+    invitation = auth.revoke_invitation(invitation_id, company_scope(current))
+    if invitation is None:
+        raise not_found("invitation_not_found", "Invitation not found")
+    recorded = _write_audit(
+        store,
+        actor=current["email"],
+        action="invitation_revoked",
+        object_type="invitation",
+        object_id=invitation["id"],
+        metadata={
+            "actor_id": current["id"],
+            "target_email": invitation["email"],
+            "company_id": invitation["company_id"],
+        },
+    )
+    response.headers[AUDIT_HEADER] = "true" if recorded else "false"
+
+
 @router.delete("/auth/revoke", status_code=204)
 def revoke(current: dict = Depends(get_current_user), auth: AuthStore = Depends(get_auth)) -> None:
     if auth.delete_sessions_for_user(current["id"]) == 0:

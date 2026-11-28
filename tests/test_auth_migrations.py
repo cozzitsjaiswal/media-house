@@ -1,0 +1,88 @@
+"""Migration tests for the auth database.
+
+An auth file created before the one-pending-invitation constraint can contain
+several pending invitations for the same company and address. Opening such a
+file must not fail and must leave exactly one usable invitation.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from media_house_api.db import AuthStore  # noqa: E402
+from media_house_api.security import hash_token, now_iso  # noqa: E402
+
+
+class InvitationMigrationTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = str(Path(self.tmp.name) / "auth.sqlite3")
+
+    def _insert_pending(self, store, email, token, company_id=1):
+        now = now_iso()
+        store.connection.execute(
+            """
+            INSERT INTO invitations
+                (token_hash, email, name, role, company_id, created_at, expires_at)
+            VALUES (?, ?, 'Legacy', 'viewer', ?, ?, '2999-01-01T00:00:00Z')
+            """,
+            (hash_token(token), email, company_id, now),
+        )
+        store.connection.commit()
+
+    def test_duplicate_pending_invitations_are_deduplicated_on_open(self):
+        store = AuthStore(self.path)
+        # Simulate a pre-constraint file: remove the index and add duplicates.
+        store.connection.execute("DROP INDEX idx_invitations_pending")
+        store.connection.commit()
+        self._insert_pending(store, "dup@local", "oldest-token")
+        self._insert_pending(store, "dup@local", "middle-token")
+        self._insert_pending(store, "dup@local", "newest-token")
+        store.close()
+
+        # Opening migrates instead of failing on the unique index.
+        migrated = AuthStore(self.path)
+        rows = migrated.connection.execute(
+            """
+            SELECT id, token_hash, revoked_at FROM invitations
+             WHERE company_id = 1 AND email = 'dup@local'
+             ORDER BY id
+            """
+        ).fetchall()
+        self.assertEqual(len(rows), 3)
+        self.assertEqual([row["revoked_at"] is None for row in rows], [False, False, True])
+        self.assertEqual(rows[0]["token_hash"], None)
+        self.assertEqual(rows[1]["token_hash"], None)
+
+        # The constraint now holds: another pending row is rejected.
+        with self.assertRaises(sqlite3.IntegrityError):
+            self._insert_pending(migrated, "dup@local", "another-token")
+
+        # Only the newest link still works; revoked ones cannot create a user.
+        self.assertIsNone(migrated.accept_invitation("oldest-token", "pw"))
+        self.assertIsNone(migrated.accept_invitation("middle-token", "pw"))
+        user = migrated.accept_invitation("newest-token", "pw")
+        self.assertEqual(user["email"], "dup@local")
+        self.assertEqual(user["company_id"], 1)
+        migrated.close()
+
+    def test_reopening_a_migrated_database_is_idempotent(self):
+        store = AuthStore(self.path)
+        self._insert_pending(store, "solo@local", "only-token")
+        store.close()
+        for _ in range(2):
+            AuthStore(self.path).close()
+        reopened = AuthStore(self.path)
+        self.assertIsNotNone(reopened.accept_invitation("only-token", "pw"))
+        reopened.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

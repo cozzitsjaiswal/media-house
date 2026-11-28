@@ -67,6 +67,12 @@ CREATE TABLE IF NOT EXISTS invitations (
 CREATE INDEX IF NOT EXISTS idx_invitations_company ON invitations(company_id);
 """
 
+_PENDING_INVITATION_INDEX = """
+CREATE UNIQUE INDEX IF NOT EXISTS idx_invitations_pending
+    ON invitations(company_id, email)
+    WHERE accepted_at IS NULL AND revoked_at IS NULL
+"""
+
 
 class _InvitationConsumed(Exception):
     """Another request accepted or revoked the invitation first."""
@@ -83,6 +89,39 @@ class AuthStore:
         self.connection.execute("PRAGMA foreign_keys = ON")
         self.connection.executescript(_AUTH_SCHEMA)
         self.connection.commit()
+        self._ensure_pending_invitation_index()
+
+    def _ensure_pending_invitation_index(self) -> None:
+        """Create the one-pending-invite index, deduplicating legacy rows.
+
+        The index cannot be created over an auth database that already holds
+        several pending invitations for one company and address. Such rows can
+        only come from a build before the constraint existed, so the migration
+        keeps the newest row (the link an operator is most likely to have) and
+        revokes the rest, which clears their tokens. It runs on every startup
+        and is idempotent.
+        """
+        try:
+            self.connection.execute(_PENDING_INVITATION_INDEX)
+            self.connection.commit()
+            return
+        except sqlite3.IntegrityError:
+            pass
+        with self.connection:
+            self.connection.execute(
+                """
+                UPDATE invitations
+                   SET revoked_at = ?, token_hash = NULL
+                 WHERE accepted_at IS NULL AND revoked_at IS NULL
+                   AND id NOT IN (
+                       SELECT MAX(id) FROM invitations
+                        WHERE accepted_at IS NULL AND revoked_at IS NULL
+                        GROUP BY company_id, email
+                   )
+                """,
+                (now_iso(),),
+            )
+            self.connection.execute(_PENDING_INVITATION_INDEX)
 
     def close(self) -> None:
         self.connection.close()
@@ -204,22 +243,42 @@ class AuthStore:
         created_by: int | None,
         days: int = INVITATION_TTL_DAYS,
     ) -> dict:
-        """Store a pending invitation with no usable token yet.
+        """Store one pending invitation per company/address, refreshing it.
 
-        A delivery link is minted separately, so creation cannot hand a
-        redeemable token to a tenant admin who might use it to probe addresses.
+        Re-inviting the same address in the same company reuses that row: the
+        token is cleared, so any link issued before the refresh stops working,
+        and the name, role and expiry are replaced. A delivery link is minted
+        separately, so creation cannot hand a redeemable token to a tenant admin
+        who might use it to probe addresses.
         """
         now = now_iso()
-        cursor = self.connection.execute(
+        self.connection.execute(
             """
             INSERT INTO invitations
                 (email, name, role, company_id, created_by, created_at, expires_at)
             VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(company_id, email)
+                WHERE accepted_at IS NULL AND revoked_at IS NULL
+            DO UPDATE SET
+                name = excluded.name,
+                role = excluded.role,
+                created_by = excluded.created_by,
+                created_at = excluded.created_at,
+                expires_at = excluded.expires_at,
+                token_hash = NULL
             """,
             (email, name, role, company_id, created_by, now, expires_at(now, days)),
         )
         self.connection.commit()
-        return self.get_invitation(cursor.lastrowid)
+        row = self.connection.execute(
+            """
+            SELECT * FROM invitations
+             WHERE company_id = ? AND email = ?
+               AND accepted_at IS NULL AND revoked_at IS NULL
+            """,
+            (company_id, email),
+        ).fetchone()
+        return dict(row)
 
     def get_invitation(self, invitation_id: int) -> dict | None:
         row = self.connection.execute(
@@ -262,6 +321,22 @@ class AuthStore:
         if cursor.rowcount != 1:  # accepted or revoked concurrently
             return None
         return self.get_invitation(invitation_id), token
+
+    def revoke_invitation(self, invitation_id: int, company_id: int | None = None) -> dict | None:
+        """Revoke a pending invitation; scoped callers only match their company."""
+        query = (
+            "UPDATE invitations SET revoked_at = ?, token_hash = NULL "
+            "WHERE id = ? AND accepted_at IS NULL AND revoked_at IS NULL"
+        )
+        params: list[Any] = [now_iso(), invitation_id]
+        if company_id is not None:
+            query += " AND company_id = ?"
+            params.append(company_id)
+        cursor = self.connection.execute(query, params)
+        self.connection.commit()
+        if cursor.rowcount != 1:
+            return None
+        return self.get_invitation(invitation_id)
 
     def accept_invitation(self, token: str, password: str) -> dict | None:
         """Create the invited account; any invalid/used/expired/duplicate

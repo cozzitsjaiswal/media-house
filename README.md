@@ -110,6 +110,12 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
   administrator only) mints a fresh 7-day token and invalidates any previous
   one. A scoped admin cannot read a link, so it cannot redeem an invitation to
   probe an address.
+- Re-inviting an address in the same company refreshes its single pending
+  invitation instead of adding another: the name, role and expiry are replaced
+  and any previously minted link stops working.
+- `DELETE /api/auth/invitations/{id}` (admin only) revokes a pending invitation
+  in the caller's company, invalidating its link immediately. An accepted,
+  already-revoked or other-tenant invitation is a `404`.
 - `POST /api/auth/invitations/{token}/accept` (public) sets the password and
   creates the account with the role and company stored on the invitation. The
   token is single-use; invalid, used, expired and already-registered addresses

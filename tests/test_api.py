@@ -2379,6 +2379,137 @@ class APIHighLevelTest(unittest.TestCase):
             rejected.content,
         )
 
+    def test_invitation_revocation(self):
+        headers, alice = self._two_tenant_fixture()
+        scoped_admin = self._scoped_admin(headers)
+
+        def invite(email, company_id, caller):
+            self.assertEqual(
+                self.client.post(
+                    "/api/auth/invitations",
+                    json={"email": email, "name": email, "role": "viewer", "company_id": company_id},
+                    headers=caller,
+                ).status_code,
+                202,
+            )
+
+        def find(email, caller):
+            return next(
+                row["id"]
+                for row in self.client.get("/api/auth/invitations", headers=caller).json()
+                if row["email"] == email
+            )
+
+        invite("alpha@local", 1, scoped_admin)
+        invite("other@local", 2, headers)
+        alpha_id, other_id = find("alpha@local", scoped_admin), find("other@local", headers)
+        token = self.client.post(f"/api/auth/invitations/{alpha_id}/link", headers=headers).json()["token"]
+
+        # Cross-tenant and non-admin revocations are refused.
+        self.assertEqual(
+            self.client.delete(f"/api/auth/invitations/{other_id}", headers=scoped_admin).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.delete(f"/api/auth/invitations/{alpha_id}", headers=alice).status_code,
+            403,
+        )
+
+        revoked = self.client.delete(f"/api/auth/invitations/{alpha_id}", headers=scoped_admin)
+        self.assertEqual(revoked.status_code, 204, revoked.text)
+        self.assertEqual(revoked.headers["X-Audit-Recorded"], "true")
+        # The link minted before revocation no longer works.
+        self.assertEqual(
+            self.client.post(f"/api/auth/invitations/{token}/accept", json={"password": "pw"}).status_code,
+            400,
+        )
+        rows = {
+            row["email"]: row
+            for row in self.client.get("/api/auth/invitations", headers=scoped_admin).json()
+        }
+        self.assertEqual(rows["alpha@local"]["status"], "revoked")
+        # Revoking twice is a 404, and the install-wide admin may revoke any company.
+        self.assertEqual(
+            self.client.delete(f"/api/auth/invitations/{alpha_id}", headers=scoped_admin).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.delete(f"/api/auth/invitations/{other_id}", headers=headers).status_code,
+            204,
+        )
+
+    def test_reinvite_refreshes_single_pending_invitation(self):
+        headers, _alice = self._two_tenant_fixture()
+        scoped_admin = self._scoped_admin(headers)
+
+        def invite(name, role):
+            return self.client.post(
+                "/api/auth/invitations",
+                json={"email": "hire@local", "name": name, "role": role, "company_id": 1},
+                headers=scoped_admin,
+            )
+
+        def rows_for_hire():
+            return [
+                row
+                for row in self.client.get("/api/auth/invitations", headers=scoped_admin).json()
+                if row["email"] == "hire@local"
+            ]
+
+        self.assertEqual(invite("Hire", "viewer").status_code, 202)
+        first_id = rows_for_hire()[0]["id"]
+        stale_token = self.client.post(
+            f"/api/auth/invitations/{first_id}/link", headers=headers
+        ).json()["token"]
+
+        self.assertEqual(invite("Hire Two", "operator").status_code, 202)
+        rows = rows_for_hire()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(
+            (rows[0]["id"], rows[0]["name"], rows[0]["role"]),
+            (first_id, "Hire Two", "operator"),
+        )
+        pending = self.client.app.state.auth.connection.execute(
+            """
+            SELECT COUNT(*) FROM invitations
+             WHERE company_id = 1 AND email = 'hire@local'
+               AND accepted_at IS NULL AND revoked_at IS NULL
+            """
+        ).fetchone()[0]
+        self.assertEqual(pending, 1)
+
+        # The pre-refresh link is dead; a fresh link grants the updated role.
+        self.assertEqual(
+            self.client.post(
+                f"/api/auth/invitations/{stale_token}/accept", json={"password": "pw"}
+            ).status_code,
+            400,
+        )
+        fresh_token = self.client.post(
+            f"/api/auth/invitations/{first_id}/link", headers=headers
+        ).json()["token"]
+        accepted = self.client.post(
+            f"/api/auth/invitations/{fresh_token}/accept", json={"password": "pw"}
+        )
+        self.assertEqual(accepted.status_code, 201, accepted.text)
+        self.assertEqual(accepted.json()["user"]["role"], "operator")
+
+        # Another company may hold its own pending invitation for the same address.
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/invitations",
+                json={"email": "hire@local", "name": "Hire", "role": "viewer", "company_id": 2},
+                headers=headers,
+            ).status_code,
+            202,
+        )
+        all_rows = [
+            row
+            for row in self.client.get("/api/auth/invitations", headers=headers).json()
+            if row["email"] == "hire@local"
+        ]
+        self.assertEqual([row["status"] for row in all_rows], ["pending", "accepted"])
+
     def test_tenant_scoped_support_tickets(self):
         headers, alice = self._two_tenant_fixture()
         ticket = {"subject": "help", "body": "world", "priority": "low", "channel": "email"}

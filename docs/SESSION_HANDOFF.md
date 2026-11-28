@@ -214,7 +214,14 @@ company stored on the invitation row; the token is single use and every failure
 (invalid, used, expired, address already registered) returns the same `400
 invalid_invitation`. Tokens are stored as SHA-256 digests in the new
 `invitations` table; rows are audited as `invitation_created`,
-`invitation_link_issued` and `invitation_accepted`. No email is sent yet.
+`invitation_link_issued`, `invitation_accepted` and `invitation_revoked`. A
+partial unique index (`company_id`, `email` where unaccepted and unrevoked)
+keeps at most one pending invitation per company and address; re-inviting
+refreshes that row (new name/role/expiry, token cleared) so previously issued
+links stop working, while a revoked or accepted row stays as history and the
+next invitation is inserted. `DELETE /auth/invitations/{id}` revokes a pending
+invitation in the caller's company and clears its token; accepted, already
+revoked and other-tenant ids return `404`. No email is sent yet.
 
 ---
 
