@@ -21,7 +21,7 @@ from media_house.errors import SelfBackupError, ValidationError, NotFoundError
 from media_house.store import REQUIRED_COLUMNS, MediaHouseStore, ParsedLead
 from media_house_api.config import Settings, validate_prod_settings
 from media_house_api.main import create_app  # noqa: E402
-from media_house_api.security import hash_token
+from media_house_api.security import hash_token, now_iso
 
 import sqlite3  # stdlib
 
@@ -3434,6 +3434,20 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(events[0]["object_id"], session_id)
         # And the administrator's own session was not touched.
         self.assertEqual(self.client.get("/api/auth/me", headers=admin).status_code, 200)
+
+    def test_session_exactly_at_its_expiry_is_rejected(self):
+        admin = self.admin_headers()
+        auth = self.client.app.state.auth
+        token = admin["Authorization"].split(" ", 1)[1]
+        session = auth.get_session_by_token(token)
+        auth.connection.execute(
+            "UPDATE sessions SET expires_at = ? WHERE id = ?",
+            (now_iso(), session["id"]),
+        )
+        auth.connection.commit()
+        # The expiry second has arrived, so the token is over even though the
+        # session row is still present until the next store open.
+        self.assertEqual(self.client.get("/api/auth/me", headers=admin).status_code, 401)
 
     def test_session_tokens_are_hashed_at_rest(self):
         login = self.client.post(

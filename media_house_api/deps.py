@@ -59,7 +59,9 @@ def get_current_user(request: Request) -> dict:
         raise unauthorized("missing_or_invalid_token", "Authorization: Bearer <token> is required")
     auth = get_auth(request)
     session = auth.get_session_by_token(token)
-    if session is None or session["expires_at"] < now_iso():
+    # ``<=``: a session whose expiry second has arrived is over, matching the
+    # listing query and the startup sweep that deletes expired rows.
+    if session is None or session["expires_at"] <= now_iso():
         raise unauthorized("missing_or_invalid_token", "Token missing, expired, or revoked")
     user = auth.get_user(session["user_id"])
     if user is None or user.get("deactivated_at"):

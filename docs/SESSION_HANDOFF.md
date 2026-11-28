@@ -587,3 +587,70 @@ verifies the old password just before the change commits can insert its session
 after the delete, because authentication and the change are separate
 transactions; the same race exists on the administrator reset path and is not
 closed here.
+
+## 14. P10D addendum — expired-row garbage collection (commit `0120452`)
+
+Covered commit: `0120452` (the sweep), plus the boundary alignment committed
+with this section. Branch `fix/p8-workflow-increment`; nothing is pushed. This
+section covers the work after §13.
+
+**What and why.** Listings and acceptance paths already treated expired rows as
+dead, but nothing deleted them, so `sessions`, `invitations` and
+`password_resets` grew without bound and expired tokens and links stayed in the
+file indefinitely. `AuthStore._purge_expired_rows()` now runs from the
+`AuthStore` constructor, inside the same guard as the migrations and before any
+request is served: one transaction with three statements,
+`DELETE FROM <table> WHERE expires_at <= ?` for `sessions`, `invitations` and
+`password_resets`, all bound to a single `now_iso()` value. Audit events live in
+the CRM database and are not touched, so the trail survives cleanup.
+
+**Why it cannot delete a live row.** Both sides of the comparison come from the
+same helper pair: `now_iso()` and `expires_at()` format UTC as
+`YYYY-MM-DDTHH:MM:SSZ`, so the lexical comparison is a correct time comparison,
+and the TTL helpers only ever write future timestamps. Expiry is the sole
+predicate — accepted/revoked state and `used_at` are never considered — so a
+revoked-but-unexpired invitation and a used-but-unexpired reset request stay
+until their window closes, and a row that was live when the file was written is
+untouched by a later open.
+
+**Why it cannot change an auth outcome.** Every reader already rejects the rows
+the sweep removes: `accept_invitation()` and `accept_password_reset()` reject
+`expires_at <= now`, the session listing selects `expires_at > now`, and
+`get_current_user()` now also rejects `expires_at <= now`. That last comparison
+was strictly `<` before this review, which accepted a token during its expiry
+second while the listing and the sweep treated it as over; with second-resolution
+timestamps that was a real, if brief, divergence, so it was aligned to `<=` and
+pinned by `test_session_exactly_at_its_expiry_is_rejected`. The sweep runs only
+at open, so a session revoked in the middle of a process lifetime is not
+affected; and because it targets each user's sessions by `expires_at`, it cannot
+remove a valid token or link.
+
+**One deliberate consequence.** An expired invitation or reset request is now
+deleted rather than kept, so `issue_invitation_link()` and
+`issue_password_reset_link()` — which rotate and extend expiry without checking
+it — answer `404` for such rows instead of reviving them with a fresh window.
+Re-inviting the address, or opening a new reset request, creates a new row. That
+matches the intent of an expiry being final, and the migration-dedupe path in
+§11 is unaffected because it runs before the sweep on the same open.
+
+**Tests.** `tests/test_auth_migrations.py`:
+`ExpiredRowGarbageCollectionTest.test_expired_auth_rows_are_purged_and_live_rows_kept`
+creates one live and one expired row of each of the three kinds, reopens the
+file, asserts the expired rows are gone while the live session still
+authenticates and the live invitation and reset remain, and opens a second time
+to show the sweep is idempotent. `tests/test_api.py`:
+`test_session_exactly_at_its_expiry_is_rejected` sets a live session's
+`expires_at` to the current second and asserts `/auth/me` answers `401` without
+waiting for a reopen.
+
+**Verification (actual output).**
+
+| Command | Exit | Result |
+|---|---|---|
+| `.venv/bin/python -m pytest tests/test_auth_migrations.py -q -k garbage` | 0 | 1 passed, 7 deselected |
+| `.venv/bin/python -m pytest tests -q` | 0 | 201 passed, 51 skipped, 1 warning, 78 subtests passed |
+
+Not verified: no long-running server test (the sweep only runs when the store is
+opened, so a process that stays up keeps expired rows until restart), no
+two-process concurrent-open test, and no measurement on a large auth file —
+`expires_at` has no index, so each delete is a table scan.
