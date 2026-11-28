@@ -226,7 +226,10 @@ revoked and other-tenant ids return `404`. No email is sent yet.
 **Password reset links (manual delivery).** `POST /auth/users/{id}/password-reset`
 (admin only) opens a reset request; a scoped admin may target only its own
 company's accounts, and other-tenant ids return the same `404` as unknown ones.
-The response is `202 {"status": "reset_requested"}` and never contains a token.
+The response is `202 {"status": "reset_requested", "reset_id": <id>}`. It
+returns the request id (not a credential, since only the install-wide admin can
+turn it into a link) but never a token, and a refreshed request reuses the same
+row and id.
 `POST /auth/password-resets/{id}/link` is install-wide only, rotates the token
 (24-hour expiry) and returns it once for manual handover; re-requesting refreshes
 the single pending row (`user_id` partial unique index) and clears the old token,

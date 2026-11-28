@@ -2269,12 +2269,13 @@ class APIHighLevelTest(unittest.TestCase):
             f"/api/auth/users/{user_id}/password-reset", headers=scoped_admin
         )
         self.assertEqual(requested.status_code, 202, requested.text)
-        self.assertEqual(requested.json(), {"status": "reset_requested"})
+        self.assertEqual(requested.json()["status"], "reset_requested")
         self.assertNotIn("token", requested.json())
         self.assertEqual(requested.headers["X-Audit-Recorded"], "true")
-        reset_id = self.client.app.state.auth.connection.execute(
-            "SELECT id FROM password_resets WHERE user_id = ? AND used_at IS NULL", (user_id,)
-        ).fetchone()["id"]
+        # The response carries the request id, so an admin can mint the link
+        # without reaching into the auth database.
+        reset_id = requested.json()["reset_id"]
+        self.assertIsInstance(reset_id, int)
 
         # Only the install-wide admin turns a request into a link.
         self.assertEqual(
@@ -2290,12 +2291,11 @@ class APIHighLevelTest(unittest.TestCase):
         stale_token = link.json()["token"]
 
         # A new request refreshes the same row and kills the previous link.
-        self.assertEqual(
-            self.client.post(
-                f"/api/auth/users/{user_id}/password-reset", headers=headers
-            ).status_code,
-            202,
+        refreshed = self.client.post(
+            f"/api/auth/users/{user_id}/password-reset", headers=headers
         )
+        self.assertEqual(refreshed.status_code, 202, refreshed.text)
+        self.assertEqual(refreshed.json()["reset_id"], reset_id)
         self.assertEqual(
             self.client.post(
                 f"/api/auth/password-resets/{stale_token}/accept",

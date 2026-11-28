@@ -130,7 +130,9 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
   by `PRAGMA user_version` so a digest can never be hashed twice.
 - Manual password reset: `POST /api/auth/users/{id}/password-reset` (admin only)
   opens a request for a user in the caller's company and answers `202 {"status":
-  "reset_requested"}` with no token. `POST
+  "reset_requested", "reset_id": <id>}`. The id is not a credential — only an
+  install-wide administrator can mint a link from it — and no token is returned.
+  `POST
   /api/auth/password-resets/{id}/link` (install-wide administrator only) mints a
   single-use 24-hour token, rotating any previous one; `POST
   /api/auth/password-resets/{token}/accept` (public) sets the new password and

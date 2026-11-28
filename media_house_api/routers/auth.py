@@ -462,9 +462,10 @@ def request_password_reset(
 ) -> dict:
     """Open a reset request; an install-wide admin mints the link to deliver.
 
-    The response never contains a token, so a company-scoped admin cannot hand
-    itself a way into a user's account. A request for another tenant's user is
-    reported like an unknown id.
+    The response returns the request id (which is not a credential) but never a
+    token, and only an install-wide admin can turn that id into a link, so a
+    company-scoped admin cannot hand itself a way into a user's account. A
+    request for another tenant's user is reported like an unknown id.
     """
     user = auth.get_user(user_id)
     scope = company_scope(current)
@@ -485,7 +486,7 @@ def request_password_reset(
         },
     )
     response.headers[AUDIT_HEADER] = "true" if recorded else "false"
-    return {"status": "reset_requested"}
+    return {"status": "reset_requested", "reset_id": reset["id"]}
 
 
 @router.post("/auth/password-resets/{reset_id}/link", status_code=200)
