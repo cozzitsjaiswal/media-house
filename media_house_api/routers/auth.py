@@ -154,18 +154,15 @@ def _invitation_payload(invitation: dict, now: str) -> dict:
     }
 
 
-def _token_response(token: str, user: dict, expires_at: str) -> JSONResponse:
+def _login_response(token: str, user: dict, expires_at: str) -> JSONResponse:
+    """Return the bearer token once, in the body only.
+
+    The token is not also stored in a cookie: nothing reads a cookie, so a
+    second copy of the credential would only widen the exposure and outlive a
+    logout that deletes the session row.
+    """
     body = {"token": token, "user": _user_payload(user), "expires_at": expires_at}
-    response = JSONResponse(content=body, status_code=200)
-    response.set_cookie(
-        "mh_session",
-        token,
-        httponly=True,
-        samesite="lax",
-        max_age=60 * 60 * 24 * 7,
-        path="/",
-    )
-    return response
+    return JSONResponse(content=body, status_code=200)
 
 
 @router.post("/auth/register", status_code=201)
@@ -316,16 +313,7 @@ def login(
         },
     )
 
-    body = {"token": result["token"], "user": _user_payload(user), "expires_at": result["expires_at"]}
-    response = JSONResponse(content=body, status_code=200)
-    response.set_cookie(
-        "mh_session",
-        result["token"],
-        httponly=True,
-        samesite="lax",
-        max_age=60 * 60 * 24 * 7,
-        path="/",
-    )
+    response = _login_response(result["token"], user, result["expires_at"])
     response.headers[AUDIT_HEADER] = "true" if recorded else "false"
     return response
 
@@ -847,6 +835,12 @@ def reset_password(
             (hash_password(payload.password), now_iso(), user["id"]),
         )
         auth.connection.execute("DELETE FROM sessions WHERE user_id = ?", (user["id"],))
+        # A link minted before the reset would otherwise set another password.
+        auth.connection.execute(
+            "UPDATE password_resets SET token_hash = NULL "
+            "WHERE user_id = ? AND used_at IS NULL",
+            (user["id"],),
+        )
 
     recorded = _write_audit(
         store,

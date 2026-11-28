@@ -466,13 +466,16 @@ class AuthStore:
     def change_password(
         self, user_id: int, password: str, *, keep_token: str | None = None
     ) -> int:
-        """Store a new password hash and delete every other session.
+        """Store a new password hash, delete every other session and clear
+        any pending reset link.
 
-        The hash update and the deletion share one transaction, so no token
-        issued before the change can outlive it. ``keep_token`` is the raw
-        bearer token of the session making the request; its digest is excluded
-        from the delete so the caller is not signed out mid-change, and the
-        number of deleted sessions is returned for the audit row.
+        The hash update, the deletion and the reset-link invalidation share one
+        transaction, so no token issued before the change can outlive it and a
+        link minted beforehand cannot set a different password afterwards.
+        ``keep_token`` is the raw bearer token of the session making the
+        request; its digest is excluded from the delete so the caller is not
+        signed out mid-change, and the number of deleted sessions is returned
+        for the audit row.
         """
         delete = "DELETE FROM sessions WHERE user_id = ?"
         params: list[Any] = [user_id]
@@ -485,6 +488,11 @@ class AuthStore:
                 (hash_password(password), now_iso(), user_id),
             )
             cursor = self.connection.execute(delete, params)
+            self.connection.execute(
+                "UPDATE password_resets SET token_hash = NULL "
+                "WHERE user_id = ? AND used_at IS NULL",
+                (user_id,),
+            )
         return cursor.rowcount
 
     # -- invitation helpers ------------------------------------------------
@@ -561,9 +569,19 @@ class AuthStore:
     def issue_invitation_link(
         self, invitation_id: int, *, days: int = INVITATION_TTL_DAYS
     ) -> tuple[dict, str] | None:
-        """Rotate the token and extend expiry; returns the raw token once."""
+        """Rotate the token and extend expiry for an unexpired invitation.
+
+        An expired invitation is treated exactly like a missing one: expiry is
+        final, so the address must be invited again instead of having the old
+        row's window silently extended.
+        """
         invitation = self.get_invitation(invitation_id)
-        if invitation is None or invitation["accepted_at"] or invitation["revoked_at"]:
+        if (
+            invitation is None
+            or invitation["accepted_at"]
+            or invitation["revoked_at"]
+            or invitation["expires_at"] <= now_iso()
+        ):
             return None
         token = new_token()
         cursor = self.connection.execute(
@@ -689,9 +707,13 @@ class AuthStore:
     def issue_password_reset_link(
         self, reset_id: int, *, days: int = PASSWORD_RESET_TTL_DAYS
     ) -> tuple[dict, str] | None:
-        """Mint a fresh single-use link and extend the expiry window."""
+        """Mint a fresh single-use link and extend the expiry window.
+
+        An expired request is treated like a missing one; opening a new reset
+        request restarts the window instead of reviving the old row.
+        """
         reset = self.get_password_reset(reset_id)
-        if reset is None or reset["used_at"]:
+        if reset is None or reset["used_at"] or reset["expires_at"] <= now_iso():
             return None
         token = new_token()
         cursor = self.connection.execute(

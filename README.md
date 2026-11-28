@@ -76,8 +76,8 @@ before it produces the runnable image.
 
 The REST API is mounted under `/api`. Accounts are managed by an administrator:
 
-- `POST /api/auth/login` returns a bearer token (also set as the `mh_session`
-  cookie). Failures are throttled: 5 failed attempts for one email address, or
+- `POST /api/auth/login` returns a bearer token in the response body. Failures
+  are throttled: 5 failed attempts for one email address, or
   20 from one client IP, within 15 minutes lock that key for 15 minutes. A
   locked key receives `429` with a `Retry-After` header, even when the password
   is correct, and a successful sign-in clears both counters. An unknown email
@@ -144,7 +144,7 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
   token is single-use; invalid, used, expired and already-registered addresses
   all return the same `400 invalid_invitation`.
 - `POST /api/auth/reset-password` (admin only) changes a password, revokes the
-  target's sessions, and answers `404` for targets outside the caller's company
+  target's sessions, clears any pending reset link, and answers `404` for targets outside the caller's company
   using the same body as an unknown address, so an administrator cannot probe
   another tenant's email address.
 - `GET /api/auth/sessions` (admin only) lists live sessions: id, `user_id`,

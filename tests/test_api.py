@@ -3568,6 +3568,125 @@ class APIHighLevelTest(unittest.TestCase):
             400,
         )
 
+    def test_login_returns_no_cookie(self):
+        response = self.client.post(
+            "/api/auth/login", json={"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIn("token", response.json())
+        self.assertNotIn("set-cookie", response.headers)
+
+    def test_password_change_invalidates_a_pending_reset_link(self):
+        headers, _alice = self._two_tenant_fixture()
+        user = self._register_user(headers, "rotate@local", company_id=1)
+        reset_id = self.client.post(
+            f"/api/auth/users/{user['id']}/password-reset", headers=headers
+        ).json()["reset_id"]
+        token = self.client.post(
+            f"/api/auth/password-resets/{reset_id}/link", headers=headers
+        ).json()["token"]
+
+        login = self.client.post(
+            "/api/auth/login",
+            json={"email": "rotate@local", "password": "correct-horse"},
+        )
+        self.assertEqual(login.status_code, 200, login.text)
+        session = {"Authorization": f"Bearer {login.json()['token']}"}
+        changed = self.client.post(
+            "/api/auth/password-change",
+            headers=session,
+            json={
+                "current_password": "correct-horse",
+                "new_password": "rotated-password-1",
+            },
+        )
+        self.assertEqual(changed.status_code, 204, changed.text)
+
+        # The link handed out before the change must not set a second password.
+        self.assertEqual(
+            self.client.post(
+                f"/api/auth/password-resets/{token}/accept",
+                json={"password": "attacker-password-1"},
+            ).status_code,
+            400,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login",
+                json={"email": "rotate@local", "password": "rotated-password-1"},
+            ).status_code,
+            200,
+        )
+
+    def test_admin_password_reset_invalidates_a_pending_reset_link(self):
+        headers, _alice = self._two_tenant_fixture()
+        user = self._register_user(headers, "admin-rotate@local", company_id=1)
+        reset_id = self.client.post(
+            f"/api/auth/users/{user['id']}/password-reset", headers=headers
+        ).json()["reset_id"]
+        token = self.client.post(
+            f"/api/auth/password-resets/{reset_id}/link", headers=headers
+        ).json()["token"]
+
+        reset = self.client.post(
+            "/api/auth/reset-password",
+            headers=headers,
+            json={"email": "admin-rotate@local", "password": "direct-password-1"},
+        )
+        self.assertEqual(reset.status_code, 204, reset.text)
+        self.assertEqual(
+            self.client.post(
+                f"/api/auth/password-resets/{token}/accept",
+                json={"password": "attacker-password-1"},
+            ).status_code,
+            400,
+        )
+
+    def test_expired_invitation_and_reset_links_cannot_be_reissued(self):
+        headers, _alice = self._two_tenant_fixture()
+        auth = self.client.app.state.auth
+        created = self.client.post(
+            "/api/auth/invitations",
+            headers=headers,
+            json={
+                "email": "expired-invite@local",
+                "name": "Expired",
+                "role": "viewer",
+                "company_id": 1,
+            },
+        )
+        self.assertEqual(created.status_code, 202, created.text)
+        invitation = next(
+            row
+            for row in auth.list_invitations(1)
+            if row["email"] == "expired-invite@local"
+        )
+        user = self._register_user(headers, "expired-reset@local", company_id=1)
+        reset_id = self.client.post(
+            f"/api/auth/users/{user['id']}/password-reset", headers=headers
+        ).json()["reset_id"]
+        auth.connection.execute(
+            "UPDATE invitations SET expires_at = ? WHERE id = ?",
+            ("2020-01-01T00:00:00Z", invitation["id"]),
+        )
+        auth.connection.execute(
+            "UPDATE password_resets SET expires_at = ? WHERE id = ?",
+            ("2020-01-01T00:00:00Z", reset_id),
+        )
+        auth.connection.commit()
+
+        # Expiry is final regardless of whether the startup sweep has run yet.
+        invitation_link = self.client.post(
+            f"/api/auth/invitations/{invitation['id']}/link", headers=headers
+        )
+        self.assertEqual(invitation_link.status_code, 404, invitation_link.text)
+        self.assertEqual(invitation_link.json()["detail"]["code"], "invitation_not_found")
+        reset_link = self.client.post(
+            f"/api/auth/password-resets/{reset_id}/link", headers=headers
+        )
+        self.assertEqual(reset_link.status_code, 404, reset_link.text)
+        self.assertEqual(reset_link.json()["detail"]["code"], "password_reset_not_found")
+
     def test_password_reset_request_scope(self):
         headers, alice = self._two_tenant_fixture()
         scoped_admin = self._scoped_admin(headers)
