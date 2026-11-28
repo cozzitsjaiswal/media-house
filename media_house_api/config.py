@@ -35,6 +35,10 @@ class Settings:
     cors_origins: str = "*"
     """Comma-separated allowed origins. ``*`` is dev-only."""
 
+    trusted_proxies: str = ""
+    """Comma-separated proxy IPs/CIDRs whose ``X-Forwarded-For`` is honoured.
+    Empty means the header is never trusted and the TCP peer is the client."""
+
     api_prefix: str = "/api"
     """Mount prefix for every API router."""
 
@@ -87,6 +91,7 @@ def load_settings() -> Settings:
             "MEDIA_HOUSE_AUTH_DB", ".media_house/auth.sqlite3"
         ),
         cors_origins=os.environ.get("MEDIA_HOUSE_CORS_ORIGINS", "*"),
+        trusted_proxies=os.environ.get("MEDIA_HOUSE_TRUSTED_PROXIES", ""),
         api_prefix=os.environ.get("MEDIA_HOUSE_API_PREFIX", "/api"),
         admin_password_env="MEDIA_HOUSE_ADMIN_PASSWORD",
         admin_password=os.environ.get("MEDIA_HOUSE_ADMIN_PASSWORD", ""),

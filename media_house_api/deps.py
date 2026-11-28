@@ -17,7 +17,9 @@ from media_house.store import MediaHouseStore
 from .config import Settings
 from .db import AuthStore
 from .exceptions import forbidden, not_found, unauthorized
+from .net import IPNetwork
 from .security import now_iso, is_operator_role
+from .throttle import LoginThrottle
 
 
 def get_store(request: Request) -> MediaHouseStore:
@@ -30,6 +32,18 @@ def get_auth(request: Request) -> AuthStore:
 
 def get_settings(request: Request) -> Settings:
     return request.app.state.settings
+
+
+def get_login_email_throttle(request: Request) -> LoginThrottle:
+    return request.app.state.login_email_throttle
+
+
+def get_login_ip_throttle(request: Request) -> LoginThrottle:
+    return request.app.state.login_ip_throttle
+
+
+def get_trusted_proxies(request: Request) -> tuple[IPNetwork, ...]:
+    return request.app.state.trusted_proxies
 
 
 def get_token(request: Request) -> str | None:

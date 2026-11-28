@@ -27,6 +27,8 @@ from .config import Settings, load_settings, validate_prod_settings
 from .db import AuthStore
 from .exceptions import ApiError
 from .logging import logger
+from .net import parse_trusted_proxies
+from .throttle import build_email_throttle, build_ip_throttle
 from .routers import (
     auth as auth_router,
     companies as companies_router,
@@ -71,6 +73,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.store = store
     app.state.auth = auth
     app.state.settings = settings
+    # Parsed once so a bad entry fails startup instead of every request.
+    app.state.trusted_proxies = parse_trusted_proxies(settings.trusted_proxies)
+    # Per-process sign-in throttles: counters reset when the process restarts
+    # and are not shared between workers.
+    app.state.login_email_throttle = build_email_throttle()
+    app.state.login_ip_throttle = build_ip_throttle()
 
     origins = [o.strip() for o in settings.cors_origins.split(",") if o.strip()] or ["*"]
     app.add_middleware(

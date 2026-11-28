@@ -72,6 +72,40 @@ The image stores its default database under `/data`; mount a host directory at
 the image or read during the build. The build runs the offline test suite
 before it produces the runnable image.
 
+## API authentication
+
+The REST API is mounted under `/api`. Accounts are managed by an administrator:
+
+- `POST /api/auth/login` returns a bearer token (also set as the `mh_session`
+  cookie). Failures are throttled: 5 failed attempts for one email address, or
+  20 from one client IP, within 15 minutes lock that key for 15 minutes. A
+  locked key receives `429` with a `Retry-After` header, even when the password
+  is correct, and a successful sign-in clears both counters. The counters live
+  in the API process: restarting resets them, and multiple workers do not share
+  them.
+- Behind a reverse proxy, set `MEDIA_HOUSE_TRUSTED_PROXIES` to the proxy
+  addresses or networks (comma-separated, e.g. `10.0.0.0/8`).
+  `X-Forwarded-For` is honoured only from those peers, and the rightmost
+  untrusted hop becomes the client key, so one visitor cannot lock out everyone
+  else behind the proxy. When the variable is unset the header is ignored and
+  the TCP peer is the key; behind a proxy that means all visitors share one IP
+  bucket, so configure it before exposing the API.
+- `POST /api/auth/register` (admin only) creates accounts. Only a company-less
+  (install-wide) administrator can create another `admin`; a tenant
+  administrator may create `operator` and `viewer` accounts in its own company.
+- `POST /api/auth/reset-password` (admin only) changes a password, revokes the
+  target's sessions, and answers `404` for targets outside the caller's company
+  using the same body as an unknown address, so an administrator cannot probe
+  another tenant's email address.
+
+Credential changes are written to `audit_events`: successful registrations
+record `user_created` and successful password resets record `password_reset`,
+with the acting administrator in `actor` and target identifiers in `metadata`.
+Because the auth database and the CRM database are separate SQLite files, the
+audit row is written after the committed change and is best-effort — the
+`201`/`204` response reports it with `X-Audit-Recorded: true|false`, and a
+`false` value is also logged at ERROR.
+
 ## Safety boundary
 
 - CSV rows are validated before any database write; a file with an invalid row

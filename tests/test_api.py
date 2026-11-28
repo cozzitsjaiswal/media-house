@@ -345,6 +345,144 @@ class APIHighLevelTest(unittest.TestCase):
         )
         self.assertIsNotNone(auth.get_user_by_email("auditfail@local"))
 
+    def test_login_lockout_stops_password_guessing(self):
+        admin = self.admin_headers()
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/register",
+                json={"email": "throttle@local", "password": "pw", "name": "T", "role": "viewer"},
+                headers=admin,
+            ).status_code,
+            201,
+        )
+        for _ in range(4):
+            self.assertEqual(
+                self.client.post(
+                    "/api/auth/login", json={"email": "throttle@local", "password": "bad"}
+                ).status_code,
+                401,
+            )
+
+        locked = self.client.post(
+            "/api/auth/login", json={"email": "throttle@local", "password": "bad"}
+        )
+        self.assertEqual(locked.status_code, 429, locked.text)
+        self.assertEqual(locked.json()["detail"]["code"], "too_many_attempts")
+        self.assertGreaterEqual(int(locked.headers["Retry-After"]), 1)
+
+        # Even the correct password is refused while the lockout is active.
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login", json={"email": "throttle@local", "password": "pw"}
+            ).status_code,
+            429,
+        )
+
+    def test_login_ip_throttle_uses_forwarded_address_behind_trusted_proxy(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        settings = Settings(
+            database_path=str(Path(tmp.name) / "media.sqlite3"),
+            auth_database_path=str(Path(tmp.name) / "auth.sqlite3"),
+            cors_origins="*",
+            api_prefix="/api",
+            admin_password=ADMIN_PASSWORD,
+            trusted_proxies="127.0.0.1",
+        )
+        client = TestClient(create_app(settings), client=("127.0.0.1", 5555))
+
+        visitor = {"X-Forwarded-For": "203.0.113.50"}
+        for index in range(19):
+            response = client.post(
+                "/api/auth/login",
+                json={"email": f"ghost{index}@local", "password": "bad"},
+                headers=visitor,
+            )
+            self.assertEqual(response.status_code, 401, response.text)
+        locked = client.post(
+            "/api/auth/login",
+            json={"email": "ghost19@local", "password": "bad"},
+            headers=visitor,
+        )
+        self.assertEqual(locked.status_code, 429, locked.text)
+        self.assertGreaterEqual(int(locked.headers["Retry-After"]), 1)
+
+        # A different visitor arriving through the same proxy is unaffected.
+        self.assertEqual(
+            client.post(
+                "/api/auth/login",
+                json={"email": "ghost20@local", "password": "bad"},
+                headers={"X-Forwarded-For": "203.0.113.51"},
+            ).status_code,
+            401,
+        )
+        # And a legitimate sign-in from another address still works.
+        self.assertEqual(
+            client.post(
+                "/api/auth/login",
+                json={"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD},
+                headers={"X-Forwarded-For": "203.0.113.52"},
+            ).status_code,
+            200,
+        )
+
+    def test_login_throttle_is_per_account_and_cleared_by_success(self):
+        admin = self.admin_headers()
+        for email in ("one@local", "two@local"):
+            self.assertEqual(
+                self.client.post(
+                    "/api/auth/register",
+                    json={"email": email, "password": "pw", "name": email, "role": "viewer"},
+                    headers=admin,
+                ).status_code,
+                201,
+            )
+
+        for _ in range(3):
+            self.assertEqual(
+                self.client.post(
+                    "/api/auth/login", json={"email": "one@local", "password": "bad"}
+                ).status_code,
+                401,
+            )
+        # A successful sign-in resets that account's counter...
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login", json={"email": "one@local", "password": "pw"}
+            ).status_code,
+            200,
+        )
+        for _ in range(4):
+            self.assertEqual(
+                self.client.post(
+                    "/api/auth/login", json={"email": "one@local", "password": "bad"}
+                ).status_code,
+                401,
+            )
+        # ...so it is one short of the lockout, and other accounts are untouched.
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login", json={"email": "two@local", "password": "pw"}
+            ).status_code,
+            200,
+        )
+
+        # Unknown addresses are throttled identically, so the lockout cannot be
+        # used to learn whether an account exists.
+        for _ in range(4):
+            self.assertEqual(
+                self.client.post(
+                    "/api/auth/login", json={"email": "ghost@local", "password": "bad"}
+                ).status_code,
+                401,
+            )
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login", json={"email": "ghost@local", "password": "bad"}
+            ).status_code,
+            429,
+        )
+
     def test_scoped_admin_cannot_reset_other_tenants(self):
         admin, _alice = self._two_tenant_fixture()
         self.assertEqual(

@@ -1,0 +1,120 @@
+"""Unit tests for the in-process login throttle.
+
+A fake clock is injected so lockout expiry and the sliding window are tested
+deterministically instead of by sleeping.
+"""
+
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from media_house_api.throttle import (  # noqa: E402
+    EMAIL_LOCKOUT_SECONDS,
+    EMAIL_MAX_FAILURES,
+    IP_LOCKOUT_SECONDS,
+    IP_MAX_FAILURES,
+    LoginThrottle,
+    build_email_throttle,
+    build_ip_throttle,
+)
+
+
+class FakeClock:
+    def __init__(self, start: float = 1_000.0) -> None:
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class LoginThrottleTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.clock = FakeClock()
+        self.throttle = LoginThrottle(
+            max_failures=3,
+            window_seconds=100,
+            lockout_seconds=50,
+            clock=self.clock,
+        )
+
+    def test_threshold_reached_locks_the_key(self):
+        self.assertEqual(self.throttle.record_failure("k"), 0)
+        self.assertEqual(self.throttle.record_failure("k"), 0)
+        self.assertEqual(self.throttle.record_failure("k"), 50)
+        self.assertEqual(self.throttle.retry_after("k"), 50)
+
+    def test_lockout_expires_and_clears_the_counter(self):
+        for _ in range(3):
+            self.throttle.record_failure("k")
+        self.clock.advance(49)
+        self.assertEqual(self.throttle.retry_after("k"), 1)
+        self.clock.advance(1)
+        self.assertEqual(self.throttle.retry_after("k"), 0)
+        # The lockout also cleared the failures: one more miss does not relock.
+        self.assertEqual(self.throttle.record_failure("k"), 0)
+        self.assertEqual(self.throttle.retry_after("k"), 0)
+
+    def test_old_failures_leave_the_window(self):
+        for _ in range(2):
+            self.throttle.record_failure("k")
+        self.clock.advance(101)
+        # The two stale failures no longer count toward the threshold.
+        self.assertEqual(self.throttle.retry_after("k"), 0)
+        self.assertEqual(self.throttle.record_failure("k"), 0)
+        self.assertEqual(self.throttle.record_failure("k"), 0)
+        self.assertEqual(self.throttle.record_failure("k"), 50)
+
+    def test_keys_are_independent_and_clear_resets_one(self):
+        for _ in range(3):
+            self.throttle.record_failure("a")
+        self.assertEqual(self.throttle.retry_after("a"), 50)
+        self.assertEqual(self.throttle.retry_after("b"), 0)
+        self.throttle.clear("a")
+        self.assertEqual(self.throttle.retry_after("a"), 0)
+
+    def test_email_policy_uses_five_failures(self):
+        throttle = build_email_throttle(clock=self.clock)
+        for _ in range(EMAIL_MAX_FAILURES - 1):
+            self.assertEqual(throttle.record_failure("someone@local"), 0)
+        self.assertEqual(
+            throttle.record_failure("someone@local"), EMAIL_LOCKOUT_SECONDS
+        )
+        throttle.clear("someone@local")
+        self.assertEqual(throttle.retry_after("someone@local"), 0)
+
+    def test_ip_policy_threshold_is_twenty(self):
+        throttle = build_ip_throttle(clock=self.clock)
+        for _ in range(IP_MAX_FAILURES - 1):
+            self.assertEqual(throttle.record_failure("203.0.113.7"), 0)
+        self.assertEqual(throttle.record_failure("203.0.113.7"), IP_LOCKOUT_SECONDS)
+        self.assertEqual(throttle.retry_after("203.0.113.7"), IP_LOCKOUT_SECONDS)
+        # Another address is still allowed.
+        self.assertEqual(throttle.retry_after("203.0.113.8"), 0)
+        # And the lockout expires for the blocked address.
+        self.clock.advance(IP_LOCKOUT_SECONDS)
+        self.assertEqual(throttle.retry_after("203.0.113.7"), 0)
+
+    def test_map_size_is_bounded(self):
+        throttle = LoginThrottle(
+            max_failures=10,
+            window_seconds=100,
+            lockout_seconds=50,
+            clock=self.clock,
+            max_keys=2,
+        )
+        for key in ("a", "b", "c"):
+            for _ in range(9):
+                throttle.record_failure(key)
+        # The oldest key was evicted so the map cannot grow without bound.
+        self.assertEqual(len(throttle._buckets), 2)  # noqa: SLF001 - bounded-state assertion
+
+
+if __name__ == "__main__":
+    unittest.main()

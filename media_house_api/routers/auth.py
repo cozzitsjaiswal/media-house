@@ -10,11 +10,29 @@ from media_house.store import MediaHouseStore
 
 from ..config import Settings
 from ..db import AuthStore
-from ..deps import admin_only, company_scope, get_auth, get_current_user, get_store
-from ..exceptions import bad_request, conflict, forbidden, not_found, unauthorized
+from ..deps import (
+    admin_only,
+    company_scope,
+    get_auth,
+    get_current_user,
+    get_login_email_throttle,
+    get_login_ip_throttle,
+    get_store,
+    get_trusted_proxies,
+)
+from ..exceptions import (
+    bad_request,
+    conflict,
+    forbidden,
+    not_found,
+    too_many_requests,
+    unauthorized,
+)
 from ..logging import logger
 from ..models.schemas import LoginRequest, RegisterRequest
+from ..net import IPNetwork, resolve_client_ip
 from ..security import hash_password, now_iso
+from ..throttle import LoginThrottle
 
 router = APIRouter()
 
@@ -139,10 +157,42 @@ def register(
 
 
 @router.post("/auth/login", status_code=200)
-def login(payload: LoginRequest, request: Request, auth: AuthStore = Depends(get_auth)) -> JSONResponse:
+def login(
+    payload: LoginRequest,
+    request: Request,
+    auth: AuthStore = Depends(get_auth),
+    email_throttle: LoginThrottle = Depends(get_login_email_throttle),
+    ip_throttle: LoginThrottle = Depends(get_login_ip_throttle),
+    trusted_proxies: tuple[IPNetwork, ...] = Depends(get_trusted_proxies),
+) -> JSONResponse:
+    email_key = payload.email.strip().lower()
+    client_ip = resolve_client_ip(request, trusted_proxies)
+
+    # Locked-out keys are refused before the password is even checked, so a
+    # throttled attacker learns nothing new about the account.
+    retry_after = max(email_throttle.retry_after(email_key), ip_throttle.retry_after(client_ip))
+    if retry_after:
+        raise too_many_requests(
+            "too_many_attempts",
+            "Too many failed sign-in attempts; try again later",
+            retry_after,
+        )
+
     result = auth.authenticate(payload.email, payload.password)
     if result is None:
+        email_lock = email_throttle.record_failure(email_key)
+        ip_lock = ip_throttle.record_failure(client_ip)
+        if email_lock or ip_lock:
+            raise too_many_requests(
+                "too_many_attempts",
+                "Too many failed sign-in attempts; try again later",
+                max(email_lock, ip_lock),
+            )
         raise unauthorized("invalid_credentials", "Email or password is incorrect")
+
+    # A successful sign-in clears the counters for both keys.
+    email_throttle.clear(email_key)
+    ip_throttle.clear(client_ip)
 
     body = {"token": result["token"], "user": _user_payload(result["user"]), "expires_at": result["expires_at"]}
     response = JSONResponse(content=body, status_code=200)

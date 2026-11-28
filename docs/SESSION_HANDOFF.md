@@ -141,7 +141,57 @@ evidence is the in-process `TestClient` suite.
 
 ---
 
-## 8. Explicit non-actions in this phase
+## 8. P10D addendum — authentication auditing and throttling
+
+This section supersedes the HEAD and working-tree notes in §1 for the
+authentication work only. Current state: branch `fix/p8-workflow-increment`, HEAD
+`bc2d833` ("P10D: audit user creation"), clean working tree, not pushed.
+
+**Audit events.** Successful `POST /auth/register` calls write a `user_created`
+event; successful `POST /auth/reset-password` calls write a `password_reset`
+event. Both name the acting administrator in `actor` and keep target identifiers
+in `metadata` (`actor_id`, `target_email`, `company_id`, plus `role` for
+registrations and `target_user_id` for resets), because `audit_events` has no
+dedicated actor/tenant columns. They are readable with
+`GET /api/audit-events?action=user_created` (unscoped administrator only).
+
+**`X-Audit-Recorded`.** The auth database and the CRM database are separate
+SQLite files, so the audit insert runs after the user/credential change commits
+and cannot share its transaction. It is best-effort: `201`/`204` responses carry
+`X-Audit-Recorded: true` when the row was persisted and `X-Audit-Recorded: false`
+when it was not, in which case an ERROR is logged with actor/action/object. The
+business change is never reported as failed. `CORSMiddleware` uses
+`expose_headers=["*"]`, so browser clients on an allowed origin can read the
+header; that wildcard is only effective for non-credentialed requests (this API
+does not enable CORS credentials).
+
+**Login throttling and lockout.** `POST /auth/login` counts failures per submitted
+email address (5 per 15 minutes) and per client IP (20 per 15 minutes). A locked
+key returns `429 too_many_attempts` with `Retry-After`, before the password is
+checked, and the request that crosses the threshold is itself the 429. A
+successful sign-in clears both counters. Unknown and known addresses take the
+same path, so the lockout is not an existence oracle. State is in-process and
+per app instance: a restart clears it, and separate workers do not share counts.
+
+**Client IP behind a proxy.** `MEDIA_HOUSE_TRUSTED_PROXIES` lists the proxy
+addresses/networks the deployment controls. `X-Forwarded-For` is read only when
+the TCP peer is in that list, and the chain is walked right to left to the
+first untrusted hop; malformed headers, untrusted peers and all-trusted chains
+fall back to the peer. With no configuration the header is never trusted, so a
+reverse-proxy deployment must set it or every visitor shares the proxy's IP
+bucket (20 failures would lock out all of them). A bad entry raises
+`ValidationError` during `create_app`, so the process fails to start. Unit tests inject a fake clock for lockout expiry, the
+sliding window and both thresholds (`tests/test_throttle.py`), and
+`tests/test_client_ip.py` covers spoofing, chained and malformed headers.
+
+**Admin creation.** Only an unscoped (company-less) administrator may create
+`role: "admin"`; tenant administrators still create `operator`/`viewer` accounts
+in their own company. Out-of-company reset targets return `404` with the same
+body as an unknown address.
+
+---
+
+## 9. Explicit non-actions in this phase
 
 No reset, clean, stash, branch switch, commit, push, merge, deploy, destructive
 migration, or customer contact. All test data is synthetic and generated inside
