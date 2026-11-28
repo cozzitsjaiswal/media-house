@@ -118,10 +118,16 @@ class AuthStore:
         self.connection.execute("PRAGMA foreign_keys = ON")
         self.connection.executescript(_AUTH_SCHEMA)
         self.connection.commit()
-        self._migrate_session_tokens()
-        self._ensure_pending_invitation_index()
-        self._ensure_user_deactivation_column()
-        self._migrate_user_emails()
+        try:
+            self._migrate_session_tokens()
+            self._ensure_pending_invitation_index()
+            self._ensure_user_deactivation_column()
+            self._migrate_user_emails()
+        except Exception:
+            # A refused migration leaves the file for the operator to fix; do
+            # not also leak the open handle and its file lock.
+            self.connection.close()
+            raise
 
     def _migrate_session_tokens(self) -> None:
         """Replace any raw session tokens with their SHA-256 digests.
@@ -162,33 +168,25 @@ class AuthStore:
         dropping an account is an operator decision. The migration is
         idempotent and runs on every startup.
         """
-        rows = self.connection.execute("SELECT id, email FROM users").fetchall()
-        stored = {row["id"]: row["email"] for row in rows}
-        canonical = {user_id: canonical_email(email) for user_id, email in stored.items()}
-
+        updates: list[tuple[str, int]] = []
         owners: dict[str, int] = {}
-        collisions: list[tuple[str, int, int]] = []
-        for user_id, email in canonical.items():
-            first = owners.setdefault(email, user_id)
-            if first != user_id:
-                collisions.append((email, first, user_id))
-        if collisions:
-            details = "; ".join(
-                f"{email!r} used by ids {first} and {second}"
-                for email, first, second in collisions
-            )
-            raise ValueError(
-                "cannot canonicalize user emails: "
-                f"{details}. Change or remove the duplicate account(s) and "
-                "restart; no rows were modified."
-            )
+        for row in self.connection.execute("SELECT id, email FROM users ORDER BY id"):
+            canonical = canonical_email(row["email"])
+            owner = owners.setdefault(canonical, row["id"])
+            if owner != row["id"]:
+                raise ValueError(
+                    "cannot canonicalize user emails: "
+                    f"{canonical!r} is used by ids {owner} and {row['id']}. Change "
+                    "or remove the duplicate account(s) and restart; no rows were "
+                    "modified."
+                )
+            if canonical != row["email"]:
+                updates.append((canonical, row["id"]))
 
         with self.connection:
-            for user_id, email in canonical.items():
-                if email != stored[user_id]:
-                    self.connection.execute(
-                        "UPDATE users SET email = ? WHERE id = ?", (email, user_id)
-                    )
+            self.connection.executemany(
+                "UPDATE users SET email = ? WHERE id = ?", updates
+            )
             self.connection.execute(_USERS_EMAIL_NOCASE_INDEX)
 
     def _ensure_pending_invitation_index(self) -> None:
@@ -213,15 +211,14 @@ class AuthStore:
                 # The older index compared addresses case-sensitively, so it
                 # must go before normalization can collide with it.
                 self.connection.execute("DROP INDEX idx_invitations_pending")
-            for row in self.connection.execute(
-                "SELECT id, email FROM invitations"
-            ).fetchall():
+            updates: list[tuple[str, int]] = []
+            for row in self.connection.execute("SELECT id, email FROM invitations"):
                 canonical = canonical_email(row["email"])
                 if canonical != row["email"]:
-                    self.connection.execute(
-                        "UPDATE invitations SET email = ? WHERE id = ?",
-                        (canonical, row["id"]),
-                    )
+                    updates.append((canonical, row["id"]))
+            self.connection.executemany(
+                "UPDATE invitations SET email = ? WHERE id = ?", updates
+            )
             self.connection.execute(
                 """
                 UPDATE invitations

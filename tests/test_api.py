@@ -119,6 +119,7 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(r.json()["user"]["email"], "mixed.case@local")
 
         # Every spelling of one address signs in to the one account.
+        user_ids = set()
         for attempt in ("mixed.case@local", "MIXED.CASE@LOCAL", " mixed.case@local "):
             r = self.client.post(
                 "/api/auth/login",
@@ -126,6 +127,8 @@ class APIHighLevelTest(unittest.TestCase):
             )
             self.assertEqual(r.status_code, 200, f"{attempt}: {r.text}")
             self.assertEqual(r.json()["user"]["email"], "mixed.case@local")
+            user_ids.add(r.json()["user"]["id"])
+        self.assertEqual(len(user_ids), 1)
 
         # Another casing is the same address, so registration is a conflict.
         r = self.client.post(
@@ -139,7 +142,7 @@ class APIHighLevelTest(unittest.TestCase):
             headers=admin,
         )
         self.assertEqual(r.status_code, 409, r.text)
-        self.assertIn("user_exists", r.text)
+        self.assertEqual(r.json()["detail"]["code"], "user_exists")
 
         listed = self.client.get("/api/auth/users", headers=admin).json()
         self.assertEqual([u["email"] for u in listed].count("mixed.case@local"), 1)
@@ -3397,15 +3400,19 @@ class APIHighLevelTest(unittest.TestCase):
                 headers=headers,
             )
 
+        def rows_for_hire():
+            return [
+                row
+                for row in self.client.get("/api/auth/invitations", headers=headers).json()
+                if row["email"] == "hire@local"
+            ]
+
         self.assertEqual(invite("Hire@Local").status_code, 202)
+        first_id = rows_for_hire()[0]["id"]
         self.assertEqual(invite("hire@local").status_code, 202)
-        rows = [
-            row
-            for row in self.client.get("/api/auth/invitations", headers=headers).json()
-            if row["email"] == "hire@local"
-        ]
-        self.assertEqual(len(rows), 1, rows)
-        self.assertEqual(rows[0]["email"], "hire@local")
+        rows = rows_for_hire()
+        # The second spelling refreshed the existing invitation, not a new one.
+        self.assertEqual([(row["id"], row["email"]) for row in rows], [(first_id, "hire@local")])
         pending = self.client.app.state.auth.connection.execute(
             """
             SELECT COUNT(*) FROM invitations

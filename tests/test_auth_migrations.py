@@ -91,7 +91,8 @@ class InvitationMigrationTest(unittest.TestCase):
         self.assertEqual(
             [row["revoked_at"] is None for row in rows], [False, False, True]
         )
-        self.assertEqual([row["token_hash"] for row in rows], [None, None, rows[2]["token_hash"]])
+        self.assertIsNone(rows[0]["token_hash"])
+        self.assertIsNone(rows[1]["token_hash"])
         self.assertIsNotNone(rows[2]["token_hash"])
 
         # The case-insensitive constraint rejects another spelling.
@@ -190,7 +191,7 @@ class EmailIdentityMigrationTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.path = str(Path(self.tmp.name) / "auth.sqlite3")
 
-    def _insert_legacy_user(self, store, email, *, commit=True):
+    def _insert_legacy_user(self, store, email):
         now = now_iso()
         store.connection.execute(
             """
@@ -199,8 +200,7 @@ class EmailIdentityMigrationTest(unittest.TestCase):
             """,
             (email, hash_password("pw"), now, now),
         )
-        if commit:
-            store.connection.commit()
+        store.connection.commit()
 
     def test_existing_addresses_are_canonicalized_on_open(self):
         store = AuthStore(self.path)
@@ -210,10 +210,11 @@ class EmailIdentityMigrationTest(unittest.TestCase):
         store.close()
 
         migrated = AuthStore(self.path)
-        row = migrated.connection.execute(
-            "SELECT email FROM users WHERE id = 1"
-        ).fetchone()
-        self.assertEqual(row["email"], "legacy.mixed@local")
+        emails = [
+            row["email"]
+            for row in migrated.connection.execute("SELECT email FROM users ORDER BY id")
+        ]
+        self.assertEqual(emails, ["legacy.mixed@local"])
 
         indexes = {
             r["name"]
@@ -226,10 +227,11 @@ class EmailIdentityMigrationTest(unittest.TestCase):
         # Lookups ignore case and whitespace, and a second spelling is refused
         # even when written around the store helper.
         self.assertIsNotNone(migrated.get_user_by_email("  LEGACY.MIXED@LOCAL  "))
-        with self.assertRaises(ValueError):
+        with self.assertRaises(ValueError) as duplicate:
             migrated.create_user(
                 email="LEGACY.mixed@local", password="pw", name="Dup"
             )
+        self.assertIn("legacy.mixed@local", str(duplicate.exception))
         with self.assertRaises(sqlite3.IntegrityError):
             self._insert_legacy_user(migrated, "LEGACY.MIXED@LOCAL")
         migrated.close()
@@ -243,13 +245,22 @@ class EmailIdentityMigrationTest(unittest.TestCase):
 
         with self.assertRaises(ValueError) as raised:
             AuthStore(self.path)
-        self.assertIn("legacy.mixed@local", str(raised.exception))
+        message = str(raised.exception)
+        self.assertIn("legacy.mixed@local", message)
+        self.assertIn("ids 1 and 2", message)
 
-        # Nothing was rewritten: the operator resolves the duplicate first.
+        # Nothing was rewritten or indexed: the operator resolves the duplicate.
         connection = sqlite3.connect(self.path)
         emails = sorted(row[0] for row in connection.execute("SELECT email FROM users"))
+        indexes = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'"
+            )
+        }
         connection.close()
         self.assertEqual(emails, ["Legacy.Mixed@Local", "legacy.mixed@local"])
+        self.assertNotIn("idx_users_email_nocase", indexes)
 
 
 if __name__ == "__main__":

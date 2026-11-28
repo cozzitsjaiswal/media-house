@@ -357,11 +357,12 @@ evidence is the in-process `TestClient` suite.
 
 ---
 
-## 11. P10D addendum — email identity and session metadata (commits `7605823`, `ce48aa6`)
+## 11. P10D addendum — email identity and session metadata (commits `7605823`, `ce48aa6`, `69d276a`)
 
-Current state: branch `fix/p8-workflow-increment`, HEAD `ce48aa6`, clean working
-tree, not pushed. This section covers the two commits after the session work in
-§10 and is the authoritative description of email handling.
+Covered commits: `7605823` (email identity and session metadata), `ce48aa6`
+(case-insensitive pending invitations) and `69d276a` (README and this section).
+Branch `fix/p8-workflow-increment`; nothing is pushed. This section covers the
+work after §10 and is the authoritative description of email handling.
 
 **Email identity (`7605823`).** Addresses had no canonical form: `users.email`
 was `UNIQUE` case-sensitively and every lookup matched the string exactly. One
@@ -388,8 +389,8 @@ open and is idempotent. It rewrites rows whose stored address differs from the
 canonical form and then creates
 `idx_users_email_nocase`, a unique index on `users(email COLLATE NOCASE)`.
 If two existing accounts already collapse onto one address the migration
-raises a `ValueError` naming the address and both row ids and modifies nothing;
-the API does not start. Merging or deleting an account is deliberately left to
+raises a `ValueError` naming the address and both row ids, leaves every user
+row untouched and does not create the index; the API does not start. Merging or deleting an account is deliberately left to
 the operator, and the error text says so.
 
 **Pending invitations (`ce48aa6`).** The partial unique index allowed one
@@ -417,7 +418,9 @@ collation comes from the index). No query changed.
 **Session metadata (part of `7605823`).** `AuthStore.authenticate()` accepts
 `ip` and `user_agent` keyword arguments and hands them to `create_session()`,
 which already had the columns. The login route passes the trusted-proxy-aware
-`client_ip` it resolves for throttling and `request.headers["user-agent"]`.
+`client_ip` it resolves for throttling and `request.headers.get("user-agent",
+"")`, so a request without the header records an empty string rather than
+failing.
 Before this, `ip` and `user_agent` were always empty because the only caller
 passed neither, which made the listing added in §10 unable to answer where a
 session came from. Two dashboard-visible consequences: `GET /auth/sessions`
