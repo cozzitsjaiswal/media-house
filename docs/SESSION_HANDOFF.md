@@ -670,14 +670,14 @@ it, so a link rotated between those two steps could still redeem.
 **Throttle concurrency.** `LoginThrottle` now serializes every method on a
 `threading.Lock`. Beyond protecting the bucket map, `reserve()` performs the
 lockout check and records an in-flight attempt in one critical section; the
-login and self-service password-change routes call it instead of a separate
-`retry_after()` check. A reservation counts toward the threshold until
+login and self-service password-change routes call it as their only check, so
+the class exposes no separate read-only probe. A reservation counts toward the threshold until
 `record_failure()` resolves it as a counted miss or `release()` gives it back
 (login also releases on an unexpected exception), so a burst of concurrent
 guesses is capped at the threshold instead of all passing before the first
-failure lands. A refusal caused only by other in-flight attempts answers
-`retry_after == 1` rather than imposing a 15-minute lockout on traffic that
-might still succeed. Successful traffic still clears the bucket, and
+failure lands. A refusal caused only by other in-flight attempts answers one
+second rather than imposing a 15-minute lockout on traffic that might still
+succeed. Successful traffic still clears the bucket, and
 `password-change` clears the reservation as soon as the current password
 verifies, before the policy check on the new one.
 
@@ -700,12 +700,36 @@ the digest they were loaded by. A link rotated by `issue_invitation_link()` or
 invitation transaction raises and rolls back the user insert, and the reset
 transaction returns `None` without touching the password.
 
+**Review cleanup.** A fresh pass over this commit removed the read-only
+`retry_after()` probe: every production caller now reserves, and only the unit
+tests used the probe. They call `reserve()` and immediately `release()` an
+granted slot instead. Three unreachable helpers went with it: the empty-bucket
+drop in `reserve()` and `record_failure()` (both branches leave the bucket
+non-empty), and the map trim after a lockout (`_make_room()` on insert already
+keeps the map at or below `max_keys`). `_expire_lock()` was inlined, since a
+expired lock never has failures left to clear.
+
+**Reservation resolution.** Every reservation is resolved on all paths. Login
+reserves the email and IP keys, releases any slot it will not use when either
+key refuses, releases both if `authenticate()` raises, converts both with
+`record_failure()` on a rejection, and drops both with `clear()` on success.
+Password change releases nothing explicitly because `reserve()` never grants a
+slot on a refusal, converts the slot on a wrong password, and clears it as soon
+as the current password verifies. `record_failure()`/`release()` only decrement
+a positive `pending`, so a resolution that arrives after the bucket locked (which
+zeroes `pending`) cannot double-count. The only auth-outcome change is
+intentional and bounded: a request beyond the in-flight cap gets `429` with a
+one-second `Retry-After` even with correct credentials, and succeeds on retry;
+no lockout is imposed for that case.
+
 **Tests.** `tests/test_throttle.py`:
 `test_concurrent_failures_never_exceed_the_threshold` runs 40 threads and
 asserts exactly four counted misses and a lockout for the rest;
 `test_concurrent_reservations_are_capped` proves 20 simultaneous `reserve()`
 calls grant exactly the threshold; `test_reservations_count_toward_the_threshold`
-covers release, conversion to a failure and the resulting lockout.
+covers release, conversion to a failure and the resulting lockout;
+`test_clear_forgets_in_flight_reservations` shows a success drops outstanding
+slots instead of holding the key at its limit.
 `tests/test_api.py`:
 `test_revoking_an_expired_session_reports_it_missing` (expired row, `404`, row
 still present for the sweep),
@@ -713,15 +737,17 @@ still present for the sweep),
 `ValidationError` naming the setting and rule, value absent from the message),
 `test_a_rotated_invitation_link_cannot_be_redeemed` and
 `test_a_rotated_password_reset_link_cannot_be_redeemed` (a stale row injected
-after rotation claims nothing, the current link still works).
+after rotation claims nothing, the current link still works),
+`test_login_releases_throttle_reservations_when_authentication_raises` (an
+exception inside `authenticate()` leaves no `pending` entry on either throttle).
 
 **Verification (actual output).**
 
 | Command | Exit | Result |
 |---|---|---|
-| `.venv/bin/python -m pytest tests/test_throttle.py -q` | 0 | 10 passed |
-| `.venv/bin/python -m pytest tests/test_api.py -q -k "rotated or expired_session or bootstrap or password_change or login_throttle or login_records or session_listing or session_revocation"` | 0 | 15 passed, 104 deselected |
-| `.venv/bin/python -m pytest tests -q` | 0 | 212 passed, 51 skipped, 1 warning, 78 subtests passed |
+| `.venv/bin/python -m pytest tests/test_throttle.py -q` | 0 | 11 passed |
+| `.venv/bin/python -m pytest tests/test_api.py -q -k "rotated or expired_session or bootstrap or password_change or login_throttle or login_records or session_listing or session_revocation or releases_throttle"` | 0 | 16 passed, 104 deselected |
+| `.venv/bin/python -m pytest tests -q` | 0 | 214 passed, 51 skipped, 1 warning, 78 subtests passed |
 
 `git diff --check` is clean. Not verified: no live server or multi-process
 deployment was exercised — the concurrency tests drive the throttle object

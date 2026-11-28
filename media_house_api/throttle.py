@@ -15,9 +15,11 @@ Unknown and known email addresses follow exactly the same path, so the throttle
 does not become a new account-existence oracle.
 
 The buckets are shared by every request thread in the process, so all state is
-guarded by a lock. ``reserve()`` checks the lockout and notes an in-flight
-attempt in one critical section: without that, a burst of concurrent guesses
-could all pass the check before any of them recorded a failure.
+guarded by a lock. Every attempt must be reserved first: ``reserve()`` checks
+the lockout and notes the in-flight attempt in one critical section, and is then
+resolved by ``record_failure()``, ``release()`` or ``clear()``. Without that, a
+burst of concurrent guesses could all pass the check before any of them recorded
+a failure.
 """
 
 from __future__ import annotations
@@ -59,19 +61,13 @@ class LoginThrottle:
         self._buckets: dict[str, _Bucket] = {}
         self._mutex = threading.Lock()
 
-    def retry_after(self, key: str) -> int:
-        """Return seconds to wait before this key may try again (0 = allowed)."""
-        with self._mutex:
-            return self._retry_after(key)
-
     def reserve(self, key: str) -> int:
         """Check the limit and count one attempt in flight, atomically.
 
-        The reservation counts toward the threshold until ``record_failure()``
-        or ``release()`` resolves it, so concurrent callers cannot all pass the
-        check before any failure is recorded. A refusal caused only by other
-        in-flight attempts asks the caller to retry shortly rather than
-        imposing a lockout on traffic that may still succeed.
+        Returns seconds to wait (0 = proceed). A refusal caused only by other
+        in-flight attempts answers 1 rather than imposing a lockout on traffic
+        that may still succeed. The reservation counts toward the threshold
+        until ``record_failure()``, ``release()`` or ``clear()`` resolves it.
         """
         with self._mutex:
             now = self._clock()
@@ -80,12 +76,10 @@ class LoginThrottle:
             bucket = self._buckets.setdefault(key, _Bucket())
             remaining = self._lockout_remaining(bucket, now)
             if remaining:
-                self._drop_if_empty(key, bucket)
                 return remaining
-            self._expire_lock(bucket)
+            bucket.locked_until = 0.0
             self._prune(bucket, now)
             if len(bucket.failures) + bucket.pending >= self._max_failures:
-                self._drop_if_empty(key, bucket)
                 return 1
             bucket.pending += 1
             return 0
@@ -98,7 +92,12 @@ class LoginThrottle:
                 return
             if bucket.pending > 0:
                 bucket.pending -= 1
-            self._drop_if_empty(key, bucket)
+            if (
+                not bucket.failures
+                and not bucket.pending
+                and bucket.locked_until <= self._clock()
+            ):
+                self._buckets.pop(key, None)
 
     def record_failure(self, key: str) -> int:
         """Count one failure; return a lockout duration if the key is now locked."""
@@ -111,61 +110,30 @@ class LoginThrottle:
                 bucket.pending -= 1
             remaining = self._lockout_remaining(bucket, now)
             if remaining:
-                self._drop_if_empty(key, bucket)
                 return remaining
-            self._expire_lock(bucket)
+            bucket.locked_until = 0.0
             self._prune(bucket, now)
             bucket.failures.append(now)
             if len(bucket.failures) >= self._max_failures:
                 bucket.locked_until = now + self._lockout
                 bucket.failures.clear()
                 bucket.pending = 0
-                self._make_room()
                 return int(math.ceil(self._lockout))
-            self._drop_if_empty(key, bucket)
             return 0
 
     def clear(self, key: str) -> None:
+        """Forget a key after a successful attempt, reservations included."""
         with self._mutex:
             self._buckets.pop(key, None)
-
-    def _retry_after(self, key: str) -> int:
-        bucket = self._buckets.get(key)
-        if bucket is None:
-            return 0
-        now = self._clock()
-        if self._lockout_remaining(bucket, now):
-            return self._lockout_remaining(bucket, now)
-        self._expire_lock(bucket)
-        self._prune(bucket, now)
-        # In-flight attempts count too, so a saturated key asks for a retry
-        # instead of reporting that it is clear.
-        saturated = len(bucket.failures) + bucket.pending >= self._max_failures
-        self._drop_if_empty(key, bucket)
-        return 1 if saturated else 0
 
     def _lockout_remaining(self, bucket: _Bucket, now: float) -> int:
         if bucket.locked_until <= now:
             return 0
         return max(1, int(math.ceil(bucket.locked_until - now)))
 
-    def _expire_lock(self, bucket: _Bucket) -> None:
-        if bucket.locked_until:
-            bucket.locked_until = 0.0
-            bucket.failures.clear()
-
     def _prune(self, bucket: _Bucket, now: float) -> None:
         cutoff = now - self._window
         bucket.failures = [stamp for stamp in bucket.failures if stamp > cutoff]
-
-    def _drop_if_empty(self, key: str, bucket: _Bucket) -> None:
-        """Forget a key that has no failures, no in-flight attempt and no lock."""
-        if (
-            not bucket.failures
-            and not bucket.pending
-            and bucket.locked_until <= self._clock()
-        ):
-            self._buckets.pop(key, None)
 
     def _make_room(self) -> None:
         """Bound memory: drop the oldest keys when the map grows too large."""

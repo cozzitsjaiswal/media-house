@@ -90,6 +90,25 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.json()["email"], ADMIN_EMAIL)
 
+    def test_login_releases_throttle_reservations_when_authentication_raises(self):
+        auth = self.client.app.state.auth
+        with mock.patch.object(auth, "authenticate", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                self.client.post(
+                    "/api/auth/login",
+                    json={"email": "leak@local", "password": "correct-horse"},
+                )
+        # An attempt that never produced an outcome leaves no reservation
+        # behind to count toward a later lockout.
+        email_throttle = self.client.app.state.login_email_throttle
+        ip_throttle = self.client.app.state.login_ip_throttle
+        for throttle in (email_throttle, ip_throttle):
+            self.assertFalse(
+                any(bucket.pending for bucket in throttle._buckets.values()),  # noqa: SLF001
+                throttle._buckets,  # noqa: SLF001
+            )
+        self.assertNotIn("leak@local", email_throttle._buckets)  # noqa: SLF001
+
     def test_bootstrap_admin_password_must_meet_the_policy(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

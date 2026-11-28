@@ -35,6 +35,14 @@ class FakeClock:
         self.now += seconds
 
 
+def wait_for(throttle: LoginThrottle, key: str) -> int:
+    """Ask how long a key must wait, without leaving an attempt reserved."""
+    wait = throttle.reserve(key)
+    if wait == 0:
+        throttle.release(key)
+    return wait
+
+
 class LoginThrottleTest(unittest.TestCase):
     def setUp(self) -> None:
         self.clock = FakeClock()
@@ -49,25 +57,25 @@ class LoginThrottleTest(unittest.TestCase):
         self.assertEqual(self.throttle.record_failure("k"), 0)
         self.assertEqual(self.throttle.record_failure("k"), 0)
         self.assertEqual(self.throttle.record_failure("k"), 50)
-        self.assertEqual(self.throttle.retry_after("k"), 50)
+        self.assertEqual(wait_for(self.throttle, "k"), 50)
 
     def test_lockout_expires_and_clears_the_counter(self):
         for _ in range(3):
             self.throttle.record_failure("k")
         self.clock.advance(49)
-        self.assertEqual(self.throttle.retry_after("k"), 1)
+        self.assertEqual(wait_for(self.throttle, "k"), 1)
         self.clock.advance(1)
-        self.assertEqual(self.throttle.retry_after("k"), 0)
+        self.assertEqual(wait_for(self.throttle, "k"), 0)
         # The lockout also cleared the failures: one more miss does not relock.
         self.assertEqual(self.throttle.record_failure("k"), 0)
-        self.assertEqual(self.throttle.retry_after("k"), 0)
+        self.assertEqual(wait_for(self.throttle, "k"), 0)
 
     def test_old_failures_leave_the_window(self):
         for _ in range(2):
             self.throttle.record_failure("k")
         self.clock.advance(101)
         # The two stale failures no longer count toward the threshold.
-        self.assertEqual(self.throttle.retry_after("k"), 0)
+        self.assertEqual(wait_for(self.throttle, "k"), 0)
         self.assertEqual(self.throttle.record_failure("k"), 0)
         self.assertEqual(self.throttle.record_failure("k"), 0)
         self.assertEqual(self.throttle.record_failure("k"), 50)
@@ -75,10 +83,10 @@ class LoginThrottleTest(unittest.TestCase):
     def test_keys_are_independent_and_clear_resets_one(self):
         for _ in range(3):
             self.throttle.record_failure("a")
-        self.assertEqual(self.throttle.retry_after("a"), 50)
-        self.assertEqual(self.throttle.retry_after("b"), 0)
+        self.assertEqual(wait_for(self.throttle, "a"), 50)
+        self.assertEqual(wait_for(self.throttle, "b"), 0)
         self.throttle.clear("a")
-        self.assertEqual(self.throttle.retry_after("a"), 0)
+        self.assertEqual(wait_for(self.throttle, "a"), 0)
 
     def test_email_policy_uses_five_failures(self):
         throttle = build_email_throttle(clock=self.clock)
@@ -88,19 +96,19 @@ class LoginThrottleTest(unittest.TestCase):
             throttle.record_failure("someone@local"), EMAIL_LOCKOUT_SECONDS
         )
         throttle.clear("someone@local")
-        self.assertEqual(throttle.retry_after("someone@local"), 0)
+        self.assertEqual(wait_for(throttle, "someone@local"), 0)
 
     def test_ip_policy_threshold_is_twenty(self):
         throttle = build_ip_throttle(clock=self.clock)
         for _ in range(IP_MAX_FAILURES - 1):
             self.assertEqual(throttle.record_failure("203.0.113.7"), 0)
         self.assertEqual(throttle.record_failure("203.0.113.7"), IP_LOCKOUT_SECONDS)
-        self.assertEqual(throttle.retry_after("203.0.113.7"), IP_LOCKOUT_SECONDS)
+        self.assertEqual(wait_for(throttle, "203.0.113.7"), IP_LOCKOUT_SECONDS)
         # Another address is still allowed.
-        self.assertEqual(throttle.retry_after("203.0.113.8"), 0)
+        self.assertEqual(wait_for(throttle, "203.0.113.8"), 0)
         # And the lockout expires for the blocked address.
         self.clock.advance(IP_LOCKOUT_SECONDS)
-        self.assertEqual(throttle.retry_after("203.0.113.7"), 0)
+        self.assertEqual(wait_for(throttle, "203.0.113.7"), 0)
 
     def test_concurrent_failures_never_exceed_the_threshold(self):
         throttle = LoginThrottle(
@@ -129,7 +137,7 @@ class LoginThrottleTest(unittest.TestCase):
         # instead of appending to a bucket that was already full.
         self.assertEqual(results.count(0), 4)
         self.assertEqual(results.count(50), 36)
-        self.assertEqual(throttle.retry_after("burst"), 50)
+        self.assertEqual(wait_for(throttle, "burst"), 50)
 
     def test_concurrent_reservations_are_capped(self):
         throttle = LoginThrottle(
@@ -171,7 +179,17 @@ class LoginThrottleTest(unittest.TestCase):
         self.assertEqual(self.throttle.record_failure("k"), 0)
         self.assertEqual(self.throttle.record_failure("k"), 0)
         self.assertEqual(self.throttle.record_failure("k"), 50)
-        self.assertEqual(self.throttle.retry_after("k"), 50)
+        self.assertEqual(wait_for(self.throttle, "k"), 50)
+
+    def test_clear_forgets_in_flight_reservations(self):
+        for _ in range(3):
+            self.assertEqual(self.throttle.reserve("k"), 0)
+        self.assertEqual(self.throttle.reserve("k"), 1)
+        # A successful attempt drops the bucket, so the reservations cannot
+        # linger and hold the key at its limit.
+        self.throttle.clear("k")
+        for _ in range(3):
+            self.assertEqual(self.throttle.reserve("k"), 0)
 
     def test_map_size_is_bounded(self):
         throttle = LoginThrottle(
