@@ -160,7 +160,11 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
 - `POST /api/auth/password-change` (any authenticated caller) rotates the
   caller's own password after confirming `current_password`; a wrong current
   password is `400 invalid_current_password`, and the new password follows the
-  same policy as every other password write. The hash update and the deletion
+  same policy as every other password write. Wrong guesses advance the same
+  email-keyed counter as sign-in and are answered `429 too_many_attempts` with
+  `Retry-After` once locked — checked before the password, and cleared by a
+  successful change — so a stolen token cannot be used to guess the password.
+  The hash update and the deletion
   of the caller's other sessions commit together, so tokens issued before the
   change stop working while the session that made the call stays signed in. The
   change writes `password_changed_self` and reports it with

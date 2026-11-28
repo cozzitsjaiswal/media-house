@@ -885,6 +885,62 @@ class APIHighLevelTest(unittest.TestCase):
             {"actor_id": user_id, "company_id": None, "revoked_sessions": 1},
         )
 
+    def test_password_change_throttles_wrong_current_password_guesses(self):
+        admin = self.admin_headers()
+        created = self.client.post(
+            "/api/auth/register",
+            json={
+                "email": "guess@local",
+                "password": "old-password-1",
+                "name": "Guess",
+                "role": "viewer",
+            },
+            headers=admin,
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        auth = self.client.app.state.auth
+        before = auth.get_user_by_email("guess@local")["password_hash"]
+        login = self.client.post(
+            "/api/auth/login",
+            json={"email": "guess@local", "password": "old-password-1"},
+        )
+        self.assertEqual(login.status_code, 200, login.text)
+        headers = {"Authorization": f"Bearer {login.json()['token']}"}
+
+        for _ in range(4):
+            rejected = self.client.post(
+                "/api/auth/password-change",
+                json={"current_password": "wrong-guess", "new_password": "new-password-1"},
+                headers=headers,
+            )
+            self.assertEqual(rejected.status_code, 400, rejected.text)
+            self.assertEqual(
+                rejected.json()["detail"]["code"], "invalid_current_password"
+            )
+
+        # The fifth wrong guess locks the key, and the correct password is
+        # refused while the lockout is active, exactly like sign-in.
+        locked = self.client.post(
+            "/api/auth/password-change",
+            json={"current_password": "wrong-guess", "new_password": "new-password-1"},
+            headers=headers,
+        )
+        self.assertEqual(locked.status_code, 429, locked.text)
+        self.assertEqual(locked.json()["detail"]["code"], "too_many_attempts")
+        self.assertGreaterEqual(int(locked.headers["Retry-After"]), 1)
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/password-change",
+                json={"current_password": "old-password-1", "new_password": "new-password-1"},
+                headers=headers,
+            ).status_code,
+            429,
+        )
+        # None of the guessing changed the credential.
+        self.assertEqual(
+            auth.get_user_by_email("guess@local")["password_hash"], before
+        )
+
     def test_audit_failure_does_not_fail_a_committed_write(self):
         admin = self.admin_headers()
         auth = self.client.app.state.auth

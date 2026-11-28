@@ -518,3 +518,72 @@ test; all evidence is the in-process `TestClient` suite. Revoking the caller's
 test revokes the other session. The two-tenant fixture does not add a
 self-service case for a company-scoped administrator; the path is scoped by
 `user_id`, not by role.
+
+## 13. P10D addendum — self-service password rotation (commits `2a9f6a8`, `f2bccbb`)
+
+Covered commits: `2a9f6a8` (the endpoint), `f2bccbb` (the session-exclusion
+cleanup) and the current-password throttling committed with this section.
+Branch `fix/p8-workflow-increment`; nothing is pushed. This section covers the
+work after §12.
+
+**Endpoint.** Until now a password could only be rotated by an administrator
+(`POST /auth/reset-password` or a reset link), so a user who suspected a
+compromise had to wait for someone else. `POST /auth/password-change` (any
+authenticated caller) takes `current_password` and `new_password` and answers
+`204` with `X-Audit-Recorded`. Refusals are distinct: `401` without a session,
+`400 invalid_current_password` when the confirmation is wrong, `400
+invalid_password` when the new password fails the shared 8–128-character
+policy, and `429 too_many_attempts` with `Retry-After` while the account's
+failure counter is locked.
+
+**Order and transaction.** The handler checks in this order: authentication
+(`get_current_user`, which also rejects a deactivated account), then the
+existing lockout, then `verify_password(current_password, ...)` against the
+account row, then the policy on the new password. Only after all of that does
+`AuthStore.change_password()` run, and it performs the hash `UPDATE` and the
+session `DELETE` in one `with self.connection` transaction, computing the hash
+inside it. The session that made the request is excluded by its bearer-token
+digest (`AND token != ?`, hashed in the store) rather than by an id the router
+had to look up a second time; the store returns the number of deleted sessions
+for the audit row. A wrong current password therefore costs one PBKDF2 check
+and writes nothing, and there is no moment where the new hash is live while
+pre-change tokens still are. The audit write happens after the commit and is
+best-effort, like every other auth event.
+
+**Throttling.** Wrong `current_password` values advance the same email-keyed
+`LoginThrottle` that `POST /auth/login` uses (5 failures per 15 minutes, 15
+minute lockout), and a successful change clears that key. The lockout is
+checked before the password, so a locked account cannot use this endpoint as an
+unthrottled oracle, and the request that crosses the threshold is itself the
+`429`. Because the bucket is shared with sign-in, a guessing spree also blocks
+sign-in for that address and a successful sign-in clears the change counter —
+deliberate, since both paths verify the same secret, and consistent with
+sign-in already lockable per address. The counter lives in process memory, so
+it resets on restart and is per worker, exactly like the sign-in throttle.
+Failed confirmations are not written to `audit_events`; only the successful
+change is (`password_changed_self`, with `actor_id`, `company_id` and
+`revoked_sessions`).
+
+**Tests.** `tests/test_api.py`:
+`test_password_change_confirms_the_current_password_and_drops_other_sessions`
+(401 without a token, both 400 codes, 204 with `X-Audit-Recorded: true`, the
+calling session still valid while the second token gets 401, old password
+rejected and new accepted at sign-in, exact audit metadata), and
+`test_password_change_throttles_wrong_current_password_guesses` (four 400s,
+the fifth guess a 429 with `Retry-After`, the correct password still refused
+while locked, and the stored hash unchanged by the guessing).
+
+**Verification (actual output).**
+
+| Command | Exit | Result |
+|---|---|---|
+| `.venv/bin/python -m pytest tests/test_api.py -q -k "password_change"` | 0 | 3 passed |
+| `.venv/bin/python -m pytest tests -q` | 0 | 199 passed, 51 skipped, 1 warning, 78 subtests passed |
+
+Not verified: no live server, external HTTP client, browser or concurrency
+test. Two limits remain by design or by omission. The lockout counter is
+in-process, so a restart or a second worker forgets it. And a sign-in that
+verifies the old password just before the change commits can insert its session
+after the delete, because authentication and the change are separate
+transactions; the same race exists on the administrator reset path and is not
+closed here.

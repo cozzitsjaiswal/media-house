@@ -767,20 +767,39 @@ def change_own_password(
     current: dict = Depends(get_current_user),
     auth: AuthStore = Depends(get_auth),
     store: MediaHouseStore = Depends(get_store),
+    email_throttle: LoginThrottle = Depends(get_login_email_throttle),
 ) -> None:
     """Rotate the caller's own password and sign out its other sessions.
 
     Confirming the current password keeps a stolen token from becoming a
-    permanent takeover. The hash update and the deletion of every other session
-    commit together, while the session that made the request survives so the
-    caller is not signed out mid-change.
+    permanent takeover. Wrong guesses advance the same email-keyed counter as
+    sign-in, so a stolen token cannot be used to guess the password, and the
+    counter is cleared by a successful change. The hash update and the deletion
+    of every other session commit together, while the session that made the
+    request survives so the caller is not signed out mid-change.
     """
+    email_key = canonical_email(current["email"])
+    retry_after = email_throttle.retry_after(email_key)
+    if retry_after:
+        raise too_many_requests(
+            "too_many_attempts",
+            "Too many failed password attempts; try again later",
+            retry_after,
+        )
     if not verify_password(payload.current_password, current["password_hash"]):
+        lock = email_throttle.record_failure(email_key)
+        if lock:
+            raise too_many_requests(
+                "too_many_attempts",
+                "Too many failed password attempts; try again later",
+                lock,
+            )
         raise bad_request("invalid_current_password", "Current password is incorrect")
     _require_password_policy(payload.new_password)
     revoked = auth.change_password(
         current["id"], payload.new_password, keep_token=get_token(request)
     )
+    email_throttle.clear(email_key)
     recorded = _write_audit(
         store,
         actor=current["email"],
