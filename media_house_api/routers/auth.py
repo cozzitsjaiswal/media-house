@@ -38,7 +38,12 @@ from ..models.schemas import (
     RoleUpdateRequest,
 )
 from ..net import IPNetwork, resolve_client_ip
-from ..security import hash_password, now_iso, password_policy_error
+from ..security import (
+    canonical_email,
+    hash_password,
+    now_iso,
+    password_policy_error,
+)
 from ..throttle import LoginThrottle
 
 router = APIRouter()
@@ -221,7 +226,7 @@ def login(
     ip_throttle: LoginThrottle = Depends(get_login_ip_throttle),
     trusted_proxies: tuple[IPNetwork, ...] = Depends(get_trusted_proxies),
 ) -> JSONResponse:
-    email_key = payload.email.strip().lower()
+    email_key = canonical_email(payload.email)
     client_ip = resolve_client_ip(request, trusted_proxies)
 
     # Locked-out keys are refused before the password is even checked, so a
@@ -234,7 +239,12 @@ def login(
             retry_after,
         )
 
-    result = auth.authenticate(payload.email, payload.password)
+    result = auth.authenticate(
+        payload.email,
+        payload.password,
+        ip=client_ip,
+        user_agent=request.headers.get("user-agent", ""),
+    )
     if result is None:
         email_lock = email_throttle.record_failure(email_key)
         ip_lock = ip_throttle.record_failure(client_ip)

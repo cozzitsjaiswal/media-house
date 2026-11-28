@@ -103,6 +103,73 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(me.status_code, 200)
         self.assertEqual(me.json()["name"], "Extra")
 
+    def test_email_identity_is_canonical_and_case_insensitive(self):
+        admin = self.admin_headers()
+        r = self.client.post(
+            "/api/auth/register",
+            json={
+                "email": "  Mixed.Case@Local  ",
+                "password": "correct-horse",
+                "name": "Mixed",
+                "role": "viewer",
+            },
+            headers=admin,
+        )
+        self.assertEqual(r.status_code, 201, r.text)
+        self.assertEqual(r.json()["user"]["email"], "mixed.case@local")
+
+        # Every spelling of one address signs in to the one account.
+        for attempt in ("mixed.case@local", "MIXED.CASE@LOCAL", " mixed.case@local "):
+            r = self.client.post(
+                "/api/auth/login",
+                json={"email": attempt, "password": "correct-horse"},
+            )
+            self.assertEqual(r.status_code, 200, f"{attempt}: {r.text}")
+            self.assertEqual(r.json()["user"]["email"], "mixed.case@local")
+
+        # Another casing is the same address, so registration is a conflict.
+        r = self.client.post(
+            "/api/auth/register",
+            json={
+                "email": "MIXED.case@LOCAL",
+                "password": "correct-horse",
+                "name": "Duplicate",
+                "role": "viewer",
+            },
+            headers=admin,
+        )
+        self.assertEqual(r.status_code, 409, r.text)
+        self.assertIn("user_exists", r.text)
+
+        listed = self.client.get("/api/auth/users", headers=admin).json()
+        self.assertEqual([u["email"] for u in listed].count("mixed.case@local"), 1)
+
+    def test_login_records_session_ip_and_user_agent(self):
+        admin = self.admin_headers()
+        r = self.client.post(
+            "/api/auth/register",
+            json={
+                "email": "device@local",
+                "password": "correct-horse",
+                "name": "Device",
+                "role": "viewer",
+            },
+            headers=admin,
+        )
+        self.assertEqual(r.status_code, 201, r.text)
+        r = self.client.post(
+            "/api/auth/login",
+            json={"email": "device@local", "password": "correct-horse"},
+            headers={"User-Agent": "MediaHouseTest/1.0"},
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+
+        sessions = self.client.get("/api/auth/sessions", headers=admin).json()
+        target = [s for s in sessions if s["user_email"] == "device@local"]
+        self.assertEqual(len(target), 1, sessions)
+        self.assertEqual(target[0]["user_agent"], "MediaHouseTest/1.0")
+        self.assertEqual(target[0]["ip"], "testclient")
+
     def test_operator_cannot_create_users(self):
         admin = self.admin_headers()
         r = self.client.post(

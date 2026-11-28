@@ -17,6 +17,7 @@ from .security import (
     DUMMY_PASSWORD_HASH,
     INVITATION_TTL_DAYS,
     PASSWORD_RESET_TTL_DAYS,
+    canonical_email,
     expires_at,
     hash_password,
     hash_token,
@@ -93,6 +94,14 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_invitations_pending
     WHERE accepted_at IS NULL AND revoked_at IS NULL
 """
 
+# The table-level UNIQUE on users.email is case-sensitive, so two spellings of
+# one address could become two accounts. Normalization runs before this index
+# is created; the index then keeps every future write case-insensitive.
+_USERS_EMAIL_NOCASE_INDEX = """
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_nocase
+    ON users(email COLLATE NOCASE)
+"""
+
 
 class _InvitationConsumed(Exception):
     """Another request accepted or revoked the invitation first."""
@@ -112,6 +121,7 @@ class AuthStore:
         self._migrate_session_tokens()
         self._ensure_pending_invitation_index()
         self._ensure_user_deactivation_column()
+        self._migrate_user_emails()
 
     def _migrate_session_tokens(self) -> None:
         """Replace any raw session tokens with their SHA-256 digests.
@@ -141,6 +151,45 @@ class AuthStore:
             return
         with self.connection:
             self.connection.execute("ALTER TABLE users ADD COLUMN deactivated_at TEXT")
+
+    def _migrate_user_emails(self) -> None:
+        """Canonicalize stored addresses and enforce case-insensitive uniqueness.
+
+        Auth files written before canonicalization can hold the same address
+        with different casing. Rows are rewritten to their canonical form; if
+        two rows collapse onto one address the migration refuses to guess which
+        account to keep and raises before changing anything, because merging or
+        dropping an account is an operator decision. The migration is
+        idempotent and runs on every startup.
+        """
+        rows = self.connection.execute("SELECT id, email FROM users").fetchall()
+        stored = {row["id"]: row["email"] for row in rows}
+        canonical = {user_id: canonical_email(email) for user_id, email in stored.items()}
+
+        owners: dict[str, int] = {}
+        collisions: list[tuple[str, int, int]] = []
+        for user_id, email in canonical.items():
+            first = owners.setdefault(email, user_id)
+            if first != user_id:
+                collisions.append((email, first, user_id))
+        if collisions:
+            details = "; ".join(
+                f"{email!r} used by ids {first} and {second}"
+                for email, first, second in collisions
+            )
+            raise ValueError(
+                "cannot canonicalize user emails: "
+                f"{details}. Change or remove the duplicate account(s) and "
+                "restart; no rows were modified."
+            )
+
+        with self.connection:
+            for user_id, email in canonical.items():
+                if email != stored[user_id]:
+                    self.connection.execute(
+                        "UPDATE users SET email = ? WHERE id = ?", (email, user_id)
+                    )
+            self.connection.execute(_USERS_EMAIL_NOCASE_INDEX)
 
     def _ensure_pending_invitation_index(self) -> None:
         """Create the one-pending-invite index, deduplicating legacy rows.
@@ -197,23 +246,32 @@ class AuthStore:
     ) -> dict | None:
         if role not in ("admin", "operator", "viewer"):
             raise ValueError("role must be admin, operator, or viewer")
+        email = canonical_email(email)
         if self.get_user_by_email(email):
             raise ValueError(f"user {email!r} already exists")
         password_hash = hash_password(password)
         now = now_iso()
-        cursor = self.connection.execute(
-            """
-            INSERT INTO users (email, password_hash, name, role, company_id, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (email, password_hash, name, role, company_id, now, now),
-        )
+        try:
+            cursor = self.connection.execute(
+                """
+                INSERT INTO users (email, password_hash, name, role, company_id, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (email, password_hash, name, role, company_id, now, now),
+            )
+        except sqlite3.IntegrityError as exc:
+            if "users.email" not in str(exc):
+                raise
+            # The race-safe twin of the check above: the nocase index is the
+            # authority when two writes for one address arrive together.
+            raise ValueError(f"user {email!r} already exists") from None
         self.connection.commit()
         return self.get_user(cursor.lastrowid)
 
     def get_user_by_email(self, email: str) -> dict | None:
         row = self.connection.execute(
-            "SELECT * FROM users WHERE email = ?", (email,)
+            "SELECT * FROM users WHERE email = ? COLLATE NOCASE",
+            (canonical_email(email),),
         ).fetchone()
         return dict(row) if row is not None else None
 
@@ -375,6 +433,7 @@ class AuthStore:
         separately, so creation cannot hand a redeemable token to a tenant admin
         who might use it to probe addresses.
         """
+        email = canonical_email(email)
         now = now_iso()
         self.connection.execute(
             """
@@ -483,7 +542,7 @@ class AuthStore:
                     VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        invitation["email"],
+                        canonical_email(invitation["email"]),
                         hash_password(password),
                         invitation["name"],
                         invitation["role"],
@@ -599,7 +658,14 @@ class AuthStore:
 
     # -- authentication ----------------------------------------------------
 
-    def authenticate(self, email: str, password: str) -> dict | None:
+    def authenticate(
+        self,
+        email: str,
+        password: str,
+        *,
+        ip: str = "",
+        user_agent: str = "",
+    ) -> dict | None:
         user = self.get_user_by_email(email)
         if user is None:
             # Spend the same PBKDF2 work as a real account so response timing
@@ -613,5 +679,7 @@ class AuthStore:
         # tells a caller that the address exists but is disabled.
         if user.get("deactivated_at"):
             return None
-        session = self.create_session(user_id=user["id"])
+        session = self.create_session(
+            user_id=user["id"], ip=ip, user_agent=user_agent
+        )
         return {"user": dict(user), "token": session["token"], "expires_at": session["expires_at"]}

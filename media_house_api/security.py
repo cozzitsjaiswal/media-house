@@ -84,6 +84,16 @@ def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def canonical_email(email: str) -> str:
+    """Return the stored and compared form of an email address.
+
+    Addresses are compared case-insensitively with surrounding whitespace
+    ignored. Every write goes through this function, so a differently-cased
+    spelling cannot create a second account for the same person.
+    """
+    return email.strip().lower()
+
+
 def new_salt() -> str:
     return base64.urlsafe_b64encode(secrets.token_bytes(_SALT_BYTES)).decode("ascii")
 

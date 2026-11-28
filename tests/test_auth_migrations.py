@@ -150,5 +150,75 @@ class InvitationMigrationTest(unittest.TestCase):
         reopened.close()
 
 
+class EmailIdentityMigrationTest(unittest.TestCase):
+    """Opening an older auth file canonicalizes addresses and locks the form in."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = str(Path(self.tmp.name) / "auth.sqlite3")
+
+    def _insert_legacy_user(self, store, email, *, commit=True):
+        now = now_iso()
+        store.connection.execute(
+            """
+            INSERT INTO users (email, password_hash, name, role, company_id, created_at, updated_at)
+            VALUES (?, ?, 'Legacy', 'viewer', 1, ?, ?)
+            """,
+            (email, hash_password("pw"), now, now),
+        )
+        if commit:
+            store.connection.commit()
+
+    def test_existing_addresses_are_canonicalized_on_open(self):
+        store = AuthStore(self.path)
+        # Simulate a file from before the nocase index existed.
+        store.connection.execute("DROP INDEX idx_users_email_nocase")
+        self._insert_legacy_user(store, "Legacy.Mixed@Local")
+        store.close()
+
+        migrated = AuthStore(self.path)
+        row = migrated.connection.execute(
+            "SELECT email FROM users WHERE id = 1"
+        ).fetchone()
+        self.assertEqual(row["email"], "legacy.mixed@local")
+
+        indexes = {
+            r["name"]
+            for r in migrated.connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'"
+            ).fetchall()
+        }
+        self.assertIn("idx_users_email_nocase", indexes)
+
+        # Lookups ignore case and whitespace, and a second spelling is refused
+        # even when written around the store helper.
+        self.assertIsNotNone(migrated.get_user_by_email("  LEGACY.MIXED@LOCAL  "))
+        with self.assertRaises(ValueError):
+            migrated.create_user(
+                email="LEGACY.mixed@local", password="pw", name="Dup"
+            )
+        with self.assertRaises(sqlite3.IntegrityError):
+            self._insert_legacy_user(migrated, "LEGACY.MIXED@LOCAL")
+        migrated.close()
+
+    def test_conflicting_casings_abort_the_migration_without_changes(self):
+        store = AuthStore(self.path)
+        store.connection.execute("DROP INDEX idx_users_email_nocase")
+        self._insert_legacy_user(store, "Legacy.Mixed@Local")
+        self._insert_legacy_user(store, "legacy.mixed@local")
+        store.close()
+
+        with self.assertRaises(ValueError) as raised:
+            AuthStore(self.path)
+        self.assertIn("legacy.mixed@local", str(raised.exception))
+
+        # Nothing was rewritten: the operator resolves the duplicate first.
+        connection = sqlite3.connect(self.path)
+        emails = sorted(row[0] for row in connection.execute("SELECT email FROM users"))
+        connection.close()
+        self.assertEqual(emails, ["Legacy.Mixed@Local", "legacy.mixed@local"])
+
+
 if __name__ == "__main__":
     unittest.main()
