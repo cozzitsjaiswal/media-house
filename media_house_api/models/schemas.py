@@ -129,6 +129,17 @@ class RegisterRequest(BaseModel):
     company_id: int | None = None
 
 
+class InvitationRequest(BaseModel):
+    email: str
+    name: str
+    role: str = "viewer"
+    company_id: int | None = None
+
+
+class InvitationAcceptRequest(BaseModel):
+    password: str
+
+
 # --------------------------------------------------------------------------- #
 # Response models
 # --------------------------------------------------------------------------- #

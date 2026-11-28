@@ -2218,6 +2218,167 @@ class APIHighLevelTest(unittest.TestCase):
         # Listing is admin-only; a company-scoped operator is refused.
         self.assertEqual(self.client.get("/api/auth/users", headers=alice).status_code, 403)
 
+    def _scoped_admin(self, headers, company_id=1, email="admin1@local"):
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/register",
+                json={"email": email, "password": "pw", "name": email, "role": "admin", "company_id": company_id},
+                headers=headers,
+            ).status_code,
+            201,
+        )
+        r = self.client.post("/api/auth/login", json={"email": email, "password": "pw"})
+        self.assertEqual(r.status_code, 200, r.text)
+        return {"Authorization": f"Bearer {r.json()['token']}"}
+
+    def test_invitation_flow_creates_a_scoped_account(self):
+        headers, _alice = self._two_tenant_fixture()
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/register",
+                json={"email": "beta@local", "password": "pw", "name": "Beta", "role": "viewer", "company_id": 2},
+                headers=headers,
+            ).status_code,
+            201,
+        )
+        scoped_admin = self._scoped_admin(headers)
+
+        def invite(email, role="operator"):
+            return self.client.post(
+                "/api/auth/invitations",
+                json={"email": email, "name": email, "role": role, "company_id": 1},
+                headers=scoped_admin,
+            )
+
+        created = invite("hire@local")
+        self.assertEqual(created.status_code, 202, created.text)
+        self.assertEqual(created.json(), {"status": "invited"})
+        self.assertEqual(created.headers["X-Audit-Recorded"], "true")
+        # A foreign tenant's existing address and a missing address give the same
+        # answer: creation performs no user lookup.
+        self.assertEqual(invite("beta@local").content, created.content)
+        self.assertEqual(invite("ghost@local").content, created.content)
+
+        listed = self.client.get("/api/auth/invitations", headers=scoped_admin)
+        self.assertEqual(listed.status_code, 200, listed.text)
+        rows = listed.json()
+        self.assertEqual({row["email"] for row in rows}, {"hire@local", "beta@local", "ghost@local"})
+        for row in rows:
+            self.assertEqual(row["status"], "pending")
+            self.assertNotIn("token", row)
+            self.assertNotIn("token_hash", row)
+        hire = next(row for row in rows if row["email"] == "hire@local")
+
+        # A scoped admin can neither mint nor read a link.
+        self.assertEqual(
+            self.client.post(f"/api/auth/invitations/{hire['id']}/link", headers=scoped_admin).status_code,
+            403,
+        )
+        link = self.client.post(f"/api/auth/invitations/{hire['id']}/link", headers=headers)
+        self.assertEqual(link.status_code, 200, link.text)
+        self.assertEqual(link.headers["X-Audit-Recorded"], "true")
+        token = link.json()["token"]
+
+        accepted = self.client.post(
+            f"/api/auth/invitations/{token}/accept", json={"password": "new-pass"}
+        )
+        self.assertEqual(accepted.status_code, 201, accepted.text)
+        user = accepted.json()["user"]
+        self.assertEqual((user["email"], user["role"]), ("hire@local", "operator"))
+        self.assertEqual(self.client.post("/api/auth/login", json={"email": "hire@local", "password": "new-pass"}).status_code, 200)
+
+        # The token is single use, and the scoped roster now includes the hire.
+        replay = self.client.post(f"/api/auth/invitations/{token}/accept", json={"password": "again"})
+        self.assertEqual(replay.status_code, 400)
+        self.assertEqual(replay.json()["detail"]["code"], "invalid_invitation")
+        emails = {u["email"] for u in self.client.get("/api/auth/users", headers=scoped_admin).json()}
+        self.assertEqual(emails, {"admin1@local", "alice@local", "hire@local"})
+
+        events = self.client.get("/api/audit-events?action=invitation_created", headers=headers).json()
+        self.assertEqual(len(events), 3, events)
+
+    def test_invitation_scope_and_role_restrictions(self):
+        headers, alice = self._two_tenant_fixture()
+        scoped_admin = self._scoped_admin(headers)
+
+        def invite(body, caller=scoped_admin):
+            return self.client.post("/api/auth/invitations", json=body, headers=caller)
+
+        base = {"email": "x@local", "name": "X", "role": "viewer"}
+        self.assertEqual(invite({**base, "company_id": 2}).status_code, 403)
+        self.assertEqual(invite({**base, "role": "admin", "company_id": 1}).status_code, 400)
+        self.assertEqual(invite(base, headers).status_code, 400)  # company_id required
+        self.assertEqual(invite({**base, "company_id": 999}, headers).status_code, 400)
+        self.assertEqual(invite(base, alice).status_code, 403)
+        self.assertEqual(self.client.get("/api/auth/invitations", headers=alice).status_code, 403)
+
+        # A scoped admin sees only its company's invitations.
+        self.assertEqual(invite({**base, "email": "alpha@local", "company_id": 1}).status_code, 202)
+        self.assertEqual(
+            invite({**base, "email": "other@local", "company_id": 2}, headers).status_code, 202
+        )
+        scoped_rows = self.client.get("/api/auth/invitations", headers=scoped_admin).json()
+        self.assertEqual({row["email"] for row in scoped_rows}, {"alpha@local"})
+        all_rows = self.client.get("/api/auth/invitations", headers=headers).json()
+        self.assertEqual({row["email"] for row in all_rows}, {"alpha@local", "other@local"})
+
+    def test_invitation_accept_rejects_existing_and_expired(self):
+        headers, _alice = self._two_tenant_fixture()
+
+        def invite_and_link(email, company_id=1):
+            created = self.client.post(
+                "/api/auth/invitations",
+                json={"email": email, "name": email, "role": "viewer", "company_id": company_id},
+                headers=headers,
+            )
+            self.assertEqual(created.status_code, 202, created.text)
+            invitation_id = next(
+                row["id"]
+                for row in self.client.get("/api/auth/invitations", headers=headers).json()
+                if row["email"] == email
+            )
+            link = self.client.post(f"/api/auth/invitations/{invitation_id}/link", headers=headers)
+            self.assertEqual(link.status_code, 200, link.text)
+            return link.json()["token"]
+
+        # An existing address is not duplicated and its password is untouched.
+        token = invite_and_link("alice@local")
+        rejected = self.client.post(f"/api/auth/invitations/{token}/accept", json={"password": "hijack"})
+        self.assertEqual(rejected.status_code, 400)
+        self.assertEqual(rejected.json()["detail"]["code"], "invalid_invitation")
+        self.assertEqual(
+            self.client.post("/api/auth/login", json={"email": "alice@local", "password": "pw"}).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post("/api/auth/login", json={"email": "alice@local", "password": "hijack"}).status_code,
+            401,
+        )
+
+        # Expired invitations fail exactly like invalid ones.
+        expired_token = invite_and_link("late@local")
+        self.client.app.state.auth.connection.execute(
+            "UPDATE invitations SET expires_at = ? WHERE email = ?",
+            ("2000-01-01T00:00:00Z", "late@local"),
+        )
+        self.client.app.state.auth.connection.commit()
+        expired = self.client.post(
+            f"/api/auth/invitations/{expired_token}/accept", json={"password": "pw"}
+        )
+        self.assertEqual(expired.status_code, 400)
+        self.assertEqual(expired.content, rejected.content)
+        self.assertEqual(
+            self.client.post("/api/auth/login", json={"email": "late@local", "password": "pw"}).status_code,
+            401,
+        )
+        # Unknown tokens get the same body.
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/invitations/not-a-real-token/accept", json={"password": "pw"}
+            ).content,
+            rejected.content,
+        )
+
     def test_tenant_scoped_support_tickets(self):
         headers, alice = self._two_tenant_fixture()
         ticket = {"subject": "help", "body": "world", "priority": "low", "channel": "email"}

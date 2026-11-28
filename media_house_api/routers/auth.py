@@ -29,7 +29,12 @@ from ..exceptions import (
     unauthorized,
 )
 from ..logging import logger
-from ..models.schemas import LoginRequest, RegisterRequest
+from ..models.schemas import (
+    InvitationAcceptRequest,
+    InvitationRequest,
+    LoginRequest,
+    RegisterRequest,
+)
 from ..net import IPNetwork, resolve_client_ip
 from ..security import hash_password, now_iso
 from ..throttle import LoginThrottle
@@ -82,6 +87,28 @@ def _user_payload(user: dict) -> dict:
         "name": user["name"],
         "role": user["role"],
         "created_at": user["created_at"],
+    }
+
+
+def _invitation_payload(invitation: dict, now: str) -> dict:
+    """Public view of an invitation. Never includes the token digest."""
+    if invitation["accepted_at"]:
+        status = "accepted"
+    elif invitation["revoked_at"]:
+        status = "revoked"
+    elif invitation["expires_at"] <= now:
+        status = "expired"
+    else:
+        status = "pending"
+    return {
+        "id": invitation["id"],
+        "email": invitation["email"],
+        "name": invitation["name"],
+        "role": invitation["role"],
+        "company_id": invitation["company_id"],
+        "created_at": invitation["created_at"],
+        "expires_at": invitation["expires_at"],
+        "status": status,
     }
 
 
@@ -215,6 +242,135 @@ def list_users(
 ) -> list[dict]:
     """Admin-only. A scoped admin sees only its own company's accounts."""
     return [_user_payload(user) for user in auth.list_users(company_scope(current))]
+
+
+@router.post("/auth/invitations", status_code=202)
+def create_invitation(
+    payload: InvitationRequest,
+    response: Response,
+    current: dict = Depends(admin_only()),
+    auth: AuthStore = Depends(get_auth),
+    store: MediaHouseStore = Depends(get_store),
+) -> dict:
+    """Create a pending invitation; the response never confirms account state.
+
+    No user lookup happens here, so an admin cannot use the response to learn
+    whether an address is already registered. The invitation token is not
+    returned to the creator: an install-wide administrator mints a delivery
+    link with ``POST /auth/invitations/{id}/link`` and hands it over manually.
+    """
+    if payload.role not in ("operator", "viewer"):
+        raise bad_request("invalid_role", "invitations may only grant operator or viewer")
+    scope = company_scope(current)
+    if scope is not None and payload.company_id is not None and payload.company_id != scope:
+        raise forbidden("cross_tenant_scope", "you may only invite users to your own company")
+    company_id = scope if scope is not None else payload.company_id
+    if company_id is None:
+        raise bad_request(
+            "company_id_required",
+            "company_id is required for an install-wide administrator",
+        )
+    try:
+        store.get_company(company_id)
+    except NotFoundError:
+        raise bad_request("unknown_company", "company_id does not exist") from None
+
+    invitation = auth.create_invitation(
+        email=payload.email,
+        name=payload.name,
+        role=payload.role,
+        company_id=company_id,
+        created_by=current["id"],
+    )
+    recorded = _write_audit(
+        store,
+        actor=current["email"],
+        action="invitation_created",
+        object_type="invitation",
+        object_id=invitation["id"],
+        metadata={
+            "actor_id": current["id"],
+            "target_email": invitation["email"],
+            "role": invitation["role"],
+            "company_id": invitation["company_id"],
+        },
+    )
+    response.headers[AUDIT_HEADER] = "true" if recorded else "false"
+    return {"status": "invited"}
+
+
+@router.get("/auth/invitations", status_code=200)
+def list_invitations(
+    current: dict = Depends(admin_only()),
+    auth: AuthStore = Depends(get_auth),
+) -> list[dict]:
+    """Admin-only. A scoped admin sees only invitations for its own company."""
+    now = now_iso()
+    rows = auth.list_invitations(company_scope(current))
+    return [_invitation_payload(row, now) for row in rows]
+
+
+@router.post("/auth/invitations/{invitation_id}/link", status_code=200)
+def issue_invitation_link(
+    invitation_id: int,
+    response: Response,
+    current: dict = Depends(admin_only()),
+    auth: AuthStore = Depends(get_auth),
+    store: MediaHouseStore = Depends(get_store),
+) -> dict:
+    """Mint a fresh delivery link for a pending invitation (manual handover).
+
+    Only an install-wide administrator may read a token, and doing so rotates
+    it: a company-scoped admin cannot obtain a link and therefore cannot redeem
+    an invitation to probe whether an address exists.
+    """
+    if company_scope(current) is not None:
+        raise forbidden(
+            "insufficient_role",
+            "only an install-wide administrator may issue invitation links",
+        )
+    result = auth.issue_invitation_link(invitation_id)
+    if result is None:
+        raise not_found("invitation_not_found", "Invitation not found")
+    invitation, token = result
+    recorded = _write_audit(
+        store,
+        actor=current["email"],
+        action="invitation_link_issued",
+        object_type="invitation",
+        object_id=invitation["id"],
+        metadata={
+            "actor_id": current["id"],
+            "target_email": invitation["email"],
+            "company_id": invitation["company_id"],
+        },
+    )
+    response.headers[AUDIT_HEADER] = "true" if recorded else "false"
+    return {"token": token, "expires_at": invitation["expires_at"]}
+
+
+@router.post("/auth/invitations/{token}/accept", status_code=201)
+def accept_invitation(
+    token: str,
+    payload: InvitationAcceptRequest,
+    response: Response,
+    auth: AuthStore = Depends(get_auth),
+    store: MediaHouseStore = Depends(get_store),
+) -> dict:
+    """Redeem an invitation. Role and company come from the invitation row."""
+    user = auth.accept_invitation(token, payload.password)
+    if user is None:
+        raise bad_request("invalid_invitation", "Invitation is invalid or expired")
+    recorded = _write_audit(
+        store,
+        actor=user["email"],
+        action="invitation_accepted",
+        object_type="user",
+        object_id=user["id"],
+        metadata={"company_id": user["company_id"], "role": user["role"]},
+    )
+    response.headers[AUDIT_HEADER] = "true" if recorded else "false"
+    return {"user": _user_payload(user)}
 
 
 @router.delete("/auth/revoke", status_code=204)

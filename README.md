@@ -101,6 +101,19 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
   administrator sees only its own company's accounts, while company-less
   accounts and other tenants' users are never included; only the install-wide
   administrator sees every account.
+- `POST /api/auth/invitations` (admin only) creates a pending invitation for an
+  `operator` or `viewer`; a scoped admin may only invite into its own company.
+  The response is always `202 {"status": "invited"}` with no user lookup and no
+  token, so it never reveals whether the address exists. `GET
+  /api/auth/invitations` lists invitations with the same company scoping.
+- Manual delivery: `POST /api/auth/invitations/{id}/link` (install-wide
+  administrator only) mints a fresh 7-day token and invalidates any previous
+  one. A scoped admin cannot read a link, so it cannot redeem an invitation to
+  probe an address.
+- `POST /api/auth/invitations/{token}/accept` (public) sets the password and
+  creates the account with the role and company stored on the invitation. The
+  token is single-use; invalid, used, expired and already-registered addresses
+  all return the same `400 invalid_invitation`.
 - `POST /api/auth/reset-password` (admin only) changes a password, revokes the
   target's sessions, and answers `404` for targets outside the caller's company
   using the same body as an unknown address, so an administrator cannot probe

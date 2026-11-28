@@ -200,6 +200,22 @@ administrator gets only its own company's accounts (no company-less accounts,
 no other tenant), while an unscoped administrator sees all. Out-of-company
 reset targets return `404` with the same body as an unknown address.
 
+**Invitations (phase 1, manual delivery).** A scoped admin creates an invitation
+with `POST /auth/invitations` (`operator`/`viewer`, own company only) and always
+receives `202 {"status": "invited"}`; creation performs no user lookup and never
+returns a token, so it cannot be used to probe addresses. `GET
+/auth/invitations` is scoped the same way as `GET /auth/users`. To deliver the
+link manually, an install-wide administrator calls `POST
+/auth/invitations/{id}/link`, which rotates the token (7-day expiry) and returns
+it once; a scoped admin is refused, so it cannot redeem its own invitation and
+observe whether an account was created. `POST /auth/invitations/{token}/accept`
+is public, takes only a password, and creates the account with the role and
+company stored on the invitation row; the token is single use and every failure
+(invalid, used, expired, address already registered) returns the same `400
+invalid_invitation`. Tokens are stored as SHA-256 digests in the new
+`invitations` table; rows are audited as `invitation_created`,
+`invitation_link_issued` and `invitation_accepted`. No email is sent yet.
+
 ---
 
 ## 9. Explicit non-actions in this phase

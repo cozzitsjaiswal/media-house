@@ -19,6 +19,7 @@ _ALGORITHM = "HS256"
 _ITERATIONS = 260_000
 _SALT_BYTES = 16
 _TOKEN_TTL_DAYS = 7
+INVITATION_TTL_DAYS = 7
 _ROLE_ADMIN = "admin"
 _ROLE_OPERATOR = "operator"
 _ROLE_VIEWER = "viewer"
@@ -59,6 +60,11 @@ def new_token() -> str:
     return secrets.token_urlsafe(48)
 
 
+def hash_token(token: str) -> str:
+    """Stable digest used to store single-use links without the raw token."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
 def new_salt() -> str:
     return base64.urlsafe_b64encode(secrets.token_bytes(_SALT_BYTES)).decode("ascii")
 
@@ -67,8 +73,8 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def expires_at(now: str | None = None) -> str:
-    return (datetime.now(timezone.utc) + timedelta(days=_TOKEN_TTL_DAYS)).isoformat(
+def expires_at(now: str | None = None, days: int = _TOKEN_TTL_DAYS) -> str:
+    return (datetime.now(timezone.utc) + timedelta(days=days)).isoformat(
         timespec="seconds"
     ).replace("+00:00", "Z")
 

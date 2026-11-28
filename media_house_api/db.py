@@ -15,8 +15,10 @@ from typing import Any
 from .config import Settings
 from .security import (
     DUMMY_PASSWORD_HASH,
+    INVITATION_TTL_DAYS,
     expires_at,
     hash_password,
+    hash_token,
     new_token,
     now_iso,
     verify_password,
@@ -47,7 +49,27 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
 CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token);
+
+CREATE TABLE IF NOT EXISTS invitations (
+    id INTEGER PRIMARY KEY,
+    token_hash TEXT UNIQUE,
+    email TEXT NOT NULL,
+    name TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('operator', 'viewer')),
+    company_id INTEGER NOT NULL,
+    created_by INTEGER,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    accepted_at TEXT,
+    accepted_user_id INTEGER,
+    revoked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_invitations_company ON invitations(company_id);
 """
+
+
+class _InvitationConsumed(Exception):
+    """Another request accepted or revoked the invitation first."""
 
 
 class AuthStore:
@@ -169,6 +191,122 @@ class AuthStore:
         cursor = self.connection.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
         self.connection.commit()
         return cursor.rowcount
+
+    # -- invitation helpers ------------------------------------------------
+
+    def create_invitation(
+        self,
+        *,
+        email: str,
+        name: str,
+        role: str,
+        company_id: int,
+        created_by: int | None,
+        days: int = INVITATION_TTL_DAYS,
+    ) -> dict:
+        """Store a pending invitation with no usable token yet.
+
+        A delivery link is minted separately, so creation cannot hand a
+        redeemable token to a tenant admin who might use it to probe addresses.
+        """
+        now = now_iso()
+        cursor = self.connection.execute(
+            """
+            INSERT INTO invitations
+                (email, name, role, company_id, created_by, created_at, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (email, name, role, company_id, created_by, now, expires_at(now, days)),
+        )
+        self.connection.commit()
+        return self.get_invitation(cursor.lastrowid)
+
+    def get_invitation(self, invitation_id: int) -> dict | None:
+        row = self.connection.execute(
+            "SELECT * FROM invitations WHERE id = ?", (invitation_id,)
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def get_invitation_by_token(self, token: str) -> dict | None:
+        row = self.connection.execute(
+            "SELECT * FROM invitations WHERE token_hash = ?", (hash_token(token),)
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_invitations(self, company_id: int | None = None) -> list[dict]:
+        query = "SELECT * FROM invitations"
+        params: tuple[int, ...] = ()
+        if company_id is not None:
+            query += " WHERE company_id = ?"
+            params = (company_id,)
+        rows = self.connection.execute(query + " ORDER BY id DESC", params).fetchall()
+        return [dict(row) for row in rows]
+
+    def issue_invitation_link(
+        self, invitation_id: int, *, days: int = INVITATION_TTL_DAYS
+    ) -> tuple[dict, str] | None:
+        """Rotate the token and extend expiry; returns the raw token once."""
+        invitation = self.get_invitation(invitation_id)
+        if invitation is None or invitation["accepted_at"] or invitation["revoked_at"]:
+            return None
+        token = new_token()
+        cursor = self.connection.execute(
+            """
+            UPDATE invitations
+               SET token_hash = ?, expires_at = ?
+             WHERE id = ? AND accepted_at IS NULL AND revoked_at IS NULL
+            """,
+            (hash_token(token), expires_at(days=days), invitation_id),
+        )
+        self.connection.commit()
+        if cursor.rowcount != 1:  # accepted or revoked concurrently
+            return None
+        return self.get_invitation(invitation_id), token
+
+    def accept_invitation(self, token: str, password: str) -> dict | None:
+        """Create the invited account; any invalid/used/expired/duplicate
+        invitation returns ``None`` so callers cannot distinguish the reason."""
+        invitation = self.get_invitation_by_token(token)
+        now = now_iso()
+        if (
+            invitation is None
+            or invitation["accepted_at"]
+            or invitation["revoked_at"]
+            or invitation["expires_at"] <= now
+        ):
+            return None
+        try:
+            with self.connection:
+                cursor = self.connection.execute(
+                    """
+                    INSERT INTO users
+                        (email, password_hash, name, role, company_id, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        invitation["email"],
+                        hash_password(password),
+                        invitation["name"],
+                        invitation["role"],
+                        invitation["company_id"],
+                        now,
+                        now,
+                    ),
+                )
+                user_id = cursor.lastrowid
+                updated = self.connection.execute(
+                    """
+                    UPDATE invitations
+                       SET accepted_at = ?, accepted_user_id = ?
+                     WHERE id = ? AND accepted_at IS NULL AND revoked_at IS NULL
+                    """,
+                    (now, user_id, invitation["id"]),
+                )
+                if updated.rowcount != 1:
+                    raise _InvitationConsumed()
+        except (sqlite3.IntegrityError, _InvitationConsumed):
+            return None
+        return self.get_user(user_id)
 
     # -- authentication ----------------------------------------------------
 
