@@ -3235,8 +3235,9 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(event["actor"], "own-sessions@local")
         self.assertEqual(event["object_type"], "session")
         self.assertEqual(event["object_id"], second_id)
-        self.assertEqual(event["metadata"]["actor_id"], user_id)
-        self.assertEqual(event["metadata"]["target_user_id"], user_id)
+        self.assertEqual(
+            event["metadata"], {"actor_id": user_id, "company_id": None}
+        )
 
     def test_session_tokens_are_hashed_at_rest(self):
         login = self.client.post(

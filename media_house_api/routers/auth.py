@@ -712,11 +712,11 @@ def revoke_my_session(
         action="session_revoked_self",
         object_type="session",
         object_id=session["id"],
+        # Target and actor are the same account here, so the row does not
+        # repeat the id and address a third time.
         metadata={
             "actor_id": current["id"],
-            "target_user_id": session["user_id"],
-            "target_email": session["user_email"],
-            "company_id": session["company_id"],
+            "company_id": current["company_id"],
         },
     )
     response.headers[AUDIT_HEADER] = "true" if recorded else "false"

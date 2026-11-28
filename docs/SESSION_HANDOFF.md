@@ -451,3 +451,70 @@ Not verified: no live server, HTTP client, browser or concurrency test. All
 evidence is the in-process `TestClient` suite. Downgrading a binary after the
 index rebuild is not tested; an older build's `ON CONFLICT` target would not
 match the `NOCASE` index.
+
+## 12. P10D addendum — self-service sessions (commit `4f2d921`)
+
+Covered commit: `4f2d921` (self-service session listing and revocation), plus
+the review cleanup committed with this section. Branch
+`fix/p8-workflow-increment`; nothing is pushed. This section covers the work
+after §11.
+
+**Endpoints.** A signed-in user previously had one lever over its own sessions:
+`DELETE /auth/revoke`, which drops every one of them at once. Two account-scoped
+endpoints now sit beside the administrator routes, which are unchanged:
+
+- `GET /auth/sessions/me` (any authenticated caller) returns the caller's own
+  live sessions — `id`, `user_id`, `user_email`, `company_id`, `created_at`,
+  `expires_at`, `ip`, `user_agent` — ordered by id, with `expires_at > now`
+  filtered in SQL. It is the same explicit column list as the admin listing, so
+  `sessions.token` (the bearer-token digest) is never read into a response, and
+  the caller's current session is one of the returned rows.
+- `POST /auth/sessions/me/{session_id}/revoke` (any authenticated caller)
+  deletes one of the caller's own sessions and answers `204`. It writes
+  `session_revoked_self` best-effort after the delete commits and reports the
+  outcome with `X-Audit-Recorded`; the administrator routes keep writing
+  `session_revoked` and `sessions_revoked`.
+
+**Ownership.** Both paths reuse `AuthStore.list_sessions()` and
+`AuthStore.revoke_session()` with a keyword-only `user_id` argument appended in
+SQL (`AND s.user_id = ?`) beside the existing company filter, so another
+account's row never leaves the database. Another account's session id — and a
+missing one — answers `404 session_not_found` byte-identically, and the foreign
+session keeps working. The test proves this by sending a viewer's token at an
+administrator's session id. No company predicate is needed on the self-service
+path: `user_id` is unique, so it cannot widen the result. Because `user_id` is
+keyword-only, the admin call sites that pass a positional company scope were
+untouched.
+
+**Audit.** `session_revoked_self` goes through the same best-effort
+`_write_audit` helper as the other auth events, so a CRM-database failure is
+logged and reported as `X-Audit-Recorded: false` without turning a completed
+revocation into an error. The review removed `target_user_id` and
+`target_email` from this event: actor and target are the same account, so the
+row carries `actor_id` and `company_id` only, matching the self-service
+`logout_succeeded` event from the sign-in auditing work. No row contains a
+token or digest.
+
+**Tests.** `test_self_service_sessions_list_and_revoke_own_only` in
+`tests/test_api.py` registers a viewer, signs in twice and asserts: `401`
+without a token; the listing contains exactly that account's two sessions, with
+no `token` field; another account's session id returns `404 session_not_found`
+and leaves the administrator's token working; revoking one of the two answers
+`204` with `X-Audit-Recorded: true`, kills that token (`401` on `/auth/me`),
+leaves the other usable and drops the row from the listing; and the
+`session_revoked_self` row has the session as its object and exactly
+`{actor_id, company_id}` in `metadata`.
+
+**Verification (actual output).**
+
+| Command | Exit | Result |
+|---|---|---|
+| `.venv/bin/python -m pytest tests/test_api.py -q -k "self_service_sessions or session_listing or session_revocation or bulk_session"` | 0 | 5 passed |
+| `.venv/bin/python -m pytest tests -q` | 0 | 196 passed, 51 skipped, 1 warning, 78 subtests passed |
+
+Not verified: no live server, external HTTP client, browser or concurrency
+test; all evidence is the in-process `TestClient` suite. Revoking the caller's
+*current* session is allowed by design but is not exercised end to end — the
+test revokes the other session. The two-tenant fixture does not add a
+self-service case for a company-scoped administrator; the path is scoped by
+`user_id`, not by role.
