@@ -144,6 +144,10 @@ class PasswordResetAcceptRequest(BaseModel):
     password: str
 
 
+class RoleUpdateRequest(BaseModel):
+    role: str
+
+
 # --------------------------------------------------------------------------- #
 # Response models
 # --------------------------------------------------------------------------- #

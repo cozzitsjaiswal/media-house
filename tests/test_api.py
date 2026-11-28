@@ -379,6 +379,112 @@ class APIHighLevelTest(unittest.TestCase):
             204,
         )
 
+    def test_register_rejects_whitespace_only_password(self):
+        admin = self.admin_headers()
+        for password in (" " * 8, "\t\r\n" * 3):
+            with self.subTest(password=repr(password)):
+                rejected = self.client.post(
+                    "/api/auth/register",
+                    json={"email": "blank@local", "password": password, "name": "Blank", "role": "viewer"},
+                    headers=admin,
+                )
+                self.assertEqual(rejected.status_code, 400, rejected.text)
+                self.assertEqual(rejected.json()["detail"]["code"], "invalid_password")
+                self.assertIn("non-whitespace", rejected.json()["detail"]["message"])
+        self.assertIsNone(self.client.app.state.auth.get_user_by_email("blank@local"))
+
+        # Whitespace around real characters is still a valid password.
+        accepted = self.client.post(
+            "/api/auth/register",
+            json={"email": "blank@local", "password": "  padded-pass-1  ", "name": "Blank", "role": "viewer"},
+            headers=admin,
+        )
+        self.assertEqual(accepted.status_code, 201, accepted.text)
+
+    def test_invitation_accept_rejects_whitespace_only_password(self):
+        headers, _alice = self._two_tenant_fixture()
+        scoped_admin = self._scoped_admin(headers)
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/invitations",
+                json={"email": "blank@local", "name": "Blank", "role": "viewer", "company_id": 1},
+                headers=scoped_admin,
+            ).status_code,
+            202,
+        )
+        invitation_id = next(
+            row["id"]
+            for row in self.client.get("/api/auth/invitations", headers=scoped_admin).json()
+            if row["email"] == "blank@local"
+        )
+        token = self.client.post(
+            f"/api/auth/invitations/{invitation_id}/link", headers=headers
+        ).json()["token"]
+
+        rejected = self.client.post(
+            f"/api/auth/invitations/{token}/accept", json={"password": " " * 8}
+        )
+        self.assertEqual(rejected.status_code, 400, rejected.text)
+        self.assertEqual(rejected.json()["detail"]["code"], "invalid_password")
+        self.assertIn("non-whitespace", rejected.json()["detail"]["message"])
+        self.assertIsNone(self.client.app.state.auth.get_user_by_email("blank@local"))
+
+        # A rejected attempt leaves the single-use link redeemable.
+        accepted = self.client.post(
+            f"/api/auth/invitations/{token}/accept", json={"password": "correct-horse"}
+        )
+        self.assertEqual(accepted.status_code, 201, accepted.text)
+
+    def test_password_reset_accept_rejects_whitespace_only_password(self):
+        headers, _alice = self._two_tenant_fixture()
+        user = self._register_user(headers, "blank@local", company_id=1, password="old-password-1")
+        reset_id = self.client.post(
+            f"/api/auth/users/{user['id']}/password-reset", headers=headers
+        ).json()["reset_id"]
+        token = self.client.post(
+            f"/api/auth/password-resets/{reset_id}/link", headers=headers
+        ).json()["token"]
+
+        rejected = self.client.post(
+            f"/api/auth/password-resets/{token}/accept", json={"password": "\t" * 8}
+        )
+        self.assertEqual(rejected.status_code, 400, rejected.text)
+        self.assertEqual(rejected.json()["detail"]["code"], "invalid_password")
+        self.assertIn("non-whitespace", rejected.json()["detail"]["message"])
+
+        # The old password still works and the link remains redeemable.
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login", json={"email": "blank@local", "password": "old-password-1"}
+            ).status_code,
+            200,
+        )
+        accepted = self.client.post(
+            f"/api/auth/password-resets/{token}/accept", json={"password": "correct-horse"}
+        )
+        self.assertEqual(accepted.status_code, 200, accepted.text)
+
+    def test_direct_admin_reset_rejects_whitespace_only_password(self):
+        admin = self.admin_headers()
+        self._register_user(admin, "blank@local", company_id=None, password="old-password-1")
+
+        rejected = self.client.post(
+            "/api/auth/reset-password",
+            json={"email": "blank@local", "password": " " * 12},
+            headers=admin,
+        )
+        self.assertEqual(rejected.status_code, 400, rejected.text)
+        self.assertEqual(rejected.json()["detail"]["code"], "invalid_password")
+        self.assertIn("non-whitespace", rejected.json()["detail"]["message"])
+
+        # No session was revoked and the old credential is untouched.
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login", json={"email": "blank@local", "password": "old-password-1"}
+            ).status_code,
+            200,
+        )
+
     def test_sign_in_does_not_enforce_the_password_policy(self):
         # Accounts created before the policy keep their short password and can
         # still sign in; only setting a password is now policed.
@@ -1721,6 +1827,16 @@ class APIHighLevelTest(unittest.TestCase):
 
     # -- tenant isolation on the CRM read endpoints ------------------------- #
 
+    def _register_user(
+        self, headers, email, *, role="viewer", company_id=1, password="correct-horse"
+    ):
+        body = {"email": email, "password": password, "name": email, "role": role}
+        if company_id is not None:
+            body["company_id"] = company_id
+        response = self.client.post("/api/auth/register", json=body, headers=headers)
+        self.assertEqual(response.status_code, 201, response.text)
+        return response.json()["user"]
+
     def _two_tenant_fixture(self):
         """Create two companies with one prospect each and a scoped operator."""
         headers = self.admin_headers()
@@ -2369,7 +2485,7 @@ class APIHighLevelTest(unittest.TestCase):
         # Only the caller's company: no company-less accounts, no other tenant.
         self.assertEqual({u["email"] for u in users}, {"admin1@local", "alice@local"})
         for user in users:
-            self.assertEqual(set(user), {"id", "email", "name", "role", "created_at"})
+            self.assertEqual(set(user), {"id", "email", "name", "role", "active", "created_at"})
 
         # The install-wide administrator still sees every account.
         all_users = self.client.get("/api/auth/users", headers=headers)
@@ -2380,6 +2496,192 @@ class APIHighLevelTest(unittest.TestCase):
         )
         # Listing is admin-only; a company-scoped operator is refused.
         self.assertEqual(self.client.get("/api/auth/users", headers=alice).status_code, 403)
+
+    def test_admin_deactivates_and_reactivates_an_account(self):
+        headers, _alice = self._two_tenant_fixture()
+        user = self._register_user(headers, "mothballed@local", company_id=1)
+        self.assertTrue(user["active"])
+
+        login = self.client.post(
+            "/api/auth/login", json={"email": "mothballed@local", "password": "correct-horse"}
+        )
+        self.assertEqual(login.status_code, 200, login.text)
+        stale = {"Authorization": f"Bearer {login.json()['token']}"}
+
+        off = self.client.post(f"/api/auth/users/{user['id']}/deactivate", headers=headers)
+        self.assertEqual(off.status_code, 200, off.text)
+        self.assertFalse(off.json()["active"])
+        self.assertEqual(off.headers["X-Audit-Recorded"], "true")
+
+        # Live sessions die with the account, and sign-in answers exactly like
+        # a wrong password so the response cannot confirm the address exists.
+        self.assertEqual(self.client.get("/api/auth/me", headers=stale).status_code, 401)
+        refused = self.client.post(
+            "/api/auth/login", json={"email": "mothballed@local", "password": "correct-horse"}
+        )
+        self.assertEqual(refused.status_code, 401)
+        self.assertEqual(refused.json()["detail"]["code"], "invalid_credentials")
+
+        listed = {
+            row["email"]: row
+            for row in self.client.get("/api/auth/users", headers=headers).json()
+        }
+        self.assertFalse(listed["mothballed@local"]["active"])
+
+        events = self.client.get(
+            "/api/audit-events?action=user_deactivated", headers=headers
+        ).json()
+        self.assertEqual(len(events), 1, events)
+        self.assertEqual(events[0]["actor"], ADMIN_EMAIL)
+        self.assertEqual(events[0]["object_id"], user["id"])
+        self.assertEqual(events[0]["metadata"]["target_email"], "mothballed@local")
+        self.assertEqual(events[0]["metadata"]["company_id"], 1)
+
+        on = self.client.post(f"/api/auth/users/{user['id']}/reactivate", headers=headers)
+        self.assertEqual(on.status_code, 200, on.text)
+        self.assertTrue(on.json()["active"])
+        self.assertEqual(on.headers["X-Audit-Recorded"], "true")
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login", json={"email": "mothballed@local", "password": "correct-horse"}
+            ).status_code,
+            200,
+        )
+        events = self.client.get(
+            "/api/audit-events?action=user_reactivated", headers=headers
+        ).json()
+        self.assertEqual([event["object_id"] for event in events], [user["id"]])
+
+    def test_scoped_admin_manages_only_its_own_tenant(self):
+        headers, _alice = self._two_tenant_fixture()
+        scoped = self._scoped_admin(headers)
+        beta = self._register_user(headers, "beta-managed@local", company_id=2)
+        local = self._register_user(headers, "local-managed@local", company_id=1)
+
+        # Another tenant's account is indistinguishable from a missing id.
+        self.assertEqual(
+            self.client.post(f"/api/auth/users/{beta['id']}/deactivate", headers=scoped).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.post(f"/api/auth/users/{beta['id']}/reactivate", headers=scoped).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.patch(
+                f"/api/auth/users/{beta['id']}/role", json={"role": "operator"}, headers=scoped
+            ).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.post("/api/auth/users/9999/deactivate", headers=scoped).json(),
+            self.client.post(f"/api/auth/users/{beta['id']}/deactivate", headers=scoped).json(),
+        )
+        # The foreign account still signs in.
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login", json={"email": "beta-managed@local", "password": "correct-horse"}
+            ).status_code,
+            200,
+        )
+
+        # Inside its own company the scoped administrator may disable and
+        # re-enable accounts.
+        off = self.client.post(f"/api/auth/users/{local['id']}/deactivate", headers=scoped)
+        self.assertEqual(off.status_code, 200, off.text)
+        self.assertFalse(off.json()["active"])
+        self.assertEqual(
+            self.client.post(f"/api/auth/users/{local['id']}/reactivate", headers=scoped).status_code,
+            200,
+        )
+
+        # It may change roles in its tenant, but may not mint an administrator.
+        self.assertEqual(
+            self.client.patch(
+                f"/api/auth/users/{local['id']}/role", json={"role": "admin"}, headers=scoped
+            ).status_code,
+            403,
+        )
+        promoted = self.client.patch(
+            f"/api/auth/users/{local['id']}/role", json={"role": "operator"}, headers=scoped
+        )
+        self.assertEqual(promoted.status_code, 200, promoted.text)
+        self.assertEqual(promoted.json()["role"], "operator")
+        self.assertEqual(promoted.headers["X-Audit-Recorded"], "true")
+
+        events = self.client.get(
+            "/api/audit-events?action=user_role_changed", headers=headers
+        ).json()
+        self.assertEqual(len(events), 1, events)
+        self.assertEqual(events[0]["actor"], "admin1@local")
+        self.assertEqual(events[0]["metadata"]["company_id"], 1)
+        self.assertEqual(events[0]["metadata"]["role"], "operator")
+
+    def test_role_change_applies_to_live_sessions_and_is_audited(self):
+        headers, _alice = self._two_tenant_fixture()
+        user = self._register_user(headers, "promoted@local", company_id=1)
+        login = self.client.post(
+            "/api/auth/login", json={"email": "promoted@local", "password": "correct-horse"}
+        )
+        self.assertEqual(login.status_code, 200, login.text)
+        session = {"Authorization": f"Bearer {login.json()['token']}"}
+        self.assertEqual(self.client.get("/api/auth/users", headers=session).status_code, 403)
+
+        changed = self.client.patch(
+            f"/api/auth/users/{user['id']}/role", json={"role": "admin"}, headers=headers
+        )
+        self.assertEqual(changed.status_code, 200, changed.text)
+        self.assertEqual(changed.json()["role"], "admin")
+        self.assertEqual(changed.headers["X-Audit-Recorded"], "true")
+
+        # The role is read from the account row on every request, so the same
+        # bearer token gains the new permissions without signing in again.
+        self.assertEqual(self.client.get("/api/auth/users", headers=session).status_code, 200)
+
+        events = self.client.get(
+            "/api/audit-events?action=user_role_changed", headers=headers
+        ).json()
+        self.assertEqual(len(events), 1, events)
+        self.assertEqual(events[0]["actor"], ADMIN_EMAIL)
+        self.assertEqual(events[0]["object_id"], user["id"])
+        self.assertEqual(events[0]["metadata"]["previous_role"], "viewer")
+        self.assertEqual(events[0]["metadata"]["role"], "admin")
+
+    def test_admin_cannot_change_own_access(self):
+        headers = self.admin_headers()
+        me = self.client.get("/api/auth/me", headers=headers).json()
+        for path, payload in (
+            (f"/api/auth/users/{me['id']}/deactivate", None),
+            (f"/api/auth/users/{me['id']}/reactivate", None),
+            (f"/api/auth/users/{me['id']}/role", {"role": "viewer"}),
+        ):
+            with self.subTest(path=path):
+                if payload is None:
+                    response = self.client.post(path, headers=headers)
+                else:
+                    response = self.client.patch(path, json=payload, headers=headers)
+                self.assertEqual(response.status_code, 400, response.text)
+                self.assertEqual(response.json()["detail"]["code"], "cannot_modify_self")
+
+        target = self._register_user(headers, "rolecheck@local", company_id=None)
+        unknown = self.client.patch(
+            f"/api/auth/users/{target['id']}/role", json={"role": "owner"}, headers=headers
+        )
+        self.assertEqual(unknown.status_code, 400, unknown.text)
+        self.assertEqual(unknown.json()["detail"]["code"], "invalid_role")
+        self.assertEqual(self.client.app.state.auth.get_user(target["id"])["role"], "viewer")
+
+        # The guards leave the administrator able to act and sign in.
+        self.assertEqual(self.client.get("/api/auth/me", headers=headers).status_code, 200)
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login", json={"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post(f"/api/auth/users/{target['id']}/deactivate").status_code, 401
+        )
 
     def test_session_tokens_are_hashed_at_rest(self):
         login = self.client.post(

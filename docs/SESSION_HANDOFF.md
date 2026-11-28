@@ -242,15 +242,36 @@ digests: `sessions.token` holds the digest, the raw bearer token is returned onc
 by sign-in, and auth files from earlier builds are rewritten on first open under
 `PRAGMA user_version = 1`.
 
-**Password length policy.** Every path that sets a password enforces 8 to 128
-characters (`security.MIN_PASSWORD_LENGTH` / `MAX_PASSWORD_LENGTH`) and returns
-`400 invalid_password` otherwise: `POST /auth/register`, invitation acceptance,
-reset-link acceptance and the direct admin `POST /auth/reset-password`. Rejected
-accept attempts do not consume the single-use token, and the direct reset checks
-the policy after the tenant lookup so a scoped admin still cannot distinguish an
-unknown address from a foreign one. Sign-in deliberately does not enforce the
-policy, so accounts created before it keep working; the bootstrap administrator
-comes from configuration and is not policed either.
+**Account deactivation and role change.** `POST /auth/users/{id}/deactivate`
+and `POST /auth/users/{id}/reactivate` (admin only) flip `users.deactivated_at`;
+deactivation also deletes all of the account's sessions in the same transaction.
+Sign-in for a deactivated account performs the normal PBKDF2 check and then
+returns the same `401 invalid_credentials` as a wrong password, so the response
+cannot confirm that the address exists. `get_current_user` additionally refuses
+a session whose account is deactivated. `PATCH /auth/users/{id}/role` accepts
+`admin`, `operator` or `viewer`; the role is read from the account row on every
+authenticated request, so a change (including demotion) applies immediately
+without revoking sessions. All three endpoints are company-scoped: a scoped
+administrator gets `404 user_not_found` for another tenant's account, identical
+to an unknown id, and may not grant the `admin` role (`403 insufficient_role`,
+matching the invitation rule). An administrator may not change its own role or
+activation state (`400 cannot_modify_self`), which also prevents an install-wide
+admin from stranding the install. Rows are audited as `user_deactivated`,
+`user_reactivated` and `user_role_changed` (with `previous_role` and `role`), and
+auth files created before `deactivated_at` existed get the column added on open.
+
+**Password policy.** Every path that sets a password enforces 8 to 128
+characters (`security.MIN_PASSWORD_LENGTH` / `MAX_PASSWORD_LENGTH`) and at least
+one non-whitespace character, returning `400 invalid_password` otherwise:
+`POST /auth/register`, invitation acceptance, reset-link acceptance and the
+direct admin `POST /auth/reset-password`. A whitespace-only password (including
+one that is long enough) is rejected on all four paths; whitespace around real
+characters is allowed. Rejected accept attempts do not consume the single-use
+token, and the direct reset checks the policy after the tenant lookup so a scoped
+admin still cannot distinguish an unknown address from a foreign one. Sign-in
+deliberately does not enforce the policy, so accounts created before it keep
+working; the bootstrap administrator comes from configuration and is not policed
+either.
 
 ---
 

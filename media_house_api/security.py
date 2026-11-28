@@ -66,6 +66,8 @@ DUMMY_PASSWORD_HASH = hash_password(secrets.token_urlsafe(32))
 
 def password_policy_error(password: str) -> str | None:
     """Return why ``password`` may not be stored, or ``None`` when it may."""
+    if not password.strip():
+        return "password must contain at least one non-whitespace character"
     if len(password) < MIN_PASSWORD_LENGTH:
         return f"password must be at least {MIN_PASSWORD_LENGTH} characters"
     if len(password) > MAX_PASSWORD_LENGTH:

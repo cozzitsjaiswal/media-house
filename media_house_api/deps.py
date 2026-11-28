@@ -62,8 +62,11 @@ def get_current_user(request: Request) -> dict:
     if session is None or session["expires_at"] < now_iso():
         raise unauthorized("missing_or_invalid_token", "Token missing, expired, or revoked")
     user = auth.get_user(session["user_id"])
-    if user is None:
-        raise unauthorized("missing_or_invalid_token", "User no longer exists")
+    if user is None or user.get("deactivated_at"):
+        # A deactivated account is reported exactly like a revoked token;
+        # its sessions were deleted when it was disabled, so this is only a
+        # guard against a row that survived the revocation.
+        raise unauthorized("missing_or_invalid_token", "Token missing, expired, or revoked")
     return user
 
 

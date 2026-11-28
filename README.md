@@ -101,6 +101,16 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
   administrator sees only its own company's accounts, while company-less
   accounts and other tenants' users are never included; only the install-wide
   administrator sees every account.
+- `POST /api/auth/users/{id}/deactivate` and `.../reactivate` (admin only)
+  disable and restore sign-in; deactivation also deletes every session the
+  account holds. A deactivated account fails sign-in with the same `401
+  invalid_credentials` as a wrong password. `PATCH /api/auth/users/{id}/role`
+  sets `admin`, `operator` or `viewer`, taking effect on the next request
+  because the role is read from the account row. All three are company-scoped
+  (`404 user_not_found` for other tenants, matching unknown ids), audited as
+  `user_deactivated`, `user_reactivated` and `user_role_changed`, and refuse
+  changes to the caller's own account (`400 cannot_modify_self`). A scoped
+  administrator may not grant the `admin` role (`403 insufficient_role`).
 - `POST /api/auth/invitations` (admin only) creates a pending invitation for an
   `operator` or `viewer`; a scoped admin may only invite into its own company.
   The response is always `202 {"status": "invited"}` with no user lookup and no
@@ -140,8 +150,10 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
   expired links share one `400 invalid_reset` response.
 - Every path that sets a password — registration, invitation acceptance, reset
   link redemption and the direct admin reset — requires 8 to 128 characters and
-  answers `400 invalid_password` otherwise. Sign-in is exempt, so accounts that
-  predate the policy can still authenticate and change their password.
+  at least one non-whitespace character, answering `400 invalid_password`
+  otherwise. Whitespace around real characters is allowed. Sign-in is exempt,
+  so accounts that predate the policy can still authenticate and change their
+  password.
 
 Credential changes are written to `audit_events`: successful registrations
 record `user_created`, direct resets record `password_reset`, and link-based

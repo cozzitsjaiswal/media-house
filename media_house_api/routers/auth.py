@@ -35,6 +35,7 @@ from ..models.schemas import (
     LoginRequest,
     PasswordResetAcceptRequest,
     RegisterRequest,
+    RoleUpdateRequest,
 )
 from ..net import IPNetwork, resolve_client_ip
 from ..security import hash_password, now_iso, password_policy_error
@@ -94,8 +95,31 @@ def _user_payload(user: dict) -> dict:
         "email": user["email"],
         "name": user["name"],
         "role": user["role"],
+        "active": not user.get("deactivated_at"),
         "created_at": user["created_at"],
     }
+
+
+def _scoped_target_user(user_id: int, current: dict, auth: AuthStore) -> dict:
+    """Fetch a user this administrator may manage.
+
+    Another tenant's account answers exactly like a missing id, so a scoped
+    administrator cannot enumerate users outside its company.
+    """
+    user = auth.get_user(user_id)
+    scope = company_scope(current)
+    if user is None or (scope is not None and user["company_id"] != scope):
+        raise not_found("user_not_found", "User not found")
+    return user
+
+
+def _reject_self_modification(current: dict, target: dict) -> None:
+    """Refuse changes that could strand the only administrator."""
+    if target["id"] == current["id"]:
+        raise bad_request(
+            "cannot_modify_self",
+            "you may not change your own role or activation state",
+        )
 
 
 def _invitation_payload(invitation: dict, now: str) -> dict:
@@ -251,6 +275,114 @@ def list_users(
 ) -> list[dict]:
     """Admin-only. A scoped admin sees only its own company's accounts."""
     return [_user_payload(user) for user in auth.list_users(company_scope(current))]
+
+
+@router.post("/auth/users/{user_id}/deactivate", status_code=200)
+def deactivate_user(
+    user_id: int,
+    response: Response,
+    current: dict = Depends(admin_only()),
+    auth: AuthStore = Depends(get_auth),
+    store: MediaHouseStore = Depends(get_store),
+) -> dict:
+    """Admin-only: disable sign-in and revoke every live session.
+
+    Deactivation keeps the account and its rows; it only blocks authentication
+    and drops the sessions the user already holds. Reactivation restores
+    sign-in without touching the password.
+    """
+    user = _scoped_target_user(user_id, current, auth)
+    _reject_self_modification(current, user)
+    updated = auth.set_user_active(user_id, active=False)
+    recorded = _write_audit(
+        store,
+        actor=current["email"],
+        action="user_deactivated",
+        object_type="user",
+        object_id=user_id,
+        metadata={
+            "actor_id": current["id"],
+            "target_email": user["email"],
+            "target_user_id": user["id"],
+            "company_id": user["company_id"],
+        },
+    )
+    response.headers[AUDIT_HEADER] = "true" if recorded else "false"
+    return _user_payload(updated)
+
+
+@router.post("/auth/users/{user_id}/reactivate", status_code=200)
+def reactivate_user(
+    user_id: int,
+    response: Response,
+    current: dict = Depends(admin_only()),
+    auth: AuthStore = Depends(get_auth),
+    store: MediaHouseStore = Depends(get_store),
+) -> dict:
+    """Admin-only: re-enable sign-in for a deactivated account."""
+    user = _scoped_target_user(user_id, current, auth)
+    _reject_self_modification(current, user)
+    updated = auth.set_user_active(user_id, active=True)
+    recorded = _write_audit(
+        store,
+        actor=current["email"],
+        action="user_reactivated",
+        object_type="user",
+        object_id=user_id,
+        metadata={
+            "actor_id": current["id"],
+            "target_email": user["email"],
+            "target_user_id": user["id"],
+            "company_id": user["company_id"],
+        },
+    )
+    response.headers[AUDIT_HEADER] = "true" if recorded else "false"
+    return _user_payload(updated)
+
+
+@router.patch("/auth/users/{user_id}/role", status_code=200)
+def change_user_role(
+    user_id: int,
+    payload: RoleUpdateRequest,
+    response: Response,
+    current: dict = Depends(admin_only()),
+    auth: AuthStore = Depends(get_auth),
+    store: MediaHouseStore = Depends(get_store),
+) -> dict:
+    """Admin-only: set a user's role; the change applies on the next request.
+
+    The role is read from the account row for every authenticated request, so
+    a demotion needs no session revocation to take effect. A company-scoped
+    administrator may manage its own tenant's users but may not mint another
+    administrator, matching the invitation rules.
+    """
+    if payload.role not in ("admin", "operator", "viewer"):
+        raise bad_request("invalid_role", "role must be admin, operator, or viewer")
+    user = _scoped_target_user(user_id, current, auth)
+    _reject_self_modification(current, user)
+    if payload.role == "admin" and company_scope(current) is not None:
+        raise forbidden(
+            "insufficient_role",
+            "only an install-wide administrator may grant the admin role",
+        )
+    updated = auth.update_user_role(user_id, payload.role)
+    recorded = _write_audit(
+        store,
+        actor=current["email"],
+        action="user_role_changed",
+        object_type="user",
+        object_id=user_id,
+        metadata={
+            "actor_id": current["id"],
+            "target_email": user["email"],
+            "target_user_id": user["id"],
+            "company_id": user["company_id"],
+            "previous_role": user["role"],
+            "role": updated["role"],
+        },
+    )
+    response.headers[AUDIT_HEADER] = "true" if recorded else "false"
+    return _user_payload(updated)
 
 
 @router.post("/auth/invitations", status_code=202)

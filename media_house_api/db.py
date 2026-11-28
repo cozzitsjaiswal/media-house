@@ -34,7 +34,11 @@ CREATE TABLE IF NOT EXISTS users (
     role TEXT NOT NULL CHECK (role IN ('admin', 'operator', 'viewer')),
     company_id INTEGER,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    -- NULL while the account may sign in; the timestamp of the last
+    -- deactivation otherwise. Kept as a timestamp so the audit trail can say
+    -- when access was withdrawn.
+    deactivated_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
 
@@ -107,6 +111,7 @@ class AuthStore:
         self.connection.commit()
         self._migrate_session_tokens()
         self._ensure_pending_invitation_index()
+        self._ensure_user_deactivation_column()
 
     def _migrate_session_tokens(self) -> None:
         """Replace any raw session tokens with their SHA-256 digests.
@@ -125,6 +130,17 @@ class AuthStore:
                     (hash_token(row["token"]), row["id"]),
                 )
             self.connection.execute("PRAGMA user_version = 1")
+
+    def _ensure_user_deactivation_column(self) -> None:
+        """Add ``users.deactivated_at`` to auth files created before it existed."""
+        columns = {
+            row["name"]
+            for row in self.connection.execute("PRAGMA table_info(users)").fetchall()
+        }
+        if "deactivated_at" in columns:
+            return
+        with self.connection:
+            self.connection.execute("ALTER TABLE users ADD COLUMN deactivated_at TEXT")
 
     def _ensure_pending_invitation_index(self) -> None:
         """Create the one-pending-invite index, deduplicating legacy rows.
@@ -211,7 +227,7 @@ class AuthStore:
         ``company_id=None`` lists every account, including company-less ones;
         passing an id excludes them and every other tenant.
         """
-        query = "SELECT id, email, name, role, created_at FROM users"
+        query = "SELECT id, email, name, role, created_at, deactivated_at FROM users"
         params: tuple[int, ...] = ()
         if company_id is not None:
             query += " WHERE company_id = ?"
@@ -222,11 +238,28 @@ class AuthStore:
     def update_user_role(self, user_id: int, role: str) -> dict | None:
         if role not in ("admin", "operator", "viewer"):
             raise ValueError("role must be admin, operator, or viewer")
-        self.connection.execute(
-            "UPDATE users SET role = ?, updated_at = ? WHERE id = ?",
-            (role, now_iso(), user_id),
-        )
-        self.connection.commit()
+        with self.connection:
+            self.connection.execute(
+                "UPDATE users SET role = ?, updated_at = ? WHERE id = ?",
+                (role, now_iso(), user_id),
+            )
+        return self.get_user(user_id)
+
+    def set_user_active(self, user_id: int, *, active: bool) -> dict | None:
+        """Enable or disable sign-in, revoking sessions when disabling.
+
+        Deactivation writes a timestamp and drops every session in the same
+        transaction, so an offline copy of the user's token stops working at
+        the same moment the account flips to inactive.
+        """
+        now = now_iso()
+        with self.connection:
+            self.connection.execute(
+                "UPDATE users SET deactivated_at = ?, updated_at = ? WHERE id = ?",
+                (None if active else now, now, user_id),
+            )
+            if not active:
+                self.connection.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
         return self.get_user(user_id)
 
     # -- session helpers ---------------------------------------------------
@@ -522,6 +555,11 @@ class AuthStore:
             verify_password(password, DUMMY_PASSWORD_HASH)
             return None
         if not verify_password(password, user["password_hash"]):
+            return None
+        # A deactivated account answers exactly like a wrong password: the
+        # PBKDF2 work above already ran, so neither timing nor the error code
+        # tells a caller that the address exists but is disabled.
+        if user.get("deactivated_at"):
             return None
         session = self.create_session(user_id=user["id"])
         return {"user": dict(user), "token": session["token"], "expires_at": session["expires_at"]}

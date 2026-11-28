@@ -16,7 +16,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from media_house_api.db import AuthStore  # noqa: E402
-from media_house_api.security import hash_token, now_iso  # noqa: E402
+from media_house_api.security import hash_password, hash_token, now_iso  # noqa: E402
 
 
 class InvitationMigrationTest(unittest.TestCase):
@@ -100,6 +100,44 @@ class InvitationMigrationTest(unittest.TestCase):
         reopened = AuthStore(self.path)
         self.assertEqual(reopened.get_session_by_token("legacy-raw-token")["user_id"], user["id"])
         reopened.close()
+
+    def test_deactivation_column_is_added_to_an_older_users_table(self):
+        now = now_iso()
+        connection = sqlite3.connect(self.path)
+        connection.execute(
+            """
+            CREATE TABLE users (
+                id INTEGER PRIMARY KEY,
+                email TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                name TEXT NOT NULL,
+                role TEXT NOT NULL CHECK (role IN ('admin', 'operator', 'viewer')),
+                company_id INTEGER,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO users (email, password_hash, name, role, company_id, created_at, updated_at)
+            VALUES ('legacy@local', ?, 'Legacy', 'viewer', 1, ?, ?)
+            """,
+            (hash_password("pw"), now, now),
+        )
+        connection.commit()
+        connection.close()
+
+        store = AuthStore(self.path)
+        row = store.connection.execute(
+            "SELECT deactivated_at FROM users WHERE email = 'legacy@local'"
+        ).fetchone()
+        self.assertIsNone(row["deactivated_at"])
+        # A migrated account still authenticates exactly as before.
+        result = store.authenticate("legacy@local", "pw")
+        self.assertIsNotNone(result)
+        self.assertIsNone(result["user"]["deactivated_at"])
+        store.close()
 
     def test_reopening_a_migrated_database_is_idempotent(self):
         store = AuthStore(self.path)
