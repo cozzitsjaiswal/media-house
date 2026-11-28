@@ -197,6 +197,9 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
   bearer token is returned once at sign-in and never persisted. Databases from
   older builds have their existing tokens hashed in place on first open, guarded
   by `PRAGMA user_version` so a digest can never be hashed twice.
+- Expired rows are garbage-collected when the auth database is opened: sessions,
+  invitations and password-reset requests past `expires_at` are deleted. Live
+  rows are kept, and audit events are untouched.
 - Manual password reset: `POST /api/auth/users/{id}/password-reset` (admin only)
   opens a request for a user in the caller's company and answers `202 {"status":
   "reset_requested", "reset_id": <id>}`. The id is not a credential — only an

@@ -263,5 +263,79 @@ class EmailIdentityMigrationTest(unittest.TestCase):
         self.assertNotIn("idx_users_email_nocase", indexes)
 
 
+class ExpiredRowGarbageCollectionTest(unittest.TestCase):
+    """Opening the auth file sweeps expired rows and keeps live ones."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = str(Path(self.tmp.name) / "auth.sqlite3")
+
+    def _expire(self, store, table, row_id):
+        store.connection.execute(
+            f"UPDATE {table} SET expires_at = ? WHERE id = ?",
+            ("2020-01-01T00:00:00Z", row_id),
+        )
+        store.connection.commit()
+
+    def test_expired_auth_rows_are_purged_and_live_rows_kept(self):
+        store = AuthStore(self.path)
+        user = store.create_user(
+            email="gc@local", password="pw", name="GC", role="viewer"
+        )
+        live_session = store.create_session(user["id"])
+        stale_session = store.create_session(user["id"])
+        self._expire(store, "sessions", stale_session["id"])
+
+        live_invite = store.create_invitation(
+            email="live@local",
+            name="Live",
+            role="viewer",
+            company_id=1,
+            created_by=user["id"],
+        )
+        stale_invite = store.create_invitation(
+            email="stale@local",
+            name="Stale",
+            role="viewer",
+            company_id=1,
+            created_by=user["id"],
+        )
+        self._expire(store, "invitations", stale_invite["id"])
+
+        # Each account has one pending reset, so two accounts give one stale and
+        # one live row.
+        stale_user = store.create_user(
+            email="gc-reset@local", password="pw", name="GCR", role="viewer"
+        )
+        stale_reset = store.request_password_reset(
+            user_id=stale_user["id"], created_by=user["id"]
+        )
+        self._expire(store, "password_resets", stale_reset["id"])
+        live_reset = store.request_password_reset(
+            user_id=user["id"], created_by=user["id"]
+        )
+        store.close()
+
+        reopened = AuthStore(self.path)
+        # Live rows survive and stay usable...
+        self.assertIsNotNone(reopened.get_session_by_token(live_session["token"]))
+        self.assertEqual(
+            {row["id"] for row in reopened.connection.execute("SELECT id FROM invitations")},
+            {live_invite["id"]},
+        )
+        self.assertEqual(
+            {row["id"] for row in reopened.connection.execute("SELECT id FROM password_resets")},
+            {live_reset["id"]},
+        )
+        # ...and the expired ones are gone.
+        self.assertIsNone(reopened.get_session(stale_session["id"]))
+        self.assertIsNone(reopened.get_invitation(stale_invite["id"]))
+        self.assertIsNone(reopened.get_password_reset(stale_reset["id"]))
+        # A second open is idempotent.
+        reopened.close()
+        AuthStore(self.path).close()
+
+
 if __name__ == "__main__":
     unittest.main()

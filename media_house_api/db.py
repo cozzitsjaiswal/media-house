@@ -123,6 +123,7 @@ class AuthStore:
             self._ensure_pending_invitation_index()
             self._ensure_user_deactivation_column()
             self._migrate_user_emails()
+            self._purge_expired_rows()
         except Exception:
             # A refused migration leaves the file for the operator to fix; do
             # not also leak the open handle and its file lock.
@@ -157,6 +158,27 @@ class AuthStore:
             return
         with self.connection:
             self.connection.execute("ALTER TABLE users ADD COLUMN deactivated_at TEXT")
+
+    def _purge_expired_rows(self) -> None:
+        """Delete expired sessions, invitations and password-reset requests.
+
+        Expiry is the only criterion: a live row is never touched, so a
+        revoked-but-unexpired invitation or a used-but-unexpired reset request
+        stays until its window closes. The sweep runs on every open and is
+        idempotent. Audit rows live in the CRM database and are not touched, so
+        the trail of what happened survives the cleanup.
+        """
+        now = now_iso()
+        with self.connection:
+            self.connection.execute(
+                "DELETE FROM sessions WHERE expires_at <= ?", (now,)
+            )
+            self.connection.execute(
+                "DELETE FROM invitations WHERE expires_at <= ?", (now,)
+            )
+            self.connection.execute(
+                "DELETE FROM password_resets WHERE expires_at <= ?", (now,)
+            )
 
     def _migrate_user_emails(self) -> None:
         """Canonicalize stored addresses and enforce case-insensitive uniqueness.
