@@ -1400,6 +1400,24 @@ class MediaHouseStore:
             ],
         )
 
+    def record_audit(
+        self,
+        *,
+        actor: str,
+        action: str,
+        object_type: str,
+        object_id: int | None,
+        metadata: Mapping[str, Any],
+    ) -> None:
+        """Public entry point for audit rows written by the API layer."""
+        self._record_audit(
+            actor=actor,
+            action=action,
+            object_type=object_type,
+            object_id=object_id,
+            metadata=metadata,
+        )
+
     def _record_audit(
         self,
         *,

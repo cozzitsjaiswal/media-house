@@ -229,6 +229,43 @@ class APIHighLevelTest(unittest.TestCase):
             200,
         )
 
+    def test_admin_reset_password_is_audited(self):
+        admin = self.admin_headers()
+        self.assertEqual(
+            self.client.post(
+                "/api/companies",
+                json={"name": "Alpha", "region": "Maharashtra", "industry": "agri-tech"},
+                headers=admin,
+            ).status_code,
+            201,
+        )
+        r = self.client.post(
+            "/api/auth/register",
+            json={"email": "audit@local", "password": "old-pw", "name": "Audit", "role": "viewer", "company_id": 1},
+            headers=admin,
+        )
+        self.assertEqual(r.status_code, 201, r.text)
+        target = self.client.app.state.auth.get_user_by_email("audit@local")
+
+        r = self.client.post(
+            "/api/auth/reset-password",
+            json={"email": "audit@local", "password": "new-pw"},
+            headers=admin,
+        )
+        self.assertEqual(r.status_code, 204, r.text)
+
+        events = self.client.get("/api/audit-events?action=password_reset", headers=admin)
+        self.assertEqual(events.status_code, 200, events.text)
+        rows = events.json()
+        self.assertEqual(len(rows), 1, rows)
+        event = rows[0]
+        self.assertEqual(event["actor"], ADMIN_EMAIL)
+        self.assertEqual(event["object_type"], "user")
+        self.assertEqual(event["object_id"], target["id"])
+        self.assertEqual(event["metadata"]["target_email"], "audit@local")
+        self.assertEqual(event["metadata"]["target_user_id"], target["id"])
+        self.assertEqual(event["metadata"]["company_id"], 1)
+
     def test_scoped_admin_cannot_reset_other_tenants(self):
         admin, _alice = self._two_tenant_fixture()
         self.assertEqual(
@@ -1862,12 +1899,25 @@ class APIHighLevelTest(unittest.TestCase):
             provision({"email": "x2@local", "password": "pw", "name": "X", "role": "viewer"}).status_code,
             403,
         )
-        # Its own company is allowed.
+        # Its own company is allowed, but only below admin level: admin rights
+        # are install-wide, so a tenant admin cannot mint a peer admin.
         self.assertEqual(
             provision(
                 {"email": "x3@local", "password": "pw", "name": "X", "role": "operator", "company_id": 1}
             ).status_code,
             201,
+        )
+        self.assertEqual(
+            provision(
+                {"email": "x5@local", "password": "pw", "name": "X", "role": "admin", "company_id": 1}
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login", json={"email": "x5@local", "password": "pw"}
+            ).status_code,
+            401,
         )
         # A company id that does not exist is rejected, not stored.
         self.assertEqual(

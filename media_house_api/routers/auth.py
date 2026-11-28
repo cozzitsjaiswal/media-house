@@ -53,9 +53,17 @@ def register(
         raise bad_request("invalid_role", "role must be admin, operator, or viewer")
     if payload.role in ("operator", "admin") and current["role"] != "admin":
         raise forbidden("insufficient_role", "Only admins may create operator/admin users")
+    scope = company_scope(current)
+    # Admin rights are install-wide, so only the unscoped owner may hand them
+    # out: a tenant admin must not be able to mint peer admins that could then
+    # act beyond the tenant.
+    if payload.role == "admin" and scope is not None:
+        raise forbidden(
+            "insufficient_role",
+            "only an install-wide administrator may create admin users",
+        )
     # A company-scoped administrator may only provision users in its own
     # company, and must not be able to create a company-less (install-wide) user.
-    scope = company_scope(current)
     if scope is not None and payload.company_id != scope:
         raise forbidden("cross_tenant_scope", "you may only create users for your own company")
     if payload.company_id is not None:
@@ -111,6 +119,7 @@ def reset_password(
     payload: LoginRequest,
     current: dict = Depends(admin_only()),
     auth: AuthStore = Depends(get_auth),
+    store: MediaHouseStore = Depends(get_store),
 ) -> None:
     """Admin-only: reset a user's password and invalidate all sessions atomically."""
     user = auth.get_user_by_email(payload.email)
@@ -132,3 +141,16 @@ def reset_password(
             (hash_password(payload.password), now_iso(), user["id"]),
         )
         auth.connection.execute("DELETE FROM sessions WHERE user_id = ?", (user["id"],))
+
+    store.record_audit(
+        actor=current["email"],
+        action="password_reset",
+        object_type="user",
+        object_id=user["id"],
+        metadata={
+            "actor_id": current["id"],
+            "target_email": user["email"],
+            "target_user_id": user["id"],
+            "company_id": user["company_id"],
+        },
+    )
