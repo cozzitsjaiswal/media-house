@@ -778,12 +778,8 @@ def change_own_password(
     if not verify_password(payload.current_password, current["password_hash"]):
         raise bad_request("invalid_current_password", "Current password is incorrect")
     _require_password_policy(payload.new_password)
-    token = get_token(request)
-    session = auth.get_session_by_token(token) if token else None
     revoked = auth.change_password(
-        current["id"],
-        payload.new_password,
-        keep_session_id=session["id"] if session is not None else None,
+        current["id"], payload.new_password, keep_token=get_token(request)
     )
     recorded = _write_audit(
         store,
