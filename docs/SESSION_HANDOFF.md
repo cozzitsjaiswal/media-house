@@ -354,3 +354,97 @@ back through `GET /api/audit-events?action=...`.
 
 Not verified: no live server, HTTP client, browser or concurrency test. All
 evidence is the in-process `TestClient` suite.
+
+---
+
+## 11. P10D addendum — email identity and session metadata (commits `7605823`, `ce48aa6`)
+
+Current state: branch `fix/p8-workflow-increment`, HEAD `ce48aa6`, clean working
+tree, not pushed. This section covers the two commits after the session work in
+§10 and is the authoritative description of email handling.
+
+**Email identity (`7605823`).** Addresses had no canonical form: `users.email`
+was `UNIQUE` case-sensitively and every lookup matched the string exactly. One
+person could therefore hold two accounts that differed only by case, and
+sign-in failed for any spelling other than the one used at creation. The new
+`security.canonical_email()` (strip, lowercase) is applied on every write and
+lookup:
+
+- `AuthStore.create_user` canonicalizes before its duplicate check and before
+  the `INSERT`, and converts an `users.email` uniqueness `IntegrityError` into
+  the same `ValueError` the pre-check raises, so a racing write behaves like the
+  ordinary duplicate.
+- `AuthStore.get_user_by_email` canonicalizes its argument and compares with
+  `COLLATE NOCASE`, so an older non-canonical row written by a previous process
+  is still reachable.
+- `create_invitation` canonicalizes the stored address, and
+  `accept_invitation` canonicalizes again when it creates the user, so a legacy
+  invitation row cannot introduce a non-canonical account.
+- The login throttle key now uses the same helper instead of its own
+  `strip().lower()`.
+
+**Migration (`7605823`).** `_migrate_user_emails()` runs on every `AuthStore`
+open and is idempotent. It rewrites rows whose stored address differs from the
+canonical form and then creates
+`idx_users_email_nocase`, a unique index on `users(email COLLATE NOCASE)`.
+If two existing accounts already collapse onto one address the migration
+raises a `ValueError` naming the address and both row ids and modifies nothing;
+the API does not start. Merging or deleting an account is deliberately left to
+the operator, and the error text says so.
+
+**Pending invitations (`ce48aa6`).** The partial unique index allowed one
+pending invitation per `(company_id, email)` with a case-sensitive comparison,
+so `Hire@Local` and `hire@local` could both be pending and a re-invite under a
+different casing inserted a second row instead of refreshing the first.
+`_ensure_pending_invitation_index()` now:
+
+1. detects an index definition that lacks `COLLATE NOCASE` and drops it, so
+   normalization cannot collide with the old constraint;
+2. rewrites every stored invitation address to canonical form, including
+   accepted and revoked rows;
+3. keeps the newest pending row per `(company_id, email)` — the link an operator
+   is most likely to hold — and revokes the rest with `revoked_at` set and
+   `token_hash` cleared;
+4. recreates `idx_invitations_pending` as
+   `ON invitations(company_id, email COLLATE NOCASE)` with the same
+   `WHERE accepted_at IS NULL AND revoked_at IS NULL` predicate.
+
+The existing `ON CONFLICT(company_id, email) WHERE ...` upsert in
+`create_invitation` still matches the rebuilt index (verified: SQLite matches a
+partial index conflict target that repeats the `WHERE` clause, and the column
+collation comes from the index). No query changed.
+
+**Session metadata (part of `7605823`).** `AuthStore.authenticate()` accepts
+`ip` and `user_agent` keyword arguments and hands them to `create_session()`,
+which already had the columns. The login route passes the trusted-proxy-aware
+`client_ip` it resolves for throttling and `request.headers["user-agent"]`.
+Before this, `ip` and `user_agent` were always empty because the only caller
+passed neither, which made the listing added in §10 unable to answer where a
+session came from. Two dashboard-visible consequences: `GET /auth/sessions`
+now returns real values, and sessions created before the change still show
+empty strings.
+
+**Tests.** `tests/test_api.py`:
+`test_email_identity_is_canonical_and_case_insensitive` (register a padded,
+mixed-case address, sign in with three spellings, expect `409 user_exists` for
+another casing and exactly one listed account),
+`test_login_records_session_ip_and_user_agent` (login with an explicit
+`User-Agent`, then read it and `testclient` back from the admin session
+listing), and `test_reinvite_matches_a_case_variant_address` (two casings yield
+one pending invitation). `tests/test_auth_migrations.py`:
+`EmailIdentityMigrationTest.test_existing_addresses_are_canonicalized_on_open`,
+`EmailIdentityMigrationTest.test_conflicting_casings_abort_the_migration_without_changes`,
+and `InvitationMigrationTest.test_case_variant_pending_invitations_are_merged_case_insensitively`
+(three casings collapse to canonical rows, oldest two revoked with cleared
+tokens, a fourth casing rejected by the index, only the newest link redeems).
+
+**Verification (actual output).**
+
+| Command | Exit | Result |
+|---|---|---|
+| `.venv/bin/python -m pytest tests -q` | 0 | 191 passed, 51 skipped, 1 warning, 78 subtests passed |
+
+Not verified: no live server, HTTP client, browser or concurrency test. All
+evidence is the in-process `TestClient` suite. Downgrading a binary after the
+index rebuild is not tested; an older build's `ON CONFLICT` target would not
+match the `NOCASE` index.

@@ -86,6 +86,14 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
   counters live
   in the API process: restarting resets them, and multiple workers do not share
   them.
+- Email addresses have one canonical form: surrounding whitespace is removed
+  and the value is lowercased. Registration, sign-in, invitations and user
+  lookups all compare that form, so `User@Example.com`, `user@example.com` and
+  ` user@example.com ` mean the same account. Registering another casing of an
+  existing address answers `409 user_exists`, and sign-in accepts any casing.
+  Databases from older builds are normalized on first open; if two accounts
+  already differ only by case, startup fails with both row ids instead of
+  merging them.
 - Behind a reverse proxy, set `MEDIA_HOUSE_TRUSTED_PROXIES` to the proxy
   addresses or networks (comma-separated, e.g. `10.0.0.0/8`).
   `X-Forwarded-For` is honoured only from those peers, and the rightmost
@@ -122,7 +130,12 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
   probe an address.
 - Re-inviting an address in the same company refreshes its single pending
   invitation instead of adding another: the name, role and expiry are replaced
-  and any previously minted link stops working.
+  and any previously minted link stops working. Addresses are compared
+  case-insensitively, so `Hire@Local` and `hire@local` are the same pending
+  invitation, and stored invitation addresses are canonical lowercase. An older
+  auth database is normalized on first open: the newest pending invitation per
+  company and address is kept and the rest are revoked with their links
+  cleared.
 - `DELETE /api/auth/invitations/{id}` (admin only) revokes a pending invitation
   in the caller's company, invalidating its link immediately. An accepted,
   already-revoked or other-tenant invitation is a `404`.
@@ -137,7 +150,10 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
 - `GET /api/auth/sessions` (admin only) lists live sessions: id, `user_id`,
   `user_email`, `company_id`, `created_at`, `expires_at`, `ip` and `user_agent`.
   A company-scoped administrator sees only sessions belonging to accounts in its
-  own company; the install-wide administrator sees all of them. Expired rows are
+  own company; the install-wide administrator sees all of them. `ip` and
+  `user_agent` are recorded when the session is created at sign-in: the client
+  address resolved through `MEDIA_HOUSE_TRUSTED_PROXIES` (the same value the
+  sign-in throttle uses) and the request's `User-Agent` header. Expired rows are
   excluded, and the bearer-token digest stored in `sessions.token` is never
   selected or returned. A scoped administrator's listing therefore cannot
   enumerate another tenant's sessions.
