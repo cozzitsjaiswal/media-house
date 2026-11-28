@@ -377,13 +377,16 @@ class AuthStore:
         self.connection.commit()
         return cursor.rowcount
 
-    def list_sessions(self, company_id: int | None = None) -> list[dict]:
-        """List live sessions, optionally narrowed to one company.
+    def list_sessions(
+        self, company_id: int | None = None, *, user_id: int | None = None
+    ) -> list[dict]:
+        """List live sessions, optionally narrowed to one company or account.
 
         Expired rows are filtered here so the listing and the revocation
         endpoints agree on what an active session is. The bearer-token digest
         is never selected: no client needs it, and it is better left in the
-        database than in a response body.
+        database than in a response body. ``user_id`` is the self-service
+        scope, applied in SQL like the company scope.
         """
         query = """
             SELECT s.id, s.user_id, u.email AS user_email, u.company_id,
@@ -396,15 +399,26 @@ class AuthStore:
         if company_id is not None:
             query += " AND u.company_id = ?"
             params.append(company_id)
+        if user_id is not None:
+            query += " AND s.user_id = ?"
+            params.append(user_id)
         rows = self.connection.execute(query + " ORDER BY s.id", params).fetchall()
         return [dict(row) for row in rows]
 
-    def revoke_session(self, session_id: int, company_id: int | None = None) -> dict | None:
+    def revoke_session(
+        self,
+        session_id: int,
+        company_id: int | None = None,
+        *,
+        user_id: int | None = None,
+    ) -> dict | None:
         """Delete one session and return it, or ``None`` when it is not the
         caller's to revoke.
 
         Another tenant's session answers exactly like a missing id, so a
         company-scoped administrator cannot probe sessions outside its company.
+        ``user_id`` applies the same rule for self-service: another account's
+        session resolves to no row.
         """
         query = """
             SELECT s.id, s.user_id, s.expires_at,
@@ -417,6 +431,9 @@ class AuthStore:
         if company_id is not None:
             query += " AND u.company_id = ?"
             params.append(company_id)
+        if user_id is not None:
+            query += " AND s.user_id = ?"
+            params.append(user_id)
         row = self.connection.execute(query, params).fetchone()
         if row is None:
             return None

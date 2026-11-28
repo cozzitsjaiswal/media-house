@@ -3158,6 +3158,86 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(events[0]["object_id"], local["id"])
         self.assertEqual(events[0]["metadata"]["revoked"], 2)
 
+    def test_self_service_sessions_list_and_revoke_own_only(self):
+        admin = self.admin_headers()
+        admin_token = admin["Authorization"].split(" ", 1)[1]
+        auth = self.client.app.state.auth
+
+        created = self.client.post(
+            "/api/auth/register",
+            json={
+                "email": "own-sessions@local",
+                "password": "correct-horse",
+                "name": "Own",
+                "role": "viewer",
+            },
+            headers=admin,
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        user_id = created.json()["user"]["id"]
+
+        tokens = []
+        for _ in range(2):
+            login = self.client.post(
+                "/api/auth/login",
+                json={"email": "own-sessions@local", "password": "correct-horse"},
+            )
+            self.assertEqual(login.status_code, 200, login.text)
+            tokens.append(login.json()["token"])
+        headers = [{"Authorization": f"Bearer {token}"} for token in tokens]
+        first_id = auth.get_session_by_token(tokens[0])["id"]
+        second_id = auth.get_session_by_token(tokens[1])["id"]
+
+        # Both endpoints need a session of their own.
+        self.assertEqual(self.client.get("/api/auth/sessions/me").status_code, 401)
+
+        mine = self.client.get("/api/auth/sessions/me", headers=headers[0])
+        self.assertEqual(mine.status_code, 200, mine.text)
+        rows = mine.json()
+        self.assertEqual({row["user_id"] for row in rows}, {user_id})
+        self.assertEqual({row["id"] for row in rows}, {first_id, second_id})
+        self.assertNotIn("token", rows[0])
+
+        # Another account's session is unreachable, and answers like a missing id.
+        admin_session_id = auth.get_session_by_token(admin_token)["id"]
+        foreign = self.client.post(
+            f"/api/auth/sessions/me/{admin_session_id}/revoke", headers=headers[0]
+        )
+        self.assertEqual(foreign.status_code, 404, foreign.text)
+        self.assertEqual(foreign.json()["detail"]["code"], "session_not_found")
+        self.assertEqual(
+            self.client.get(
+                "/api/auth/me", headers={"Authorization": f"Bearer {admin_token}"}
+            ).status_code,
+            200,
+        )
+
+        # Revoking one of the two leaves the other usable.
+        revoked = self.client.post(
+            f"/api/auth/sessions/me/{second_id}/revoke", headers=headers[0]
+        )
+        self.assertEqual(revoked.status_code, 204, revoked.text)
+        self.assertEqual(revoked.headers["X-Audit-Recorded"], "true")
+        self.assertEqual(
+            self.client.get("/api/auth/me", headers=headers[1]).status_code, 401
+        )
+        self.assertEqual(
+            self.client.get("/api/auth/me", headers=headers[0]).status_code, 200
+        )
+        remaining = self.client.get("/api/auth/sessions/me", headers=headers[0]).json()
+        self.assertEqual([row["id"] for row in remaining], [first_id])
+
+        events = self.client.get(
+            "/api/audit-events?action=session_revoked_self", headers=admin
+        ).json()
+        self.assertEqual(len(events), 1, events)
+        event = events[0]
+        self.assertEqual(event["actor"], "own-sessions@local")
+        self.assertEqual(event["object_type"], "session")
+        self.assertEqual(event["object_id"], second_id)
+        self.assertEqual(event["metadata"]["actor_id"], user_id)
+        self.assertEqual(event["metadata"]["target_user_id"], user_id)
+
     def test_session_tokens_are_hashed_at_rest(self):
         login = self.client.post(
             "/api/auth/login", json={"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}

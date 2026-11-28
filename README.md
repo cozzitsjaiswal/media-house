@@ -170,9 +170,17 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
   as the other account-management routes (`404 user_not_found` for other
   tenants, identical to an unknown id) and returns `{"revoked": <count>}`. The
   change writes `sessions_revoked` and reports it with `X-Audit-Recorded`.
-- `DELETE /api/auth/revoke` (any authenticated caller) is the self-service
-  counterpart: it deletes the caller's own sessions and answers `204`, or `401
-  missing_or_invalid_token` when the caller holds no live session.
+- `GET /api/auth/sessions/me` (any authenticated caller) is the self-service
+  listing: only the caller's own live sessions, with the same fields and expiry
+  filter as the admin listing and never the token digest.
+- `POST /api/auth/sessions/me/{id}/revoke` (any authenticated caller) deletes one
+  of the caller's own sessions and answers `204`; another account's session id
+  answers `404 session_not_found` exactly like an unknown id. The change writes
+  `session_revoked_self` and reports it with `X-Audit-Recorded`.
+- `DELETE /api/auth/revoke` (any authenticated caller) is the bulk self-service
+  counterpart: it deletes all of the caller's sessions at once and answers
+  `204`, or `401 missing_or_invalid_token` when the caller holds no live
+  session.
 - Session tokens are stored as SHA-256 digests in `sessions.token`; the raw
   bearer token is returned once at sign-in and never persisted. Databases from
   older builds have their existing tokens hashed in place on first open, guarded
@@ -205,7 +213,9 @@ rejected sign-in — unknown address, wrong password or deactivated account —
 records `login_failed` (actor `unauthenticated`, with the
 submitted address and client address in `metadata`), the attempt that crosses a
 throttle threshold additionally records `login_locked_out`, and
-`DELETE /api/auth/revoke` records `logout_succeeded`. No row ever contains a
+`DELETE /api/auth/revoke` records `logout_succeeded`, and a user revoking one
+of their own sessions records `session_revoked_self` with that user as both
+actor and target. No row ever contains a
 password, bearer token or token digest. An attempt refused while a lockout is
 already active is refused before the password check and is not audited again,
 so the unauthenticated endpoint cannot grow the table without bound.

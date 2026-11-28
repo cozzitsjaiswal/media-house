@@ -644,6 +644,19 @@ def list_sessions(
     return auth.list_sessions(company_scope(current))
 
 
+@router.get("/auth/sessions/me", status_code=200)
+def list_my_sessions(
+    current: dict = Depends(get_current_user),
+    auth: AuthStore = Depends(get_auth),
+) -> list[dict]:
+    """Any authenticated caller: list only its own live sessions.
+
+    The payload matches the admin listing, so the caller's current session is
+    present in it; no token digest is returned.
+    """
+    return auth.list_sessions(user_id=current["id"])
+
+
 @router.post("/auth/sessions/{session_id}/revoke", status_code=204)
 def revoke_session(
     session_id: int,
@@ -664,6 +677,39 @@ def revoke_session(
         store,
         actor=current["email"],
         action="session_revoked",
+        object_type="session",
+        object_id=session["id"],
+        metadata={
+            "actor_id": current["id"],
+            "target_user_id": session["user_id"],
+            "target_email": session["user_email"],
+            "company_id": session["company_id"],
+        },
+    )
+    response.headers[AUDIT_HEADER] = "true" if recorded else "false"
+
+
+@router.post("/auth/sessions/me/{session_id}/revoke", status_code=204)
+def revoke_my_session(
+    session_id: int,
+    response: Response,
+    current: dict = Depends(get_current_user),
+    auth: AuthStore = Depends(get_auth),
+    store: MediaHouseStore = Depends(get_store),
+) -> None:
+    """Any authenticated caller: revoke one of its own sessions.
+
+    The lookup is narrowed to the caller's account, so another account's
+    session id answers exactly like an unknown id and cannot be probed or cut
+    off without an administrator.
+    """
+    session = auth.revoke_session(session_id, user_id=current["id"])
+    if session is None:
+        raise not_found("session_not_found", "Session not found")
+    recorded = _write_audit(
+        store,
+        actor=current["email"],
+        action="session_revoked_self",
         object_type="session",
         object_id=session["id"],
         metadata={
