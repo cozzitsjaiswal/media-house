@@ -3239,6 +3239,52 @@ class APIHighLevelTest(unittest.TestCase):
             event["metadata"], {"actor_id": user_id, "company_id": None}
         )
 
+    def test_revoking_the_current_session_signs_the_caller_out(self):
+        admin = self.admin_headers()
+        created = self.client.post(
+            "/api/auth/register",
+            json={
+                "email": "current@local",
+                "password": "correct-horse",
+                "name": "Current",
+                "role": "viewer",
+            },
+            headers=admin,
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        login = self.client.post(
+            "/api/auth/login",
+            json={"email": "current@local", "password": "correct-horse"},
+        )
+        self.assertEqual(login.status_code, 200, login.text)
+        token = login.json()["token"]
+        headers = {"Authorization": f"Bearer {token}"}
+        session_id = self.client.app.state.auth.get_session_by_token(token)["id"]
+
+        revoked = self.client.post(
+            f"/api/auth/sessions/me/{session_id}/revoke", headers=headers
+        )
+        self.assertEqual(revoked.status_code, 204, revoked.text)
+        self.assertEqual(revoked.headers["X-Audit-Recorded"], "true")
+
+        # The token that made the call died with the session it revoked, so the
+        # caller is signed out even though the response itself succeeded.
+        self.assertEqual(
+            self.client.get("/api/auth/me", headers=headers).status_code, 401
+        )
+        self.assertEqual(
+            self.client.get("/api/auth/sessions/me", headers=headers).status_code, 401
+        )
+
+        events = self.client.get(
+            "/api/audit-events?action=session_revoked_self", headers=admin
+        ).json()
+        self.assertEqual(len(events), 1, events)
+        self.assertEqual(events[0]["actor"], "current@local")
+        self.assertEqual(events[0]["object_id"], session_id)
+        # And the administrator's own session was not touched.
+        self.assertEqual(self.client.get("/api/auth/me", headers=admin).status_code, 200)
+
     def test_session_tokens_are_hashed_at_rest(self):
         login = self.client.post(
             "/api/auth/login", json={"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}
