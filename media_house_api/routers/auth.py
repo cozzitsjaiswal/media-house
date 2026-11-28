@@ -213,15 +213,8 @@ def list_users(
     current: dict = Depends(admin_only()),
     auth: AuthStore = Depends(get_auth),
 ) -> list[dict]:
-    """Admin-only listing, narrowed to the caller's company when it is scoped.
-
-    A company-scoped administrator sees only accounts whose ``company_id``
-    matches its own; company-less (install-wide) accounts and other tenants'
-    users are never included. Only an unscoped administrator sees every account.
-    """
-    scope = company_scope(current)
-    users = auth.list_users() if scope is None else auth.list_users_for_company(scope)
-    return [_user_payload(user) for user in users]
+    """Admin-only. A scoped admin sees only its own company's accounts."""
+    return [_user_payload(user) for user in auth.list_users(company_scope(current))]
 
 
 @router.delete("/auth/revoke", status_code=204)

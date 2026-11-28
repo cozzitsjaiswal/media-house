@@ -109,16 +109,18 @@ class AuthStore:
         row = self.connection.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
         return dict(row) if row is not None else None
 
-    def list_users(self) -> list[dict]:
-        rows = self.connection.execute("SELECT id, email, name, role, created_at FROM users ORDER BY id").fetchall()
-        return [dict(row) for row in rows]
+    def list_users(self, company_id: int | None = None) -> list[dict]:
+        """List accounts, optionally narrowed to one company.
 
-    def list_users_for_company(self, company_id: int) -> list[dict]:
-        """List accounts in one company only; company-less users are excluded."""
-        rows = self.connection.execute(
-            "SELECT id, email, name, role, created_at FROM users WHERE company_id = ? ORDER BY id",
-            (company_id,),
-        ).fetchall()
+        ``company_id=None`` lists every account, including company-less ones;
+        passing an id excludes them and every other tenant.
+        """
+        query = "SELECT id, email, name, role, created_at FROM users"
+        params: tuple[int, ...] = ()
+        if company_id is not None:
+            query += " WHERE company_id = ?"
+            params = (company_id,)
+        rows = self.connection.execute(query + " ORDER BY id", params).fetchall()
         return [dict(row) for row in rows]
 
     def update_user_role(self, user_id: int, role: str) -> dict | None:

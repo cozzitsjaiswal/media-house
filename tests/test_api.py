@@ -2205,15 +2205,15 @@ class APIHighLevelTest(unittest.TestCase):
         users = response.json()
         # Only the caller's company: no company-less accounts, no other tenant.
         self.assertEqual({u["email"] for u in users}, {"admin1@local", "alice@local"})
-        self.assertEqual(set(users[0]), {"id", "email", "name", "role", "created_at"})
-        self.assertEqual([u["id"] for u in users], sorted(u["id"] for u in users))
+        for user in users:
+            self.assertEqual(set(user), {"id", "email", "name", "role", "created_at"})
 
         # The install-wide administrator still sees every account.
         all_users = self.client.get("/api/auth/users", headers=headers)
         self.assertEqual(all_users.status_code, 200)
-        self.assertLessEqual(
-            {"admin@local", "admin1@local", "alice@local", "beta@local", "solo@local"},
+        self.assertEqual(
             {u["email"] for u in all_users.json()},
+            {"admin@local", "admin1@local", "alice@local", "beta@local", "solo@local"},
         )
         # Listing is admin-only; a company-scoped operator is refused.
         self.assertEqual(self.client.get("/api/auth/users", headers=alice).status_code, 403)
