@@ -33,6 +33,7 @@ from ..models.schemas import (
     InvitationAcceptRequest,
     InvitationRequest,
     LoginRequest,
+    PasswordResetAcceptRequest,
     RegisterRequest,
 )
 from ..net import IPNetwork, resolve_client_ip
@@ -449,3 +450,105 @@ def reset_password(
         },
     )
     response.headers[AUDIT_HEADER] = "true" if recorded else "false"
+
+
+@router.post("/auth/users/{user_id}/password-reset", status_code=202)
+def request_password_reset(
+    user_id: int,
+    response: Response,
+    current: dict = Depends(admin_only()),
+    auth: AuthStore = Depends(get_auth),
+    store: MediaHouseStore = Depends(get_store),
+) -> dict:
+    """Open a reset request; an install-wide admin mints the link to deliver.
+
+    The response never contains a token, so a company-scoped admin cannot hand
+    itself a way into a user's account. A request for another tenant's user is
+    reported like an unknown id.
+    """
+    user = auth.get_user(user_id)
+    scope = company_scope(current)
+    if user is None or (scope is not None and user["company_id"] != scope):
+        raise not_found("user_not_found", "User not found")
+    reset = auth.request_password_reset(user_id=user_id, created_by=current["id"])
+    recorded = _write_audit(
+        store,
+        actor=current["email"],
+        action="password_reset_requested",
+        object_type="user",
+        object_id=user_id,
+        metadata={
+            "actor_id": current["id"],
+            "target_email": user["email"],
+            "reset_id": reset["id"],
+            "company_id": user["company_id"],
+        },
+    )
+    response.headers[AUDIT_HEADER] = "true" if recorded else "false"
+    return {"status": "reset_requested"}
+
+
+@router.post("/auth/password-resets/{reset_id}/link", status_code=200)
+def issue_password_reset_link(
+    reset_id: int,
+    response: Response,
+    current: dict = Depends(admin_only()),
+    auth: AuthStore = Depends(get_auth),
+    store: MediaHouseStore = Depends(get_store),
+) -> dict:
+    """Mint a single-use reset link for manual handover (install-wide only).
+
+    Rotating the token on every call means a link the admin has already passed
+    on stops working as soon as a new one is minted.
+    """
+    if company_scope(current) is not None:
+        raise forbidden(
+            "insufficient_role",
+            "only an install-wide administrator may issue password reset links",
+        )
+    result = auth.issue_password_reset_link(reset_id)
+    if result is None:
+        raise not_found("password_reset_not_found", "Password reset request not found")
+    reset, token = result
+    user = auth.get_user(reset["user_id"])
+    if user is None:  # account removed after the request was opened
+        raise not_found("password_reset_not_found", "Password reset request not found")
+    recorded = _write_audit(
+        store,
+        actor=current["email"],
+        action="password_reset_link_issued",
+        object_type="user",
+        object_id=user["id"],
+        metadata={
+            "actor_id": current["id"],
+            "target_email": user["email"],
+            "reset_id": reset["id"],
+            "company_id": user["company_id"],
+        },
+    )
+    response.headers[AUDIT_HEADER] = "true" if recorded else "false"
+    return {"token": token, "expires_at": reset["expires_at"]}
+
+
+@router.post("/auth/password-resets/{token}/accept", status_code=200)
+def accept_password_reset(
+    token: str,
+    payload: PasswordResetAcceptRequest,
+    response: Response,
+    auth: AuthStore = Depends(get_auth),
+    store: MediaHouseStore = Depends(get_store),
+) -> dict:
+    """Redeem a reset link: set the password and drop every live session."""
+    user = auth.accept_password_reset(token, payload.password)
+    if user is None:
+        raise bad_request("invalid_reset", "Password reset link is invalid or expired")
+    recorded = _write_audit(
+        store,
+        actor=user["email"],
+        action="password_reset_completed",
+        object_type="user",
+        object_id=user["id"],
+        metadata={"company_id": user["company_id"], "role": user["role"]},
+    )
+    response.headers[AUDIT_HEADER] = "true" if recorded else "false"
+    return {"status": "password_reset"}

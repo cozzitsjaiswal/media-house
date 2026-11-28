@@ -223,6 +223,22 @@ next invitation is inserted. `DELETE /auth/invitations/{id}` revokes a pending
 invitation in the caller's company and clears its token; accepted, already
 revoked and other-tenant ids return `404`. No email is sent yet.
 
+**Password reset links (manual delivery).** `POST /auth/users/{id}/password-reset`
+(admin only) opens a reset request; a scoped admin may target only its own
+company's accounts, and other-tenant ids return the same `404` as unknown ones.
+The response is `202 {"status": "reset_requested"}` and never contains a token.
+`POST /auth/password-resets/{id}/link` is install-wide only, rotates the token
+(24-hour expiry) and returns it once for manual handover; re-requesting refreshes
+the single pending row (`user_id` partial unique index) and clears the old token,
+so earlier links stop working. `POST /auth/password-resets/{token}/accept` is
+public, sets the new password and deletes every session for the user in one
+transaction; invalid, used and expired links all return `400 invalid_reset`. Rows
+are audited as `password_reset_requested`, `password_reset_link_issued` and
+`password_reset_completed`. Session tokens themselves are now stored as SHA-256
+digests: `sessions.token` holds the digest, the raw bearer token is returned once
+by sign-in, and auth files from earlier builds are rewritten on first open under
+`PRAGMA user_version = 1`.
+
 ---
 
 ## 9. Explicit non-actions in this phase

@@ -21,6 +21,7 @@ from media_house.errors import SelfBackupError, ValidationError, NotFoundError
 from media_house.store import REQUIRED_COLUMNS, MediaHouseStore, ParsedLead
 from media_house_api.config import Settings, validate_prod_settings
 from media_house_api.main import create_app  # noqa: E402
+from media_house_api.security import hash_token
 
 import sqlite3  # stdlib
 
@@ -2217,6 +2218,171 @@ class APIHighLevelTest(unittest.TestCase):
         )
         # Listing is admin-only; a company-scoped operator is refused.
         self.assertEqual(self.client.get("/api/auth/users", headers=alice).status_code, 403)
+
+    def test_session_tokens_are_hashed_at_rest(self):
+        login = self.client.post(
+            "/api/auth/login", json={"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}
+        )
+        self.assertEqual(login.status_code, 200, login.text)
+        token = login.json()["token"]
+
+        stored = self.client.app.state.auth.connection.execute(
+            "SELECT token FROM sessions ORDER BY id DESC LIMIT 1"
+        ).fetchone()["token"]
+        self.assertNotEqual(stored, token)
+        self.assertEqual(stored, hash_token(token))
+        # The raw token still authenticates because lookups hash it first.
+        self.assertEqual(
+            self.client.get(
+                "/api/auth/me", headers={"Authorization": f"Bearer {token}"}
+            ).status_code,
+            200,
+        )
+
+    def test_password_reset_link_flow(self):
+        headers, _alice = self._two_tenant_fixture()
+        scoped_admin = self._scoped_admin(headers)
+        created = self.client.post(
+            "/api/auth/register",
+            json={
+                "email": "reset@local",
+                "password": "old-pw",
+                "name": "Reset",
+                "role": "viewer",
+                "company_id": 1,
+            },
+            headers=headers,
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        user_id = created.json()["user"]["id"]
+
+        old_sessions = []
+        for _ in range(2):
+            login = self.client.post(
+                "/api/auth/login", json={"email": "reset@local", "password": "old-pw"}
+            )
+            self.assertEqual(login.status_code, 200, login.text)
+            old_sessions.append({"Authorization": f"Bearer {login.json()['token']}"})
+
+        # A scoped admin may open the request but never sees a token.
+        requested = self.client.post(
+            f"/api/auth/users/{user_id}/password-reset", headers=scoped_admin
+        )
+        self.assertEqual(requested.status_code, 202, requested.text)
+        self.assertEqual(requested.json(), {"status": "reset_requested"})
+        self.assertNotIn("token", requested.json())
+        self.assertEqual(requested.headers["X-Audit-Recorded"], "true")
+        reset_id = self.client.app.state.auth.connection.execute(
+            "SELECT id FROM password_resets WHERE user_id = ? AND used_at IS NULL", (user_id,)
+        ).fetchone()["id"]
+
+        # Only the install-wide admin turns a request into a link.
+        self.assertEqual(
+            self.client.post(
+                f"/api/auth/password-resets/{reset_id}/link", headers=scoped_admin
+            ).status_code,
+            403,
+        )
+        link = self.client.post(
+            f"/api/auth/password-resets/{reset_id}/link", headers=headers
+        )
+        self.assertEqual(link.status_code, 200, link.text)
+        stale_token = link.json()["token"]
+
+        # A new request refreshes the same row and kills the previous link.
+        self.assertEqual(
+            self.client.post(
+                f"/api/auth/users/{user_id}/password-reset", headers=headers
+            ).status_code,
+            202,
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/api/auth/password-resets/{stale_token}/accept",
+                json={"password": "new-pw"},
+            ).status_code,
+            400,
+        )
+        token = self.client.post(
+            f"/api/auth/password-resets/{reset_id}/link", headers=headers
+        ).json()["token"]
+
+        accepted = self.client.post(
+            f"/api/auth/password-resets/{token}/accept", json={"password": "new-pw"}
+        )
+        self.assertEqual(accepted.status_code, 200, accepted.text)
+        self.assertEqual(accepted.headers["X-Audit-Recorded"], "true")
+
+        # Every session issued before the reset is revoked, and the old password
+        # no longer works; the new one does.
+        for session in old_sessions:
+            self.assertEqual(self.client.get("/api/auth/me", headers=session).status_code, 401)
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login", json={"email": "reset@local", "password": "old-pw"}
+            ).status_code,
+            401,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login", json={"email": "reset@local", "password": "new-pw"}
+            ).status_code,
+            200,
+        )
+        # The link is single-use.
+        self.assertEqual(
+            self.client.post(
+                f"/api/auth/password-resets/{token}/accept",
+                json={"password": "third-pw"},
+            ).status_code,
+            400,
+        )
+
+    def test_password_reset_request_scope(self):
+        headers, alice = self._two_tenant_fixture()
+        scoped_admin = self._scoped_admin(headers)
+        beta = self.client.post(
+            "/api/auth/register",
+            json={
+                "email": "beta@local",
+                "password": "pw",
+                "name": "Beta",
+                "role": "viewer",
+                "company_id": 2,
+            },
+            headers=headers,
+        )
+        self.assertEqual(beta.status_code, 201, beta.text)
+        beta_id = beta.json()["user"]["id"]
+
+        # Another tenant's user is indistinguishable from a missing one.
+        self.assertEqual(
+            self.client.post(
+                f"/api/auth/users/{beta_id}/password-reset", headers=scoped_admin
+            ).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.post("/api/auth/users/9999/password-reset", headers=scoped_admin).status_code,
+            404,
+        )
+        # Operators and anonymous callers cannot open reset requests.
+        self.assertEqual(
+            self.client.post("/api/auth/users/1/password-reset", headers=alice).status_code,
+            403,
+        )
+        self.assertEqual(self.client.post("/api/auth/users/1/password-reset").status_code, 401)
+        # The install-wide admin reaches any tenant and unknown ids 404.
+        self.assertEqual(
+            self.client.post(
+                f"/api/auth/users/{beta_id}/password-reset", headers=headers
+            ).status_code,
+            202,
+        )
+        self.assertEqual(
+            self.client.post("/api/auth/users/9999/password-reset", headers=headers).status_code,
+            404,
+        )
 
     def _scoped_admin(self, headers, company_id=1, email="admin1@local"):
         self.assertEqual(

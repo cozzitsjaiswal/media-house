@@ -16,6 +16,7 @@ from .config import Settings
 from .security import (
     DUMMY_PASSWORD_HASH,
     INVITATION_TTL_DAYS,
+    PASSWORD_RESET_TTL_DAYS,
     expires_at,
     hash_password,
     hash_token,
@@ -40,6 +41,7 @@ CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
 CREATE TABLE IF NOT EXISTS sessions (
     id INTEGER PRIMARY KEY,
     user_id INTEGER NOT NULL,
+    -- SHA-256 digest of the bearer token, never the token itself.
     token TEXT NOT NULL UNIQUE,
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL,
@@ -65,6 +67,20 @@ CREATE TABLE IF NOT EXISTS invitations (
     revoked_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_invitations_company ON invitations(company_id);
+
+CREATE TABLE IF NOT EXISTS password_resets (
+    id INTEGER PRIMARY KEY,
+    token_hash TEXT UNIQUE,
+    user_id INTEGER NOT NULL,
+    created_by INTEGER,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    used_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_password_resets_user ON password_resets(user_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_password_resets_pending
+    ON password_resets(user_id)
+    WHERE used_at IS NULL;
 """
 
 _PENDING_INVITATION_INDEX = """
@@ -89,7 +105,26 @@ class AuthStore:
         self.connection.execute("PRAGMA foreign_keys = ON")
         self.connection.executescript(_AUTH_SCHEMA)
         self.connection.commit()
+        self._migrate_session_tokens()
         self._ensure_pending_invitation_index()
+
+    def _migrate_session_tokens(self) -> None:
+        """Replace any raw session tokens with their SHA-256 digests.
+
+        Earlier builds stored the bearer token in ``sessions.token``. The
+        migration runs once per file, guarded by ``PRAGMA user_version`` so a
+        digest can never be hashed twice, and keeps the tokens usable: clients
+        still present the raw value and lookups hash it before comparing.
+        """
+        if self.connection.execute("PRAGMA user_version").fetchone()[0] >= 1:
+            return
+        with self.connection:
+            for row in self.connection.execute("SELECT id, token FROM sessions").fetchall():
+                self.connection.execute(
+                    "UPDATE sessions SET token = ? WHERE id = ?",
+                    (hash_token(row["token"]), row["id"]),
+                )
+            self.connection.execute("PRAGMA user_version = 1")
 
     def _ensure_pending_invitation_index(self) -> None:
         """Create the one-pending-invite index, deduplicating legacy rows.
@@ -205,10 +240,14 @@ class AuthStore:
             INSERT INTO sessions (user_id, token, created_at, expires_at, ip, user_agent)
             VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (user_id, token, now, expires, ip, user_agent),
+            (user_id, hash_token(token), now, expires, ip, user_agent),
         )
         self.connection.commit()
-        return self.get_session(cursor.lastrowid)
+        session = self.get_session(cursor.lastrowid)
+        # The column holds only the digest; the raw token is returned once and
+        # never persisted.
+        session["token"] = token
+        return session
 
     def get_session(self, session_id: int) -> dict | None:
         row = self.connection.execute(
@@ -218,7 +257,7 @@ class AuthStore:
 
     def get_session_by_token(self, token: str) -> dict | None:
         row = self.connection.execute(
-            "SELECT * FROM sessions WHERE token = ?", (token,)
+            "SELECT * FROM sessions WHERE token = ?", (hash_token(token),)
         ).fetchone()
         return dict(row) if row is not None else None
 
@@ -382,6 +421,96 @@ class AuthStore:
         except (sqlite3.IntegrityError, _InvitationConsumed):
             return None
         return self.get_user(user_id)
+
+    # -- password resets ---------------------------------------------------
+
+    def request_password_reset(
+        self,
+        user_id: int,
+        *,
+        created_by: int | None,
+        days: int = PASSWORD_RESET_TTL_DAYS,
+    ) -> dict:
+        """Create or refresh the user's single pending reset request.
+
+        A fresh request clears any previously issued token, so an old link stops
+        working, and restarts the expiry window.
+        """
+        now = now_iso()
+        self.connection.execute(
+            """
+            INSERT INTO password_resets (user_id, created_by, created_at, expires_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(user_id) WHERE used_at IS NULL
+            DO UPDATE SET
+                created_by = excluded.created_by,
+                created_at = excluded.created_at,
+                expires_at = excluded.expires_at,
+                token_hash = NULL
+            """,
+            (user_id, created_by, now, expires_at(now, days)),
+        )
+        self.connection.commit()
+        row = self.connection.execute(
+            "SELECT * FROM password_resets WHERE user_id = ? AND used_at IS NULL", (user_id,)
+        ).fetchone()
+        return dict(row)
+
+    def get_password_reset(self, reset_id: int) -> dict | None:
+        row = self.connection.execute(
+            "SELECT * FROM password_resets WHERE id = ?", (reset_id,)
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def get_password_reset_by_token(self, token: str) -> dict | None:
+        row = self.connection.execute(
+            "SELECT * FROM password_resets WHERE token_hash = ?", (hash_token(token),)
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def issue_password_reset_link(
+        self, reset_id: int, *, days: int = PASSWORD_RESET_TTL_DAYS
+    ) -> tuple[dict, str] | None:
+        """Mint a fresh single-use link and extend the expiry window."""
+        reset = self.get_password_reset(reset_id)
+        if reset is None or reset["used_at"]:
+            return None
+        token = new_token()
+        cursor = self.connection.execute(
+            """
+            UPDATE password_resets
+               SET token_hash = ?, expires_at = ?
+             WHERE id = ? AND used_at IS NULL
+            """,
+            (hash_token(token), expires_at(days=days), reset_id),
+        )
+        self.connection.commit()
+        if cursor.rowcount != 1:  # redeemed concurrently
+            return None
+        return self.get_password_reset(reset_id), token
+
+    def accept_password_reset(self, token: str, password: str) -> dict | None:
+        """Set the new password and revoke every session in one transaction."""
+        reset = self.get_password_reset_by_token(token)
+        now = now_iso()
+        if reset is None or reset["used_at"] or reset["expires_at"] <= now:
+            return None
+        password_hash = hash_password(password)
+        with self.connection:
+            claimed = self.connection.execute(
+                "UPDATE password_resets SET used_at = ? WHERE id = ? AND used_at IS NULL",
+                (now, reset["id"]),
+            )
+            if claimed.rowcount != 1:
+                return None
+            self.connection.execute(
+                "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?",
+                (password_hash, now, reset["user_id"]),
+            )
+            self.connection.execute(
+                "DELETE FROM sessions WHERE user_id = ?", (reset["user_id"],)
+            )
+        return self.get_user(reset["user_id"])
 
     # -- authentication ----------------------------------------------------
 

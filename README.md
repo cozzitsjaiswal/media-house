@@ -124,10 +124,24 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
   target's sessions, and answers `404` for targets outside the caller's company
   using the same body as an unknown address, so an administrator cannot probe
   another tenant's email address.
+- Session tokens are stored as SHA-256 digests in `sessions.token`; the raw
+  bearer token is returned once at sign-in and never persisted. Databases from
+  older builds have their existing tokens hashed in place on first open, guarded
+  by `PRAGMA user_version` so a digest can never be hashed twice.
+- Manual password reset: `POST /api/auth/users/{id}/password-reset` (admin only)
+  opens a request for a user in the caller's company and answers `202 {"status":
+  "reset_requested"}` with no token. `POST
+  /api/auth/password-resets/{id}/link` (install-wide administrator only) mints a
+  single-use 24-hour token, rotating any previous one; `POST
+  /api/auth/password-resets/{token}/accept` (public) sets the new password and
+  revokes every session for that user in the same transaction. Invalid, used and
+  expired links share one `400 invalid_reset` response.
 
 Credential changes are written to `audit_events`: successful registrations
-record `user_created` and successful password resets record `password_reset`,
-with the acting administrator in `actor` and target identifiers in `metadata`.
+record `user_created`, direct resets record `password_reset`, and link-based
+resets record `password_reset_requested`, `password_reset_link_issued` and
+`password_reset_completed`, with the acting administrator in `actor` and target
+identifiers in `metadata`.
 Because the auth database and the CRM database are separate SQLite files, the
 audit row is written after the committed change and is best-effort — the
 `201`/`204` response reports it with `X-Audit-Recorded: true|false`, and a

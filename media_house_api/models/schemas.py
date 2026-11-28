@@ -140,6 +140,10 @@ class InvitationAcceptRequest(BaseModel):
     password: str
 
 
+class PasswordResetAcceptRequest(BaseModel):
+    password: str
+
+
 # --------------------------------------------------------------------------- #
 # Response models
 # --------------------------------------------------------------------------- #

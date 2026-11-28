@@ -73,6 +73,34 @@ class InvitationMigrationTest(unittest.TestCase):
         self.assertEqual(user["company_id"], 1)
         migrated.close()
 
+    def test_plaintext_session_tokens_are_hashed_once_on_open(self):
+        store = AuthStore(self.path)
+        user = store.create_user(email="sess@local", password="pw", name="Sess", role="viewer")
+        store.connection.execute(
+            """
+            INSERT INTO sessions (user_id, token, created_at, expires_at)
+            VALUES (?, 'legacy-raw-token', ?, '2999-01-01T00:00:00Z')
+            """,
+            (user["id"], now_iso()),
+        )
+        # Simulate a file written before session tokens were stored as digests.
+        store.connection.execute("PRAGMA user_version = 0")
+        store.connection.commit()
+        store.close()
+
+        migrated = AuthStore(self.path)
+        row = migrated.connection.execute("SELECT token FROM sessions").fetchone()
+        self.assertEqual(row["token"], hash_token("legacy-raw-token"))
+        self.assertNotEqual(row["token"], "legacy-raw-token")
+        # The client still presents the raw token; lookups hash it.
+        self.assertEqual(migrated.get_session_by_token("legacy-raw-token")["user_id"], user["id"])
+
+        # A second open must not hash the digest again.
+        migrated.close()
+        reopened = AuthStore(self.path)
+        self.assertEqual(reopened.get_session_by_token("legacy-raw-token")["user_id"], user["id"])
+        reopened.close()
+
     def test_reopening_a_migrated_database_is_idempotent(self):
         store = AuthStore(self.path)
         self._insert_pending(store, "solo@local", "only-token")
