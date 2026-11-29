@@ -3988,6 +3988,58 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(events[0]["object_id"], local["id"])
         self.assertEqual(events[0]["metadata"]["revoked"], 2)
 
+    def test_bulk_revocation_does_not_count_idle_sessions(self):
+        headers, _alice = self._two_tenant_fixture()
+        scoped = self._scoped_admin(headers)
+        local = self._register_user(headers, "idle-bulk@local", company_id=1)
+        tokens = []
+        for _ in range(2):
+            login = self.client.post(
+                "/api/auth/login",
+                json={"email": "idle-bulk@local", "password": "correct-horse"},
+            )
+            self.assertEqual(login.status_code, 200, login.text)
+            tokens.append(login.json()["token"])
+        auth = self.client.app.state.auth
+        idle = auth.get_session_by_token(tokens[0])
+        auth.connection.execute(
+            "UPDATE sessions SET last_seen_at = ? WHERE id = ?",
+            (idle_cutoff(seconds=SESSION_IDLE_SECONDS + 60), idle["id"]),
+        )
+        auth.connection.commit()
+
+        response = self.client.post(
+            f"/api/auth/users/{local['id']}/sessions/revoke", headers=scoped
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        # Only the live row counts: the idle one was already unusable.
+        self.assertEqual(response.json(), {"revoked": 1})
+        events = self.client.get(
+            "/api/audit-events?action=sessions_revoked", headers=headers
+        ).json()
+        self.assertEqual(events[0]["metadata"]["revoked"], 1)
+
+    def test_logout_of_an_idle_session_is_not_audited_as_a_revocation(self):
+        headers = self.admin_headers()
+        auth = self.client.app.state.auth
+        token = headers["Authorization"].split(" ", 1)[1]
+        session = auth.get_session_by_token(token)
+        auth.connection.execute(
+            "UPDATE sessions SET last_seen_at = ? WHERE id = ?",
+            (idle_cutoff(seconds=SESSION_IDLE_SECONDS + 60), session["id"]),
+        )
+        auth.connection.commit()
+
+        # The idle token no longer authenticates, so logout refuses it without
+        # recording a revocation for a session that was already dead.
+        self.assertEqual(
+            self.client.delete("/api/auth/revoke", headers=headers).status_code, 401
+        )
+        events = self.client.get(
+            "/api/audit-events?action=logout_succeeded", headers=self.admin_headers()
+        ).json()
+        self.assertEqual(events, [])
+
     def test_self_service_sessions_list_and_revoke_own_only(self):
         admin = self.admin_headers()
         admin_token = admin["Authorization"].split(" ", 1)[1]
@@ -4126,7 +4178,7 @@ class APIHighLevelTest(unittest.TestCase):
         auth = self.client.app.state.auth
         token = headers["Authorization"].split(" ", 1)[1]
         session = auth.get_session_by_token(token)
-        stale = idle_cutoff(SESSION_IDLE_SECONDS + 60)
+        stale = idle_cutoff(seconds=SESSION_IDLE_SECONDS + 60)
         auth.connection.execute(
             "UPDATE sessions SET last_seen_at = ? WHERE id = ?",
             (stale, session["id"]),
@@ -4147,7 +4199,7 @@ class APIHighLevelTest(unittest.TestCase):
         session = auth.get_session_by_token(token)
         auth.connection.execute(
             "UPDATE sessions SET last_seen_at = ? WHERE id = ?",
-            (idle_cutoff(SESSION_IDLE_SECONDS + 60), session["id"]),
+            (idle_cutoff(seconds=SESSION_IDLE_SECONDS + 60), session["id"]),
         )
         auth.connection.commit()
         fresh = self.admin_headers()
@@ -4172,7 +4224,7 @@ class APIHighLevelTest(unittest.TestCase):
         auth = self.client.app.state.auth
         token = headers["Authorization"].split(" ", 1)[1]
         session = auth.get_session_by_token(token)
-        recent = idle_cutoff(SESSION_IDLE_SECONDS - 60)
+        recent = idle_cutoff(seconds=SESSION_IDLE_SECONDS - 60)
         auth.connection.execute(
             "UPDATE sessions SET last_seen_at = ? WHERE id = ?",
             (recent, session["id"]),
@@ -4193,7 +4245,7 @@ class APIHighLevelTest(unittest.TestCase):
         session = auth.get_session_by_token(token)
         auth.connection.execute(
             "UPDATE sessions SET last_seen_at = ? WHERE id = ?",
-            (idle_cutoff(SESSION_IDLE_SECONDS + 60), session["id"]),
+            (idle_cutoff(seconds=SESSION_IDLE_SECONDS + 60), session["id"]),
         )
         auth.connection.commit()
 

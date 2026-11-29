@@ -18,7 +18,7 @@ from .config import Settings
 from .db import AuthStore
 from .exceptions import forbidden, not_found, unauthorized
 from .net import IPNetwork
-from .security import SESSION_IDLE_SECONDS, idle_cutoff, now_iso, is_operator_role
+from .security import idle_cutoff, is_operator_role, now_iso
 from .throttle import LoginThrottle
 
 
@@ -66,10 +66,10 @@ def get_current_user(request: Request) -> dict:
         raise unauthorized("missing_or_invalid_token", "Token missing, expired, or revoked")
     # A session idle past the window is over too. Deleting it keeps the
     # listing honest and stops a token from waiting out the window and then
-    # coming back to life; rows written before idle tracking fall back to
-    # their creation time.
-    last_seen = session["last_seen_at"] or session["created_at"]
-    if last_seen <= idle_cutoff(SESSION_IDLE_SECONDS, now):
+    # coming back to life. A NULL ``last_seen_at`` cannot occur in a migrated
+    # file, and is treated as expired if one appears.
+    last_seen = session["last_seen_at"]
+    if last_seen is None or last_seen <= idle_cutoff(now):
         auth.delete_session(session["id"])
         raise unauthorized("missing_or_invalid_token", "Token missing, expired, or revoked")
     user = auth.get_user(session["user_id"])

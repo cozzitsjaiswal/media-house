@@ -205,7 +205,9 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
 - `POST /api/auth/users/{id}/sessions/revoke` (admin only) revokes every live
   session of one account without changing its password or deactivating it, the
   surgical response to a suspected token leak; the account stays usable and a
-  new sign-in works immediately. It uses the same company-scoped target lookup
+  new sign-in works immediately. Only sessions that are still usable are
+  deleted and counted, so an expired or idle row is not reported as revoked;
+  the startup sweep removes it. It uses the same company-scoped target lookup
   as the other account-management routes (`404 user_not_found` for other
   tenants, identical to an unknown id) and returns `{"revoked": <count>}`. The
   change writes `sessions_revoked` and reports it with `X-Audit-Recorded`.

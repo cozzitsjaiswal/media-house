@@ -113,7 +113,7 @@ def expires_at(now: str | None = None, days: int = _TOKEN_TTL_DAYS) -> str:
     ).replace("+00:00", "Z")
 
 
-def idle_cutoff(seconds: int = SESSION_IDLE_SECONDS, now: str | None = None) -> str:
+def idle_cutoff(now: str | None = None, seconds: int = SESSION_IDLE_SECONDS) -> str:
     """Return the oldest ``last_seen_at`` a session may still have."""
     current = (
         datetime.fromisoformat(now.replace("Z", "+00:00"))

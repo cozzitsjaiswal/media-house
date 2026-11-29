@@ -628,11 +628,11 @@ def accept_invitation(
     # The store builds the audit row from the invitation it claims: the actor,
     # role and company are the invitation's, and the new user id exists only
     # inside the transaction.
-    audit_out: dict[str, dict] = {}
-    user = auth.accept_invitation(token, payload.password, audit_out=audit_out)
+    audit: dict = {}
+    user = auth.accept_invitation(token, payload.password, audit_out=audit)
     if user is None:
         raise bad_request("invalid_invitation", "Invitation is invalid or expired")
-    recorded = _write_audit(store, **audit_out["value"])
+    recorded = _write_audit(store, **audit)
     response.headers[AUDIT_HEADER] = "true" if recorded else "false"
     return {"user": _user_payload(user)}
 

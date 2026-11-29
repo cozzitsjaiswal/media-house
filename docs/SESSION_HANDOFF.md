@@ -1074,3 +1074,31 @@ invitation acceptance: actor, action, object type/id and the full metadata.
 | `.venv/bin/python -m pytest tests/test_api.py -q -k "audit or idle or session or invitation or register"` | 0 | 47 passed, 93 deselected, 10 subtests passed |
 | `.venv/bin/python -m pytest tests -q` | 0 | 244 passed, 51 skipped, 1 warning, 78 subtests passed |
 | `git diff --check` | 0 | clean |
+
+## 22. Bulk revocation counts only live sessions (P10D)
+
+**Behavior.** `delete_sessions_for_user` now deletes only rows that are live
+under the same expiry-plus-idle rule as authentication, so the returned and
+audited `revoked` count matches what the caller could actually see and end.
+Previously an idle row was deleted and counted, which made an admin revocation
+report sessions that were already unusable and made the logout path answer
+`204` for a token that no longer authenticated. Tests cover the admin bulk
+count with one idle and one live session, and a logout with an idle token
+answering `401` with no `logout_succeeded` row.
+
+**Review simplifications.** The idle clock is passed once: `idle_cutoff(now)`
+defaults to `SESSION_IDLE_SECONDS`, matching the `expires_at(now, days)` shape,
+and the callers no longer import the constant. The `COALESCE(last_seen_at,
+created_at)` fallback is gone from the four session queries and from
+`get_current_user`: the migration backfills the column and every insert sets
+it, so a NULL is treated as expired rather than silently revived. The
+invitation audit out-parameter is a plain dict updated in place instead of a
+`{"value": ...}` wrapper.
+
+**Verification (actual output).**
+
+| Command | Exit | Result |
+|---|---|---|
+| `.venv/bin/python -m pytest tests/test_api.py -q -k "bulk or logout or idle or session or audit or invitation"` | 0 | 45 passed, 97 deselected, 3 subtests passed |
+| `.venv/bin/python -m pytest tests -q` | 0 | 246 passed, 51 skipped, 1 warning, 78 subtests passed |
+| `git diff --check` | 0 | clean |

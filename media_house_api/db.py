@@ -19,7 +19,6 @@ from .security import (
     INVITATION_TTL_DAYS,
     PASSWORD_RESET_TTL_DAYS,
     canonical_email,
-    SESSION_IDLE_SECONDS,
     expires_at,
     hash_password,
     idle_cutoff,
@@ -240,9 +239,8 @@ class AuthStore:
         now = now_iso()
         with self.connection:
             self.connection.execute(
-                "DELETE FROM sessions WHERE expires_at <= ? OR "
-                "COALESCE(last_seen_at, created_at) <= ?",
-                (now, idle_cutoff(SESSION_IDLE_SECONDS, now)),
+                "DELETE FROM sessions WHERE expires_at <= ? OR last_seen_at <= ?",
+                (now, idle_cutoff(now)),
             )
             self.connection.execute(
                 "DELETE FROM invitations WHERE expires_at <= ?", (now,)
@@ -559,14 +557,19 @@ class AuthStore:
     def delete_sessions_for_user(
         self, user_id: int, *, audit: dict | None = None
     ) -> int:
-        """Delete every session of one account, auditing the revocation.
+        """Delete every live session of one account, auditing the revocation.
 
-        The audit row commits with the delete. When nothing was live there is
-        no state change to record, so the row is skipped.
+        Only live rows are deleted, so the count matches what the caller could
+        see and end; an expired or idle row is already unusable and is left to
+        the startup sweep. The audit row commits with the delete, and is
+        skipped when nothing was live because there is no state change.
         """
+        now = now_iso()
         with self.connection:
             cursor = self.connection.execute(
-                "DELETE FROM sessions WHERE user_id = ?", (user_id,)
+                "DELETE FROM sessions WHERE user_id = ? AND expires_at > ? "
+                "AND last_seen_at > ?",
+                (user_id, now, idle_cutoff(now)),
             )
             if audit is not None and cursor.rowcount:
                 audit["metadata"]["revoked"] = cursor.rowcount
@@ -579,10 +582,10 @@ class AuthStore:
         """List live sessions, optionally narrowed to one company or account.
 
         Expired and idle rows are filtered here so the listing and the
-        revocation endpoints agree on what an active session is. The bearer-token digest
-        is never selected: no client needs it, and it is better left in the
-        database than in a response body. ``user_id`` is the self-service
-        scope, applied in SQL like the company scope.
+        revocation endpoints agree on what an active session is. The
+        bearer-token digest is never selected: no client needs it, and it is
+        better left in the database than in a response body. ``user_id`` is the
+        self-service scope, applied in SQL like the company scope.
         """
         query = """
             SELECT s.id, s.user_id, u.email AS user_email, u.company_id,
@@ -590,10 +593,10 @@ class AuthStore:
               FROM sessions s
               JOIN users u ON u.id = s.user_id
              WHERE s.expires_at > ?
-               AND COALESCE(s.last_seen_at, s.created_at) > ?
+               AND s.last_seen_at > ?
         """
         now = now_iso()
-        params: list[Any] = [now, idle_cutoff(SESSION_IDLE_SECONDS, now)]
+        params: list[Any] = [now, idle_cutoff(now)]
         if company_id is not None:
             query += " AND u.company_id = ?"
             params.append(company_id)
@@ -627,12 +630,10 @@ class AuthStore:
               FROM sessions s
               JOIN users u ON u.id = s.user_id
              WHERE s.id = ? AND s.expires_at > ?
-               AND COALESCE(s.last_seen_at, s.created_at) > ?
+               AND s.last_seen_at > ?
         """
         now = now_iso()
-        params: list[Any] = [
-            session_id, now, idle_cutoff(SESSION_IDLE_SECONDS, now)
-        ]
+        params: list[Any] = [session_id, now, idle_cutoff(now)]
         if company_id is not None:
             query += " AND u.company_id = ?"
             params.append(company_id)
@@ -817,7 +818,7 @@ class AuthStore:
         self,
         token: str,
         password: str,
-        audit_out: dict[str, dict] | None = None,
+        audit_out: dict | None = None,
     ) -> dict | None:
         """Create the invited account; any invalid/used/expired/duplicate
         invitation returns ``None`` so callers cannot distinguish the reason.
@@ -879,7 +880,7 @@ class AuthStore:
                 }
                 self._record_audit(audit)
                 if audit_out is not None:
-                    audit_out["value"] = audit
+                    audit_out.update(audit)
         except (sqlite3.IntegrityError, _InvitationConsumed):
             return None
         return self.get_user(user_id)
