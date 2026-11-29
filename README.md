@@ -77,17 +77,19 @@ before it produces the runnable image.
 The REST API is mounted under `/api`. Accounts are managed by an administrator:
 
 - `POST /api/auth/login` returns a bearer token in the response body. Failures
-  are throttled: 5 failed attempts for one email address, or
-  20 from one client IP, within 15 minutes lock that key for 15 minutes. A
-  locked key receives `429` with a `Retry-After` header, even when the password
-  is correct, and a successful sign-in clears both counters. An unknown email
-  address still runs a full password-hash verification against a throwaway
-  value, so response timing does not reveal whether an account exists. The
-  counters live
-  in the API process: restarting resets them, and multiple workers do not share
-  them. The lockout check and the attempt count happen in one critical
-  section, so a burst of concurrent requests cannot all pass before any
-  failure is recorded.
+  are throttled per client address and per account within a 15-minute window:
+  5 failed attempts for one email from one client refuse that client for that
+  account, and 20 failures from one client IP refuse that address for 15
+  minutes. An account is locked for 15 minutes only when failures arrive from
+  at least 3 distinct client addresses, so one source cannot deny a known user
+  access. A refused attempt receives `429` with a `Retry-After` header, even
+  when the password is correct, and a successful sign-in clears both counters.
+  An unknown email address still runs a full password-hash verification
+  against a throwaway value, so response timing does not reveal whether an
+  account exists. The counters live in the API process: restarting resets
+  them, and multiple workers do not share them. The check, the reservation and
+  the failure count happen under one lock, so a burst of concurrent requests
+  cannot all pass before any failure is recorded.
 - Email addresses have one canonical form: surrounding whitespace is removed
   and the value is lowercased. Registration, sign-in, invitations and user
   lookups all compare that form, so `User@Example.com`, `user@example.com` and
@@ -125,6 +127,12 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
   that account returns `409 last_admin` and writes no audit row. The count is
   per company, so one tenant's administrators never satisfy another's, and the
   company-less install scope is guarded the same way.
+- `POST /api/auth/users/{id}/unlock-login` (admin only) clears the sign-in
+  throttle counters for one account, including every per-source counter, and
+  records `login_lockout_cleared` with `was_throttled`. The per-IP throttle is
+  not touched, so unlocking an account does not unthrottle the address that was
+  attacking it. Like the other account endpoints it is company-scoped
+  (`404 user_not_found` for other tenants) and idempotent.
 - `POST /api/auth/invitations` (admin only) creates a pending invitation for an
   `operator` or `viewer`; a scoped admin may only invite into its own company.
   The response is always `202 {"status": "invited"}` with no user lookup and no
@@ -235,8 +243,9 @@ administrator in `actor` and target identifiers in `metadata`. Sign-in records
 `login_succeeded` (the account in `actor`, plus `ip` and `user_agent`), every
 rejected sign-in — unknown address, wrong password or deactivated account —
 records `login_failed` (actor `unauthenticated`, with the
-submitted address and client address in `metadata`), the attempt that crosses a
-throttle threshold additionally records `login_locked_out`, and
+submitted address and client address in `metadata`), the attempt that crosses
+the account lockout threshold additionally records `login_locked_out`, an
+administrator clearing one records `login_lockout_cleared`, and
 `DELETE /api/auth/revoke` records `logout_succeeded`, and a user revoking one
 of their own sessions records `session_revoked_self` with that user as both
 actor and target. No row ever contains a

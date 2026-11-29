@@ -237,14 +237,14 @@ def login(
     # throttled attacker learns nothing new about the account. The attempt is
     # reserved in the same critical section as the check, so a burst of
     # concurrent guesses cannot all pass before any failure is recorded.
-    email_wait = email_throttle.reserve(email_key)
+    email_wait = email_throttle.reserve(email_key, source=client_ip)
     ip_wait = ip_throttle.reserve(client_ip)
     retry_after = max(email_wait, ip_wait)
     if retry_after:
         # Give back a reservation that will not be used; the refused key made
         # the decision.
         if not email_wait:
-            email_throttle.release(email_key)
+            email_throttle.release(email_key, source=client_ip)
         if not ip_wait:
             ip_throttle.release(client_ip)
         # The lockout was recorded when its threshold was crossed. Repeating a
@@ -266,11 +266,11 @@ def login(
     except BaseException:
         # An unexpected failure produced no sign-in outcome, so it must not
         # leave the reservations behind counting toward the threshold.
-        email_throttle.release(email_key)
+        email_throttle.release(email_key, source=client_ip)
         ip_throttle.release(client_ip)
         raise
     if result is None:
-        email_lock = email_throttle.record_failure(email_key)
+        email_lock = email_throttle.record_failure(email_key, source=client_ip)
         ip_lock = ip_throttle.record_failure(client_ip)
         # The submitted address is a claim, not a verified identity, so it goes
         # in metadata and the actor stays anonymous. Neither the password nor
@@ -417,6 +417,44 @@ def reactivate_user(
     )
     response.headers[AUDIT_HEADER] = "true" if recorded else "false"
     return _user_payload(updated)
+
+
+@router.post("/auth/users/{user_id}/unlock-login", status_code=200)
+def unlock_login(
+    user_id: int,
+    response: Response,
+    current: dict = Depends(admin_only()),
+    auth: AuthStore = Depends(get_auth),
+    store: MediaHouseStore = Depends(get_store),
+    email_throttle: LoginThrottle = Depends(get_login_email_throttle),
+) -> dict:
+    """Admin-only: clear the sign-in throttle counters for one account.
+
+    A distributed attack can still lock an account for the lockout window. This
+    clears the account-wide bucket and every per-source counter under it, so
+    the user can sign in again immediately. The per-address throttle is not
+    touched: unlocking an account must not also unthrottle the source that was
+    attacking it. Idempotent, and audited either way.
+    """
+    user = _scoped_target_user(user_id, current, auth)
+    email = canonical_email(user["email"])
+    was_throttled = email_throttle.clear(email)
+    recorded = _write_audit(
+        store,
+        actor=current["email"],
+        action="login_lockout_cleared",
+        object_type="user",
+        object_id=user_id,
+        metadata={
+            "actor_id": current["id"],
+            "target_email": user["email"],
+            "target_user_id": user["id"],
+            "company_id": user["company_id"],
+            "was_throttled": was_throttled,
+        },
+    )
+    response.headers[AUDIT_HEADER] = "true" if recorded else "false"
+    return {"email": user["email"], "cleared": was_throttled}
 
 
 @router.patch("/auth/users/{user_id}/role", status_code=200)

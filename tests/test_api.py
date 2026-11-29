@@ -24,6 +24,7 @@ from media_house.store import REQUIRED_COLUMNS, MediaHouseStore, ParsedLead
 from media_house_api.config import Settings, validate_prod_settings
 from media_house_api.db import AuthStore, LastAdminError  # noqa: E402
 from media_house_api.main import create_app  # noqa: E402
+from media_house_api.throttle import EMAIL_MAX_FAILURES_PER_SOURCE  # noqa: E402
 from media_house_api.security import hash_token, now_iso
 
 import sqlite3  # stdlib
@@ -289,16 +290,19 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(events[0]["metadata"]["reason"], "invalid_credentials")
         self.assertNotIn("bad-password", repr(events[0]))
 
-    def test_lockout_is_audited_when_the_threshold_is_crossed(self):
+    def test_distributed_failures_lock_the_account_and_are_audited(self):
         admin = self.admin_headers()
-        for _ in range(4):
-            self.assertEqual(
-                self.client.post(
-                    "/api/auth/login",
-                    json={"email": "throttle-audit@local", "password": "bad"},
-                ).status_code,
-                401,
-            )
+        throttle = self.client.app.state.login_email_throttle
+        # Four failures from two other sources do not lock the account, so the
+        # single-source case below is what the previous policy got wrong.
+        for source in ("198.51.100.1", "198.51.100.2"):
+            for _ in range(2):
+                self.assertEqual(
+                    throttle.record_failure("throttle-audit@local", source=source),
+                    0,
+                )
+        # The next failure arrives from a third source and crosses the account
+        # threshold, so that attempt is the one the audit records.
         locked = self.client.post(
             "/api/auth/login",
             json={"email": "throttle-audit@local", "password": "bad"},
@@ -323,10 +327,12 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertTrue(events[0]["metadata"]["email_locked"])
         self.assertGreaterEqual(events[0]["metadata"]["retry_after"], 1)
 
+        # Only the attempt made through the API is a login; the four seeded
+        # failures came from the throttle directly.
         failures = self.client.get(
             "/api/audit-events?action=login_failed", headers=admin
         ).json()
-        self.assertEqual(len(failures), 5, failures)
+        self.assertEqual(len(failures), 1, failures)
 
     def test_logout_is_audited(self):
         admin = self.admin_headers()
@@ -944,7 +950,7 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(login.status_code, 200, login.text)
         headers = {"Authorization": f"Bearer {login.json()['token']}"}
 
-        for _ in range(4):
+        for _ in range(5):
             rejected = self.client.post(
                 "/api/auth/password-change",
                 json={"current_password": "wrong-guess", "new_password": "new-password-1"},
@@ -955,8 +961,8 @@ class APIHighLevelTest(unittest.TestCase):
                 rejected.json()["detail"]["code"], "invalid_current_password"
             )
 
-        # The fifth wrong guess locks the key, and the correct password is
-        # refused while the lockout is active, exactly like sign-in.
+        # Five failures fill this source's quota; the next guess is refused, and
+        # so is the correct password until the window frees a slot.
         locked = self.client.post(
             "/api/auth/password-change",
             json={"current_password": "wrong-guess", "new_password": "new-password-1"},
@@ -1054,7 +1060,7 @@ class APIHighLevelTest(unittest.TestCase):
             ).status_code,
             201,
         )
-        for _ in range(4):
+        for _ in range(EMAIL_MAX_FAILURES_PER_SOURCE):
             self.assertEqual(
                 self.client.post(
                     "/api/auth/login", json={"email": "throttle@local", "password": "bad"}
@@ -1062,6 +1068,8 @@ class APIHighLevelTest(unittest.TestCase):
                 401,
             )
 
+        # The source has spent its quota for this account; the next guess is
+        # refused before the password is checked.
         locked = self.client.post(
             "/api/auth/login", json={"email": "throttle@local", "password": "bad"}
         )
@@ -1069,7 +1077,8 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(locked.json()["detail"]["code"], "too_many_attempts")
         self.assertGreaterEqual(int(locked.headers["Retry-After"]), 1)
 
-        # Even the correct password is refused while the lockout is active.
+        # Even the correct password is refused from that source while its
+        # quota is spent.
         self.assertEqual(
             self.client.post(
                 "/api/auth/login", json={"email": "throttle@local", "password": "correct-horse"}
@@ -1168,7 +1177,7 @@ class APIHighLevelTest(unittest.TestCase):
 
         # Unknown addresses are throttled identically, so the lockout cannot be
         # used to learn whether an account exists.
-        for _ in range(4):
+        for _ in range(EMAIL_MAX_FAILURES_PER_SOURCE):
             self.assertEqual(
                 self.client.post(
                     "/api/auth/login", json={"email": "ghost@local", "password": "bad"}
@@ -1180,6 +1189,131 @@ class APIHighLevelTest(unittest.TestCase):
                 "/api/auth/login", json={"email": "ghost@local", "password": "bad"}
             ).status_code,
             429,
+        )
+
+    def test_failures_from_one_source_cannot_lock_out_an_account(self):
+        admin = self.admin_headers()
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/register",
+                json={
+                    "email": "victim@local",
+                    "password": "correct-horse",
+                    "name": "Victim",
+                    "role": "viewer",
+                },
+                headers=admin,
+            ).status_code,
+            201,
+        )
+        throttle = self.client.app.state.login_email_throttle
+        for _ in range(EMAIL_MAX_FAILURES_PER_SOURCE):
+            self.assertEqual(
+                throttle.record_failure("victim@local", source="198.51.100.9"), 0
+            )
+        # The attacking source has spent its quota for this account...
+        self.assertGreaterEqual(
+            throttle.reserve("victim@local", source="198.51.100.9"), 1
+        )
+        # ...but the account itself is not locked, so the user signs in normally.
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login",
+                json={"email": "victim@local", "password": "correct-horse"},
+            ).status_code,
+            200,
+        )
+
+    def test_admin_unlock_clears_a_distributed_lockout(self):
+        admin = self.admin_headers()
+        registered = self.client.post(
+            "/api/auth/register",
+            json={
+                "email": "unlock@local",
+                "password": "correct-horse",
+                "name": "Unlock",
+                "role": "viewer",
+            },
+            headers=admin,
+        )
+        self.assertEqual(registered.status_code, 201, registered.text)
+        user = registered.json()["user"]
+        throttle = self.client.app.state.login_email_throttle
+        for source in ("198.51.100.1", "198.51.100.2"):
+            for _ in range(2):
+                throttle.record_failure("unlock@local", source=source)
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login",
+                json={"email": "unlock@local", "password": "bad"},
+            ).status_code,
+            429,
+        )
+
+        unlocked = self.client.post(
+            f"/api/auth/users/{user['id']}/unlock-login", headers=admin
+        )
+        self.assertEqual(unlocked.status_code, 200, unlocked.text)
+        self.assertTrue(unlocked.json()["cleared"])
+        self.assertEqual(unlocked.headers["X-Audit-Recorded"], "true")
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login",
+                json={"email": "unlock@local", "password": "correct-horse"},
+            ).status_code,
+            200,
+        )
+        # Idempotent: nothing is left to clear.
+        again = self.client.post(
+            f"/api/auth/users/{user['id']}/unlock-login", headers=admin
+        )
+        self.assertEqual(again.status_code, 200, again.text)
+        self.assertFalse(again.json()["cleared"])
+
+        events = self.client.get(
+            "/api/audit-events?action=login_lockout_cleared", headers=admin
+        ).json()
+        self.assertEqual(len(events), 2, events)
+        self.assertEqual(
+            sorted(event["metadata"]["was_throttled"] for event in events),
+            [False, True],
+        )
+        for event in events:
+            self.assertEqual(event["actor"], ADMIN_EMAIL)
+            self.assertEqual(event["object_id"], user["id"])
+            self.assertEqual(event["metadata"]["target_email"], "unlock@local")
+
+    def test_scoped_admin_unlocks_only_its_own_tenant(self):
+        headers, alice = self._two_tenant_fixture()
+        scoped = self._scoped_admin(headers)
+        beta = self._register_user(headers, "beta-unlock@local", company_id=2)
+
+        self.assertEqual(
+            self.client.post(
+                f"/api/auth/users/{beta['id']}/unlock-login", headers=scoped
+            ).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/users/9999/unlock-login", headers=scoped
+            ).json(),
+            self.client.post(
+                f"/api/auth/users/{beta['id']}/unlock-login", headers=scoped
+            ).json(),
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/api/auth/users/{beta['id']}/unlock-login", headers=alice
+            ).status_code,
+            403,
+        )
+        local = self._register_user(headers, "local-unlock@local", company_id=1)
+        self.assertEqual(
+            self.client.post(
+                f"/api/auth/users/{local['id']}/unlock-login", headers=scoped
+            ).status_code,
+            200,
         )
 
     def test_scoped_admin_cannot_reset_other_tenants(self):

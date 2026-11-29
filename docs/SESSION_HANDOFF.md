@@ -803,3 +803,61 @@ earlier read-then-write guard it fails on every attempt (5/5).
 `git diff --check` is clean. Not verified: no live server was exercised; the
 guard is covered through the in-process `TestClient` and two local SQLite
 connections, not a multi-process deployment.
+
+## 17. A single source cannot lock an account out (P10D)
+
+Five bad passwords from one connection used to lock the *account* for 15
+minutes, so an anonymous attacker could keep any known user signed out with
+five requests per window, and the victim's correct password was refused with
+`429`. The email throttle now records the client address of every failure.
+
+**Policy.** `build_email_throttle()` sets `per_source_max_failures=5` and
+`lockout_min_sources=3`. A source that reaches five failures for an account is
+refused for that account until its oldest counted failure leaves the 15-minute
+window (`_source_wait()`), but the account itself is locked for 15 minutes only
+when failures arrive from at least three distinct client addresses. A source
+that has spent its quota therefore never closes the account to anyone else. The
+per-IP policy is unchanged (20 failures, 15-minute lockout), and the
+password-change endpoint shares the email throttle and its per-source limit.
+
+**Reservation cap.** `reserve()` caps attempts *in flight* (`sum(pending)`) at
+`max_failures`, not attempts already resolved. Counting resolved failures there
+would recreate the same denial: five failures from one source would have
+refused every other source with a one-second `Retry-After`.
+
+**Unlock.** `POST /api/auth/users/{id}/unlock-login` clears an account's bucket,
+per-source counters included, and returns `{"email", "cleared"}`;
+`LoginThrottle.clear()` now reports whether it removed anything. The route is
+admin-only, company-scoped through `_scoped_target_user` (another tenant's id
+answers `404` like a missing one), idempotent, and audited as
+`login_lockout_cleared` with `was_throttled`. The per-address throttle is
+deliberately untouched, so unlocking an account cannot unthrottle the address
+that was attacking it.
+
+**Tests.** `tests/test_throttle.py`:
+`test_one_source_cannot_lock_the_account` (five failures from one source refuse
+that source only), `test_account_locks_only_across_distinct_sources` (the fifth
+failure from a third source locks), `test_a_refused_source_recovers_as_the_window_moves`,
+`test_clear_forgets_distributed_failures`.
+`tests/test_api.py`:
+`test_failures_from_one_source_cannot_lock_out_an_account` (five injected
+failures from another address, then the user signs in normally),
+`test_admin_unlock_clears_a_distributed_lockout` (429, unlock, sign-in, second
+unlock reports `cleared: false`, two audit rows),
+`test_scoped_admin_unlocks_only_its_own_tenant` (`404` for another tenant, `403`
+for an operator, `200` inside the tenant),
+`test_distributed_failures_lock_the_account_and_are_audited` (seeded failures
+from two sources, the API failure from a third crosses the threshold and writes
+the single `login_locked_out` row). The single-source login and password-change
+tests now expect five counted failures followed by a refused sixth attempt.
+
+**Verification (actual output).**
+
+| Command | Exit | Result |
+|---|---|---|
+| `.venv/bin/python -m pytest tests/test_throttle.py -q` | 0 | 14 passed |
+| `.venv/bin/python -m pytest tests/test_api.py -q -k "one_source_cannot_lock_out or admin_unlock or scoped_admin_unlocks or distributed_failures_lock or lockout or throttle or unlock or password_change"` | 0 | 12 passed, 113 deselected |
+| `.venv/bin/python -m pytest tests -q` | 0 | 222 passed, 51 skipped, 1 warning, 78 subtests passed |
+
+`git diff --check` is clean. Not verified: no live server or multi-process
+deployment; counters still reset on restart and are not shared between workers.

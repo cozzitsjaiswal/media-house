@@ -16,6 +16,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from media_house_api.throttle import (  # noqa: E402
     EMAIL_LOCKOUT_SECONDS,
     EMAIL_MAX_FAILURES,
+    EMAIL_MAX_FAILURES_PER_SOURCE,
+    EMAIL_WINDOW_SECONDS,
     IP_LOCKOUT_SECONDS,
     IP_MAX_FAILURES,
     LoginThrottle,
@@ -88,15 +90,73 @@ class LoginThrottleTest(unittest.TestCase):
         self.throttle.clear("a")
         self.assertEqual(wait_for(self.throttle, "a"), 0)
 
-    def test_email_policy_uses_five_failures(self):
+    def test_one_source_cannot_lock_the_account(self):
         throttle = build_email_throttle(clock=self.clock)
-        for _ in range(EMAIL_MAX_FAILURES - 1):
-            self.assertEqual(throttle.record_failure("someone@local"), 0)
-        self.assertEqual(
-            throttle.record_failure("someone@local"), EMAIL_LOCKOUT_SECONDS
+        for _ in range(EMAIL_MAX_FAILURES_PER_SOURCE):
+            self.assertEqual(
+                throttle.record_failure("someone@local", source="198.51.100.1"), 0
+            )
+        # The attacking source has spent its quota for this account...
+        self.assertGreaterEqual(
+            throttle.reserve("someone@local", source="198.51.100.1"), 1
         )
-        throttle.clear("someone@local")
-        self.assertEqual(wait_for(throttle, "someone@local"), 0)
+        # ...but a different source is still allowed: the account is not locked.
+        self.assertEqual(
+            throttle.reserve("someone@local", source="198.51.100.2"), 0
+        )
+        throttle.release("someone@local", source="198.51.100.2")
+
+    def test_account_locks_only_across_distinct_sources(self):
+        throttle = build_email_throttle(clock=self.clock)
+        for source in ("198.51.100.1", "198.51.100.2"):
+            for _ in range(2):
+                self.assertEqual(
+                    throttle.record_failure("someone@local", source=source), 0
+                )
+        # The fifth failure arrives from a third source and locks the account.
+        self.assertEqual(
+            throttle.record_failure("someone@local", source="198.51.100.3"),
+            EMAIL_LOCKOUT_SECONDS,
+        )
+        self.assertEqual(
+            throttle.reserve("someone@local", source="198.51.100.4"),
+            EMAIL_LOCKOUT_SECONDS,
+        )
+        self.assertTrue(throttle.clear("someone@local"))
+        self.assertEqual(
+            throttle.reserve("someone@local", source="198.51.100.4"), 0
+        )
+        throttle.release("someone@local", source="198.51.100.4")
+
+    def test_a_refused_source_recovers_as_the_window_moves(self):
+        throttle = build_email_throttle(clock=self.clock)
+        for _ in range(EMAIL_MAX_FAILURES_PER_SOURCE):
+            throttle.record_failure("someone@local", source="198.51.100.1")
+        self.assertGreaterEqual(
+            throttle.reserve("someone@local", source="198.51.100.1"), 1
+        )
+        self.clock.advance(EMAIL_WINDOW_SECONDS)
+        self.assertEqual(
+            throttle.reserve("someone@local", source="198.51.100.1"), 0
+        )
+        throttle.release("someone@local", source="198.51.100.1")
+
+    def test_clear_forgets_distributed_failures(self):
+        throttle = build_email_throttle(clock=self.clock)
+        for index in range(EMAIL_MAX_FAILURES - 1):
+            self.assertEqual(
+                throttle.record_failure(
+                    "someone@local", source=f"198.51.100.{index}"
+                ),
+                0,
+            )
+        self.assertEqual(
+            throttle.record_failure("someone@local", source="198.51.100.9"),
+            EMAIL_LOCKOUT_SECONDS,
+        )
+        self.assertTrue(throttle.clear("someone@local"))
+        self.assertEqual(throttle.reserve("someone@local", source="198.51.100.9"), 0)
+        throttle.release("someone@local", source="198.51.100.9")
 
     def test_ip_policy_threshold_is_twenty(self):
         throttle = build_ip_throttle(clock=self.clock)
