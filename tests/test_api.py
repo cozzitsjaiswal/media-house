@@ -937,22 +937,27 @@ class APIHighLevelTest(unittest.TestCase):
             {"actor_id": user_id, "company_id": None, "revoked_sessions": 1},
         )
 
-    def _failing_audit(self, auth):
-        return mock.patch.object(
-            auth, "_record_audit", side_effect=RuntimeError("audit down")
-        )
+    def _break_audit_table(self, auth):
+        """Drop the real ``auth_audit`` table and return a 500-reporting client.
+
+        The INSERT itself then fails, so the rollback under test is the one the
+        transaction really performs rather than a mocked exception.
+        """
+        auth.connection.execute("DROP TABLE auth_audit")
+        auth.connection.commit()
+        return TestClient(self.client.app, raise_server_exceptions=False)
 
     def test_role_change_rolls_back_when_the_audit_write_fails(self):
         headers, _alice = self._two_tenant_fixture()
         user = self._register_user(headers, "audit-role@local", company_id=1)
         auth = self.client.app.state.auth
-        with self._failing_audit(auth):
-            with self.assertRaises(RuntimeError):
-                self.client.patch(
-                    f"/api/auth/users/{user['id']}/role",
-                    json={"role": "operator"},
-                    headers=headers,
-                )
+        client = self._break_audit_table(auth)
+        response = client.patch(
+            f"/api/auth/users/{user['id']}/role",
+            json={"role": "operator"},
+            headers=headers,
+        )
+        self.assertEqual(response.status_code, 500, response.text)
         # The change and its audit row share a transaction, so neither lands.
         self.assertEqual(auth.get_user(user["id"])["role"], "viewer")
 
@@ -960,11 +965,11 @@ class APIHighLevelTest(unittest.TestCase):
         headers, _alice = self._two_tenant_fixture()
         user = self._register_user(headers, "audit-off@local", company_id=1)
         auth = self.client.app.state.auth
-        with self._failing_audit(auth):
-            with self.assertRaises(RuntimeError):
-                self.client.post(
-                    f"/api/auth/users/{user['id']}/deactivate", headers=headers
-                )
+        client = self._break_audit_table(auth)
+        response = client.post(
+            f"/api/auth/users/{user['id']}/deactivate", headers=headers
+        )
+        self.assertEqual(response.status_code, 500, response.text)
         self.assertIsNone(auth.get_user(user["id"])["deactivated_at"])
 
     def test_password_change_rolls_back_when_the_audit_write_fails(self):
@@ -993,16 +998,16 @@ class APIHighLevelTest(unittest.TestCase):
         headers = {"Authorization": f"Bearer {login.json()['token']}"}
         auth = self.client.app.state.auth
         before = auth.get_user(user_id)["password_hash"]
-        with self._failing_audit(auth):
-            with self.assertRaises(RuntimeError):
-                self.client.post(
-                    "/api/auth/password-change",
-                    json={
-                        "current_password": "correct-horse",
-                        "new_password": "new-password-1",
-                    },
-                    headers=headers,
-                )
+        client = self._break_audit_table(auth)
+        response = client.post(
+            "/api/auth/password-change",
+            json={
+                "current_password": "correct-horse",
+                "new_password": "new-password-1",
+            },
+            headers=headers,
+        )
+        self.assertEqual(response.status_code, 500, response.text)
         self.assertEqual(auth.get_user(user_id)["password_hash"], before)
         # The other sessions were deleted in the same transaction, so they
         # survive the rollback too.
@@ -1028,11 +1033,11 @@ class APIHighLevelTest(unittest.TestCase):
         token = login.json()["token"]
         auth = self.client.app.state.auth
         session_id = auth.get_session_by_token(token)["id"]
-        with self._failing_audit(auth):
-            with self.assertRaises(RuntimeError):
-                self.client.post(
-                    f"/api/auth/sessions/{session_id}/revoke", headers=admin
-                )
+        client = self._break_audit_table(auth)
+        response = client.post(
+            f"/api/auth/sessions/{session_id}/revoke", headers=admin
+        )
+        self.assertEqual(response.status_code, 500, response.text)
         self.assertIsNotNone(auth.get_session(session_id))
         self.assertEqual(
             self.client.get(
@@ -1052,13 +1057,13 @@ class APIHighLevelTest(unittest.TestCase):
         token = login.json()["token"]
         auth = self.client.app.state.auth
         before = auth.get_user(user["id"])["password_hash"]
-        with self._failing_audit(auth):
-            with self.assertRaises(RuntimeError):
-                self.client.post(
-                    "/api/auth/reset-password",
-                    json={"email": "audit-reset@local", "password": "new-password-1"},
-                    headers=headers,
-                )
+        client = self._break_audit_table(auth)
+        response = client.post(
+            "/api/auth/reset-password",
+            json={"email": "audit-reset@local", "password": "new-password-1"},
+            headers=headers,
+        )
+        self.assertEqual(response.status_code, 500, response.text)
         self.assertEqual(auth.get_user(user["id"])["password_hash"], before)
         # The reset also drops every session in the same transaction.
         self.assertEqual(

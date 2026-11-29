@@ -987,9 +987,10 @@ the redemption transaction; a stale token still answers the same `400` and
 writes no row. `session_revoked_self` rows now also carry `target_user_id` and
 `target_email`, because the store records the session's owner.
 
-**Tests.** `tests/test_api.py` adds five rollback tests through a shared
-`_failing_audit` patcher that makes `AuthStore._record_audit` raise, asserting
-the exception plus the unchanged state: role still `viewer`, `deactivated_at`
+**Tests.** `tests/test_api.py` adds five rollback tests that drop the real
+`auth_audit` table, so the transaction's `INSERT` fails on its own and the
+endpoint answers `500` through a non-raising client; each also asserts the
+unchanged state: role still `viewer`, `deactivated_at`
 still `NULL`, self-service password hash unchanged with all three sessions
 intact, revoked session still valid, and an admin reset leaving the old hash and
 the caller's session in place.
@@ -1007,6 +1008,6 @@ for the added target fields.
 | `.venv/bin/python -m pytest tests -q` | 0 | 236 passed, 51 skipped, 1 warning, 78 subtests passed |
 | `git diff --check` | 0 | clean |
 
-Not verified: no fault injection at the SQLite file level (the tests raise from
-`_record_audit`, not from a read-only or full disk), and the CRM mirror remains
-untested against a mid-write crash.
+Not verified: the tests make the `INSERT` fail by dropping the table, not by a
+read-only or full disk, and the CRM mirror remains untested against a mid-write
+crash.
