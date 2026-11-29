@@ -129,9 +129,12 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
   company-less install scope is guarded the same way.
 - `POST /api/auth/users/{id}/unlock-login` (admin only) clears the sign-in
   throttle counters for one account, including every per-source counter, and
-  records `login_lockout_cleared` with `was_throttled`. The per-IP throttle is
-  not touched, so unlocking an account does not unthrottle the address that was
-  attacking it. Like the other account endpoints it is company-scoped
+  returns `{"email", "was_throttled"}`. The flag is true only when an attempt
+  would actually have been refused — an active account lockout, or a source
+  that spent its quota — not merely because counters existed; the same value is
+  recorded as `login_lockout_cleared` with `was_throttled`. The per-IP throttle
+  is not touched, so unlocking an account does not unthrottle the address that
+  was attacking it. Like the other account endpoints it is company-scoped
   (`404 user_not_found` for other tenants) and idempotent.
 - `POST /api/auth/invitations` (admin only) creates a pending invitation for an
   `operator` or `viewer`; a scoped admin may only invite into its own company.

@@ -826,8 +826,10 @@ would recreate the same denial: five failures from one source would have
 refused every other source with a one-second `Retry-After`.
 
 **Unlock.** `POST /api/auth/users/{id}/unlock-login` clears an account's bucket,
-per-source counters included, and returns `{"email", "cleared"}`;
-`LoginThrottle.clear()` now reports whether it removed anything. The route is
+per-source counters included, and returns `{"email", "was_throttled"}`;
+`LoginThrottle.clear()` reports whether an attempt would have been refused at
+that moment (an active account lockout, or a source that spent its quota), not
+merely whether counters existed. The route is
 admin-only, company-scoped through `_scoped_target_user` (another tenant's id
 answers `404` like a missing one), idempotent, and audited as
 `login_lockout_cleared` with `was_throttled`. The per-address throttle is
@@ -838,12 +840,15 @@ that was attacking it.
 `test_one_source_cannot_lock_the_account` (five failures from one source refuse
 that source only), `test_account_locks_only_across_distinct_sources` (the fifth
 failure from a third source locks), `test_a_refused_source_recovers_as_the_window_moves`,
-`test_clear_forgets_distributed_failures`.
+`test_clear_forgets_distributed_failures`,
+`test_clear_reports_whether_attempts_were_refused` (a few failures report
+`False`; a spent source quota reports `True`).
 `tests/test_api.py`:
 `test_failures_from_one_source_cannot_lock_out_an_account` (five injected
 failures from another address, then the user signs in normally),
-`test_admin_unlock_clears_a_distributed_lockout` (429, unlock, sign-in, second
-unlock reports `cleared: false`, two audit rows),
+`test_admin_unlock_clears_a_distributed_lockout` (429, unlock reporting
+`was_throttled: true`, sign-in, second unlock reporting `was_throttled: false`,
+two audit rows),
 `test_scoped_admin_unlocks_only_its_own_tenant` (`404` for another tenant, `403`
 for an operator, `200` inside the tenant),
 `test_distributed_failures_lock_the_account_and_are_audited` (seeded failures
@@ -855,9 +860,9 @@ tests now expect five counted failures followed by a refused sixth attempt.
 
 | Command | Exit | Result |
 |---|---|---|
-| `.venv/bin/python -m pytest tests/test_throttle.py -q` | 0 | 14 passed |
-| `.venv/bin/python -m pytest tests/test_api.py -q -k "one_source_cannot_lock_out or admin_unlock or scoped_admin_unlocks or distributed_failures_lock or lockout or throttle or unlock or password_change"` | 0 | 12 passed, 113 deselected |
-| `.venv/bin/python -m pytest tests -q` | 0 | 222 passed, 51 skipped, 1 warning, 78 subtests passed |
+| `.venv/bin/python -m pytest tests/test_throttle.py -q` | 0 | 15 passed |
+| `.venv/bin/python -m pytest tests/test_api.py -q -k "unlock or distributed_failures_lock or one_source_cannot_lock_out or lockout or throttle"` | 0 | 9 passed, 116 deselected |
+| `.venv/bin/python -m pytest tests -q` | 0 | 223 passed, 51 skipped, 1 warning, 78 subtests passed |
 
 `git diff --check` is clean. Not verified: no live server or multi-process
 deployment; counters still reset on restart and are not shared between workers.

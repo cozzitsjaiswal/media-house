@@ -1254,7 +1254,7 @@ class APIHighLevelTest(unittest.TestCase):
             f"/api/auth/users/{user['id']}/unlock-login", headers=admin
         )
         self.assertEqual(unlocked.status_code, 200, unlocked.text)
-        self.assertTrue(unlocked.json()["cleared"])
+        self.assertTrue(unlocked.json()["was_throttled"])
         self.assertEqual(unlocked.headers["X-Audit-Recorded"], "true")
         self.assertEqual(
             self.client.post(
@@ -1263,12 +1263,12 @@ class APIHighLevelTest(unittest.TestCase):
             ).status_code,
             200,
         )
-        # Idempotent: nothing is left to clear.
+        # Idempotent, and nothing is left to clear.
         again = self.client.post(
             f"/api/auth/users/{user['id']}/unlock-login", headers=admin
         )
         self.assertEqual(again.status_code, 200, again.text)
-        self.assertFalse(again.json()["cleared"])
+        self.assertFalse(again.json()["was_throttled"])
 
         events = self.client.get(
             "/api/audit-events?action=login_lockout_cleared", headers=admin

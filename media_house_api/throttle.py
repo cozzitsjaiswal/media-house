@@ -147,14 +147,35 @@ class LoginThrottle:
             return 0
 
     def clear(self, key: str) -> bool:
-        """Forget a key and every source under it; report whether it existed."""
+        """Forget a key and every source under it.
+
+        Reports whether the throttle would have refused an attempt at that
+        moment: an active account lockout or a source that spent its quota. A
+        key that merely holds a few failures reports ``False``.
+        """
         with self._mutex:
-            return self._buckets.pop(key, None) is not None
+            bucket = self._buckets.pop(key, None)
+            if bucket is None:
+                return False
+            return self._refusing(bucket, self._clock())
 
     def _lockout_remaining(self, bucket: _Bucket, now: float) -> int:
         if bucket.locked_until <= now:
             return 0
         return max(1, int(math.ceil(bucket.locked_until - now)))
+
+    def _refusing(self, bucket: _Bucket, now: float) -> bool:
+        """Whether any attempt against this bucket would be refused now."""
+        if self._lockout_remaining(bucket, now):
+            return True
+        if self._per_source is None:
+            return False
+        cutoff = now - self._window
+        counts = dict(bucket.pending)
+        for stamp, origin in bucket.failures:
+            if stamp > cutoff:
+                counts[origin] = counts.get(origin, 0) + 1
+        return any(count >= self._per_source for count in counts.values())
 
     def _source_wait(self, bucket: _Bucket, source: str, now: float) -> int:
         """Seconds this source must wait for the key, ignoring the lockout."""
@@ -168,8 +189,7 @@ class LoginThrottle:
             # Only in-flight attempts fill the quota; they resolve shortly.
             return 1
         # A slot frees up when the oldest counted failure leaves the window.
-        blocking = stamps[len(stamps) - self._per_source]
-        return max(1, int(math.ceil(blocking + self._window - now)))
+        return max(1, int(math.ceil(stamps[-self._per_source] + self._window - now)))
 
     def _unreserve(self, bucket: _Bucket, source: str) -> None:
         count = bucket.pending.get(source, 0)

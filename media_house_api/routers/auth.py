@@ -454,7 +454,7 @@ def unlock_login(
         },
     )
     response.headers[AUDIT_HEADER] = "true" if recorded else "false"
-    return {"email": user["email"], "cleared": was_throttled}
+    return {"email": user["email"], "was_throttled": was_throttled}
 
 
 @router.patch("/auth/users/{user_id}/role", status_code=200)

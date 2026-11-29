@@ -141,6 +141,18 @@ class LoginThrottleTest(unittest.TestCase):
         )
         throttle.release("someone@local", source="198.51.100.1")
 
+    def test_clear_reports_whether_attempts_were_refused(self):
+        throttle = build_email_throttle(clock=self.clock)
+        # A few failures still allow attempts, so nothing was throttled.
+        for _ in range(EMAIL_MAX_FAILURES_PER_SOURCE - 1):
+            throttle.record_failure("someone@local", source="198.51.100.1")
+        self.assertFalse(throttle.clear("someone@local"))
+        # A source that spent its quota is actually refused.
+        for _ in range(EMAIL_MAX_FAILURES_PER_SOURCE):
+            throttle.record_failure("someone@local", source="198.51.100.1")
+        self.assertTrue(throttle.clear("someone@local"))
+        self.assertFalse(throttle.clear("someone@local"))
+
     def test_clear_forgets_distributed_failures(self):
         throttle = build_email_throttle(clock=self.clock)
         for index in range(EMAIL_MAX_FAILURES - 1):
