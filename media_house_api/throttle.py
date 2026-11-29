@@ -55,6 +55,8 @@ CREATE INDEX IF NOT EXISTS login_throttle_failures_recent
     ON login_throttle_failures (scope, subject, failed_at);
 CREATE INDEX IF NOT EXISTS login_throttle_failures_source
     ON login_throttle_failures (scope, subject, source, failed_at);
+CREATE INDEX IF NOT EXISTS login_throttle_failures_expiry
+    ON login_throttle_failures (scope, failed_at);
 
 CREATE TABLE IF NOT EXISTS login_throttle_locks (
     scope TEXT NOT NULL,
@@ -70,8 +72,6 @@ CREATE TABLE IF NOT EXISTS login_throttle_pending (
     source TEXT NOT NULL,
     reserved_at REAL NOT NULL
 );
-CREATE INDEX IF NOT EXISTS login_throttle_pending_subject
-    ON login_throttle_pending (scope, subject);
 CREATE INDEX IF NOT EXISTS login_throttle_pending_source
     ON login_throttle_pending (scope, subject, source);
 """
@@ -233,7 +233,13 @@ class LoginThrottle:
         except BaseException:
             self._connection.execute("ROLLBACK")
             raise
-        self._connection.execute("COMMIT")
+        try:
+            self._connection.execute("COMMIT")
+        except BaseException:
+            # Leave the connection usable rather than inside a half-closed
+            # transaction that would fail every later BEGIN.
+            self._connection.execute("ROLLBACK")
+            raise
 
     def _prune(self, conn: sqlite3.Connection, now: float) -> None:
         conn.execute(
@@ -252,15 +258,12 @@ class LoginThrottle:
     def _release_one(
         self, conn: sqlite3.Connection, subject: str, source: str
     ) -> None:
-        row = conn.execute(
+        conn.execute(
+            "DELETE FROM login_throttle_pending WHERE id = ("
             "SELECT id FROM login_throttle_pending "
-            "WHERE scope = ? AND subject = ? AND source = ? ORDER BY id LIMIT 1",
+            "WHERE scope = ? AND subject = ? AND source = ? ORDER BY id LIMIT 1)",
             (self._scope, subject, source),
-        ).fetchone()
-        if row is not None:
-            conn.execute(
-                "DELETE FROM login_throttle_pending WHERE id = ?", (row["id"],)
-            )
+        )
 
     def _lock_wait(
         self, conn: sqlite3.Connection, subject: str, now: float

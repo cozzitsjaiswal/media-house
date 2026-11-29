@@ -880,38 +880,55 @@ tables there: `login_throttle_failures(scope, subject, source, failed_at)`,
 `login_throttle_locks(scope, subject, locked_until)` and
 `login_throttle_pending(scope, subject, source, reserved_at)`. The schema is
 created with `CREATE ... IF NOT EXISTS` when a throttle opens, so it travels
-with the auth file and needs no separate migration; indexes cover
-`(scope, subject, failed_at)` and `(scope, subject, source, failed_at)`. The two
-policies are separated by `scope` (`"email"`, `"ip"`), so an address string can
-never collide with an email.
+with the auth file and needs no separate migration. Indexes cover
+`(scope, subject, failed_at)` for counting, `(scope, subject, source, failed_at)`
+for the per-source quota, and `(scope, failed_at)` for the expiry sweep, which
+deletes across every key in the scope. The two policies are separated by
+`scope` (`"email"`, `"ip"`), so an address string can never collide with an
+email. A review pass removed the `(scope, subject)` pending index because it is
+already the prefix of `(scope, subject, source)`.
 
 **Transactions.** Each public operation runs `BEGIN IMMEDIATE`, performs its
 reads and writes, and commits (rolling back on error). That serializes the
 check-and-reserve and count-and-lock sequences across processes; an in-process
 `threading.Lock` keeps one SQLite connection from being used by two threads at
 once, and SQLite's busy timeout makes a competing writer wait rather than fail.
+If the `COMMIT` itself fails, the transaction is rolled back so the connection
+stays usable instead of failing every later `BEGIN`.
 
 **Semantics preserved.** `reserve` checks the lockout, the per-source quota and
 the in-flight cap before writing a reservation; `release` deletes one
-reservation; `record_failure` resolves one reservation and either counts the
-failure or writes the lock and clears the key; `clear` reports whether an
-attempt would have been refused and deletes the key's rows. Expired failures,
-expired locks and reservations older than `PENDING_TTL_SECONDS` (2 minutes) are
-deleted on every operation. `PENDING_TTL_SECONDS` is what keeps a worker that
+reservation in a single statement; `record_failure` resolves one reservation and
+either counts the failure or writes the lock and clears the key; `clear` reports
+whether an attempt would have been refused and deletes the key's rows. Expired
+failures, expired locks and reservations older than `PENDING_TTL_SECONDS`
+(2 minutes) are deleted on every operation, for the whole scope, and
+`test_expired_state_is_deleted_not_just_ignored` asserts the rows are gone
+rather than merely ignored. An expired lock is also ignored on read
+(`_lock_wait`) before the sweep reaches it. `PENDING_TTL_SECONDS` is what keeps a worker that
 died mid-request from holding a key forever; the old in-memory `max_keys` bound
 is gone, since the database is pruned by time instead.
 
 **Cost.** Every sign-in attempt now writes to SQLite (the reservation and then
 its resolution), including successful ones, because the other workers have to
-see it. That is the price of sharing state without adding Redis.
+see it. That is the price of sharing state without adding Redis. Measured with
+`.venv/bin/python scripts/bench_login_throttle.py 500` (both throttles, reserve
+plus resolve per attempt, temporary database, warm cache): successful sign-in
+mean 0.858 ms, p95 1.158 ms, max 1.875 ms; failed sign-in mean 1.071 ms, p95
+1.557 ms, max 2.199 ms. Single-process numbers on this machine; use the script
+to spot regressions, not to plan capacity.
 
 **Tests.** `tests/test_throttle.py` (18 passed):
 `test_counters_survive_a_restart` (two failures, a fresh instance counts the
 third as the lockout), `test_workers_share_reservations` (three reservations on
 one instance refuse the fourth on another), `test_workers_share_clears`,
-`test_abandoned_reservations_expire` (the TTL frees the key), plus the existing
-threshold, window, per-source and concurrency coverage now running against the
-file. `tests/test_api.py`:
+`test_abandoned_reservations_expire` (the TTL frees the key),
+`test_expired_state_is_deleted_not_just_ignored` (all three tables are swept),
+plus the existing threshold, window, per-source and concurrency coverage now
+running against the file. `CrossProcessTest` starts a real second interpreter
+through `subprocess` on the same database: one case writes the lockout in the
+child and asserts the parent enforces it, the other leaves three reservations
+unresolved in the child and asserts the parent still counts the key as full. `tests/test_api.py`:
 `test_login_throttle_is_shared_between_workers_and_restarts` opens two apps on
 the same auth database, locks an account from the first, sees `429` from the
 second, and unlocks it through the second so the first can sign in.
@@ -920,10 +937,11 @@ second, and unlocks it through the second so the first can sign in.
 
 | Command | Exit | Result |
 |---|---|---|
-| `.venv/bin/python -m pytest tests/test_throttle.py -q` | 0 | 18 passed |
+| `.venv/bin/python -m pytest tests/test_throttle.py -q` | 0 | 21 passed |
 | `.venv/bin/python -m pytest tests/test_api.py -q -k "login_throttle_is_shared or throttle or lockout or unlock or one_source"` | 0 | 9 passed, 117 deselected |
-| `.venv/bin/python -m pytest tests -q` | 0 | 227 passed, 51 skipped, 1 warning, 78 subtests passed |
+| `.venv/bin/python -m pytest tests -q` | 0 | 230 passed, 51 skipped, 1 warning, 78 subtests passed |
+| `.venv/bin/python scripts/bench_login_throttle.py 500` | 0 | success mean 0.858 ms / p95 1.158 ms; failure mean 1.071 ms / p95 1.557 ms |
 
-`git diff --check` is clean. Not verified: no multi-process run (the shared-state
-test uses two app instances and two connections in one process) and no load
-test of the extra write per attempt.
+`git diff --check` is clean. Not verified: no simultaneous multi-process race
+(`CrossProcessTest` runs one child at a time) and no sustained-load run of the
+benchmark; the numbers above are a single-process, warm-cache measurement.

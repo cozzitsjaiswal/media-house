@@ -7,6 +7,8 @@ so restart persistence and cross-worker sharing are exercised too.
 
 from __future__ import annotations
 
+import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -287,6 +289,38 @@ class LoginThrottleTest(unittest.TestCase):
         self.assertEqual(self.throttle.reserve("k"), 0)
         self.throttle.release("k")
 
+    def test_expired_state_is_deleted_not_just_ignored(self):
+        for _ in range(3):
+            self.throttle.record_failure("old")
+        self.assertEqual(self.throttle.reserve("stale"), 0)
+        # setUp uses a 100-second window; the pending TTL is the longer bound.
+        self.clock.advance(max(100, PENDING_TTL_SECONDS) + 1)
+        # Any operation prunes the whole scope, not only the key it touches.
+        self.assertEqual(self.throttle.reserve("trigger"), 0)
+        connection = sqlite3.connect(self.database)
+        try:
+            counts = {
+                table: connection.execute(
+                    f"SELECT COUNT(*) FROM {table}"  # noqa: S608 - fixed names
+                ).fetchone()[0]
+                for table in (
+                    "login_throttle_failures",
+                    "login_throttle_locks",
+                    "login_throttle_pending",
+                )
+            }
+        finally:
+            connection.close()
+        # Only the reservation this call made is left.
+        self.assertEqual(
+            counts,
+            {
+                "login_throttle_failures": 0,
+                "login_throttle_locks": 0,
+                "login_throttle_pending": 1,
+            },
+        )
+
     def test_abandoned_reservations_expire(self):
         for _ in range(3):
             self.assertEqual(self.throttle.reserve("k"), 0)
@@ -309,6 +343,70 @@ class LoginThrottleTest(unittest.TestCase):
         # And the lockout expires for the blocked address.
         self.clock.advance(IP_LOCKOUT_SECONDS)
         self.assertEqual(wait_for(throttle, "203.0.113.7"), 0)
+
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+
+_CHILD = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from media_house_api.throttle import LoginThrottle
+
+throttle = LoginThrottle(
+    sys.argv[2], scope="test", max_failures=3, window_seconds=100, lockout_seconds=50
+)
+mode = sys.argv[3]
+if mode == "lock":
+    for _ in range(3):
+        throttle.record_failure("k")
+elif mode == "reserve":
+    for _ in range(3):
+        assert throttle.reserve("k") == 0
+throttle.close()
+print("done")
+"""
+
+
+class CrossProcessTest(unittest.TestCase):
+    """State written by one OS process must be enforced by another."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.database = str(Path(self.tmp.name) / "auth.sqlite3")
+
+    def _child(self, mode: str) -> None:
+        completed = subprocess.run(
+            [sys.executable, "-c", _CHILD, str(_REPO_ROOT), self.database, mode],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("done", completed.stdout)
+
+    def _parent(self) -> LoginThrottle:
+        throttle = LoginThrottle(
+            self.database,
+            scope="test",
+            max_failures=3,
+            window_seconds=100,
+            lockout_seconds=50,
+        )
+        self.addCleanup(throttle.close)
+        return throttle
+
+    def test_a_lock_written_by_another_process_is_enforced(self):
+        self._child("lock")
+        wait = self._parent().reserve("k")
+        self.assertGreater(wait, 0)
+        self.assertLessEqual(wait, 50)
+
+    def test_reservations_from_another_process_still_count(self):
+        self._child("reserve")
+        # The child exited without releasing its three reservations, so they
+        # still hold the key until the TTL expires.
+        self.assertEqual(self._parent().reserve("k"), 1)
 
 
 if __name__ == "__main__":
