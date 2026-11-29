@@ -9,14 +9,17 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from .config import Settings
 from .security import (
     DUMMY_PASSWORD_HASH,
     INVITATION_TTL_DAYS,
+    SESSION_TOUCH_SECONDS,
     PASSWORD_RESET_TTL_DAYS,
     canonical_email,
     expires_at,
@@ -152,23 +155,31 @@ _KEEP_ACTIVE_ADMIN_SQL = """(
 
 
 class AuthStore:
-    """Lightweight store over a dedicated SQLite file for identity data."""
+    """Lightweight store over a dedicated SQLite file for identity data.
+
+    One connection is shared by every request thread, so every write is
+    serialized by ``_write_lock``. A write also owns the lock through its
+    ``commit()``, which matters because the default sqlite3 isolation mode
+    starts a deferred transaction on the first ``INSERT``/``UPDATE``.
+    """
 
     def __init__(self, database: str) -> None:
+        self._write_lock = threading.RLock()
         self.database = str(database)
         Path(self.database).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
         self.connection = sqlite3.connect(self.database, check_same_thread=False)
         self.connection.row_factory = sqlite3.Row
-        self.connection.execute("PRAGMA foreign_keys = ON")
-        self.connection.executescript(_AUTH_SCHEMA)
-        self.connection.commit()
         try:
-            self._migrate_session_tokens()
-            self._ensure_session_last_seen_column()
-            self._ensure_pending_invitation_index()
-            self._ensure_user_deactivation_column()
-            self._migrate_user_emails()
-            self._purge_expired_rows()
+            with self._write_lock:
+                self.connection.execute("PRAGMA foreign_keys = ON")
+                self.connection.executescript(_AUTH_SCHEMA)
+                self.connection.commit()
+                self._migrate_session_tokens()
+                self._ensure_session_last_seen_column()
+                self._ensure_pending_invitation_index()
+                self._ensure_user_deactivation_column()
+                self._migrate_user_emails()
+                self._purge_expired_rows()
         except Exception:
             # A refused migration leaves the file for the operator to fix; do
             # not also leak the open handle and its file lock.
@@ -185,7 +196,7 @@ class AuthStore:
         """
         if self.connection.execute("PRAGMA user_version").fetchone()[0] >= 1:
             return
-        with self.connection:
+        with self._writing(), self.connection:
             for row in self.connection.execute("SELECT id, token FROM sessions").fetchall():
                 self.connection.execute(
                     "UPDATE sessions SET token = ? WHERE id = ?",
@@ -205,7 +216,7 @@ class AuthStore:
         }
         if "last_seen_at" in columns:
             return
-        with self.connection:
+        with self._writing(), self.connection:
             self.connection.execute(
                 "ALTER TABLE sessions ADD COLUMN last_seen_at TEXT"
             )
@@ -222,7 +233,7 @@ class AuthStore:
         }
         if "deactivated_at" in columns:
             return
-        with self.connection:
+        with self._writing(), self.connection:
             self.connection.execute("ALTER TABLE users ADD COLUMN deactivated_at TEXT")
 
     def _purge_expired_rows(self) -> None:
@@ -237,7 +248,7 @@ class AuthStore:
         so the trail of what happened survives the cleanup.
         """
         now = now_iso()
-        with self.connection:
+        with self._writing(), self.connection:
             self.connection.execute(
                 "DELETE FROM sessions WHERE expires_at <= ? OR last_seen_at <= ?",
                 (now, idle_cutoff(now)),
@@ -274,7 +285,7 @@ class AuthStore:
             if canonical != row["email"]:
                 updates.append((canonical, row["id"]))
 
-        with self.connection:
+        with self._writing(), self.connection:
             self.connection.executemany(
                 "UPDATE users SET email = ? WHERE id = ?", updates
             )
@@ -297,7 +308,7 @@ class AuthStore:
             "SELECT sql FROM sqlite_master WHERE type = 'index' "
             "AND name = 'idx_invitations_pending'"
         ).fetchone()
-        with self.connection:
+        with self._writing(), self.connection:
             if existing is not None and "COLLATE NOCASE" not in (existing["sql"] or ""):
                 # The older index compared addresses case-sensitively, so it
                 # must go before normalization can collide with it.
@@ -324,6 +335,12 @@ class AuthStore:
                 (now_iso(),),
             )
             self.connection.execute(_PENDING_INVITATION_INDEX)
+
+    @contextmanager
+    def _writing(self) -> Iterator[None]:
+        """Hold the write lock for a statement and its commit."""
+        with self._write_lock:
+            yield
 
     def _record_audit(self, audit: dict | None) -> None:
         """Insert one fail-closed audit row on the open transaction.
@@ -380,7 +397,7 @@ class AuthStore:
         password_hash = hash_password(password)
         now = now_iso()
         try:
-            with self.connection:
+            with self._writing(), self.connection:
                 cursor = self.connection.execute(
                     """
                     INSERT INTO users (email, password_hash, name, role, company_id, created_at, updated_at)
@@ -438,7 +455,7 @@ class AuthStore:
         if role not in ("admin", "operator", "viewer"):
             raise ValueError("role must be admin, operator, or viewer")
         now = now_iso()
-        with self.connection:
+        with self._writing(), self.connection:
             if role == "admin":
                 # Promotion never removes an administrator, so no guard is due.
                 self.connection.execute(
@@ -479,12 +496,14 @@ class AuthStore:
         final two administrators cannot both pass.
         """
         now = now_iso()
-        with self.connection:
+        with self._writing(), self.connection:
             if active:
-                self.connection.execute(
+                cursor = self.connection.execute(
                     "UPDATE users SET deactivated_at = NULL, updated_at = ? WHERE id = ?",
                     (now, user_id),
                 )
+                if cursor.rowcount != 1:
+                    return None
             else:
                 cursor = self.connection.execute(
                     f"""
@@ -515,15 +534,16 @@ class AuthStore:
         token = new_token()
         now = now_iso()
         expires = expires_at(now)
-        cursor = self.connection.execute(
-            """
-            INSERT INTO sessions
-                (user_id, token, created_at, last_seen_at, expires_at, ip, user_agent)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (user_id, hash_token(token), now, now, expires, ip, user_agent),
-        )
-        self.connection.commit()
+        with self._writing():
+            cursor = self.connection.execute(
+                """
+                INSERT INTO sessions
+                    (user_id, token, created_at, last_seen_at, expires_at, ip, user_agent)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (user_id, hash_token(token), now, now, expires, ip, user_agent),
+            )
+            self.connection.commit()
         session = self.get_session(cursor.lastrowid)
         # The column holds only the digest; the raw token is returned once and
         # never persisted.
@@ -543,16 +563,35 @@ class AuthStore:
         return dict(row) if row is not None else None
 
     def touch_session(self, session_id: int, seen_at: str | None = None) -> None:
-        """Record that the session just authenticated a request."""
-        self.connection.execute(
-            "UPDATE sessions SET last_seen_at = ? WHERE id = ?",
-            (seen_at or now_iso(), session_id),
-        )
-        self.connection.commit()
+        """Refresh a session's idle clock, at most once per touch window.
+
+        A read-only authenticated request therefore writes to the auth file
+        about once a minute instead of on every call. ``seen_at`` lets tests
+        and migrations pin the clock.
+        """
+        now = seen_at or now_iso()
+        cutoff = (
+            datetime.fromisoformat(now.replace("Z", "+00:00"))
+            - timedelta(seconds=SESSION_TOUCH_SECONDS)
+        ).isoformat(timespec="seconds").replace("+00:00", "Z")
+        with self._write_lock:
+            row = self.connection.execute(
+                "SELECT last_seen_at FROM sessions WHERE id = ?", (session_id,)
+            ).fetchone()
+            if row is None or (
+                row["last_seen_at"] is not None
+                and row["last_seen_at"] > cutoff
+            ):
+                return
+            self.connection.execute(
+                "UPDATE sessions SET last_seen_at = ? WHERE id = ?", (now, session_id)
+            )
+            self.connection.commit()
 
     def delete_session(self, session_id: int) -> None:
-        self.connection.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
-        self.connection.commit()
+        with self._writing():
+            self.connection.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+            self.connection.commit()
 
     def delete_sessions_for_user(
         self, user_id: int, *, audit: dict | None = None
@@ -565,7 +604,7 @@ class AuthStore:
         skipped when nothing was live because there is no state change.
         """
         now = now_iso()
-        with self.connection:
+        with self._writing(), self.connection:
             cursor = self.connection.execute(
                 "DELETE FROM sessions WHERE user_id = ? AND expires_at > ? "
                 "AND last_seen_at > ?",
@@ -643,7 +682,7 @@ class AuthStore:
         row = self.connection.execute(query, params).fetchone()
         if row is None:
             return None
-        with self.connection:
+        with self._writing(), self.connection:
             self.connection.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
             if audit is not None:
                 audit["metadata"].update(
@@ -680,7 +719,7 @@ class AuthStore:
         if keep_token is not None:
             delete += " AND token != ?"
             params.append(hash_token(keep_token))
-        with self.connection:
+        with self._writing(), self.connection:
             self.connection.execute(
                 "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?",
                 (hash_password(password), now_iso(), user_id),
@@ -718,24 +757,26 @@ class AuthStore:
         """
         email = canonical_email(email)
         now = now_iso()
-        self.connection.execute(
-            """
-            INSERT INTO invitations
+        with self._writing():
+            self.connection.execute(
+                """
+                INSERT INTO invitations
                 (email, name, role, company_id, created_by, created_at, expires_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(company_id, email)
-                WHERE accepted_at IS NULL AND revoked_at IS NULL
-            DO UPDATE SET
-                name = excluded.name,
-                role = excluded.role,
-                created_by = excluded.created_by,
-                created_at = excluded.created_at,
-                expires_at = excluded.expires_at,
-                token_hash = NULL
-            """,
-            (email, name, role, company_id, created_by, now, expires_at(now, days)),
-        )
-        self.connection.commit()
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(company_id, email)
+                        WHERE accepted_at IS NULL AND revoked_at IS NULL
+                    DO UPDATE SET
+                        name = excluded.name,
+                        role = excluded.role,
+                        created_by = excluded.created_by,
+                        created_at = excluded.created_at,
+                        expires_at = excluded.expires_at,
+                        token_hash = NULL
+                    """,
+                (email, name, role, company_id, created_by, now, expires_at(now, days)),
+            )
+        with self._writing():
+            self.connection.commit()
         row = self.connection.execute(
             """
             SELECT * FROM invitations
@@ -785,15 +826,16 @@ class AuthStore:
         ):
             return None
         token = new_token()
-        cursor = self.connection.execute(
-            """
-            UPDATE invitations
-               SET token_hash = ?, expires_at = ?
-             WHERE id = ? AND accepted_at IS NULL AND revoked_at IS NULL
-            """,
-            (hash_token(token), expires_at(days=days), invitation_id),
-        )
-        self.connection.commit()
+        with self._writing():
+            cursor = self.connection.execute(
+                """
+                UPDATE invitations
+                   SET token_hash = ?, expires_at = ?
+                 WHERE id = ? AND accepted_at IS NULL AND revoked_at IS NULL
+                """,
+                (hash_token(token), expires_at(days=days), invitation_id),
+            )
+            self.connection.commit()
         if cursor.rowcount != 1:  # accepted or revoked concurrently
             return None
         return self.get_invitation(invitation_id), token
@@ -808,8 +850,9 @@ class AuthStore:
         if company_id is not None:
             query += " AND company_id = ?"
             params.append(company_id)
-        cursor = self.connection.execute(query, params)
-        self.connection.commit()
+        with self._writing():
+            cursor = self.connection.execute(query, params)
+            self.connection.commit()
         if cursor.rowcount != 1:
             return None
         return self.get_invitation(invitation_id)
@@ -836,7 +879,7 @@ class AuthStore:
         ):
             return None
         try:
-            with self.connection:
+            with self._writing(), self.connection:
                 cursor = self.connection.execute(
                     """
                     INSERT INTO users
@@ -900,20 +943,21 @@ class AuthStore:
         working, and restarts the expiry window.
         """
         now = now_iso()
-        self.connection.execute(
-            """
-            INSERT INTO password_resets (user_id, created_by, created_at, expires_at)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(user_id) WHERE used_at IS NULL
-            DO UPDATE SET
-                created_by = excluded.created_by,
-                created_at = excluded.created_at,
-                expires_at = excluded.expires_at,
-                token_hash = NULL
-            """,
-            (user_id, created_by, now, expires_at(now, days)),
-        )
-        self.connection.commit()
+        with self._writing():
+            self.connection.execute(
+                """
+                INSERT INTO password_resets (user_id, created_by, created_at, expires_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(user_id) WHERE used_at IS NULL
+                DO UPDATE SET
+                    created_by = excluded.created_by,
+                    created_at = excluded.created_at,
+                    expires_at = excluded.expires_at,
+                    token_hash = NULL
+                """,
+                (user_id, created_by, now, expires_at(now, days)),
+            )
+            self.connection.commit()
         row = self.connection.execute(
             "SELECT * FROM password_resets WHERE user_id = ? AND used_at IS NULL", (user_id,)
         ).fetchone()
@@ -943,15 +987,16 @@ class AuthStore:
         if reset is None or reset["used_at"] or reset["expires_at"] <= now_iso():
             return None
         token = new_token()
-        cursor = self.connection.execute(
-            """
-            UPDATE password_resets
-               SET token_hash = ?, expires_at = ?
-             WHERE id = ? AND used_at IS NULL
-            """,
-            (hash_token(token), expires_at(days=days), reset_id),
-        )
-        self.connection.commit()
+        with self._writing():
+            cursor = self.connection.execute(
+                """
+                UPDATE password_resets
+                   SET token_hash = ?, expires_at = ?
+                 WHERE id = ? AND used_at IS NULL
+                """,
+                (hash_token(token), expires_at(days=days), reset_id),
+            )
+            self.connection.commit()
         if cursor.rowcount != 1:  # redeemed concurrently
             return None
         return self.get_password_reset(reset_id), token
@@ -969,7 +1014,7 @@ class AuthStore:
         if reset is None or reset["used_at"] or reset["expires_at"] <= now:
             return None
         password_hash = hash_password(password)
-        with self.connection:
+        with self._writing(), self.connection:
             claimed = self.connection.execute(
                 """
                 UPDATE password_resets SET used_at = ?

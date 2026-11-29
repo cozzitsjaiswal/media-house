@@ -137,7 +137,10 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
   recorded as `login_lockout_cleared` with `was_throttled`. The per-IP throttle
   is not touched, so unlocking an account does not unthrottle the address that
   was attacking it. Like the other account endpoints it is company-scoped
-  (`404 user_not_found` for other tenants) and idempotent.
+  (`404 user_not_found` for other tenants) and idempotent. Reactivation and
+  `unlock-login` are fail closed as well: their `auth_audit` / throttle-audit
+  row commits with the security-state change, so a failed audit insert undoes
+  it.
 - `POST /api/auth/invitations` (admin only) creates a pending invitation for an
   `operator` or `viewer`; a scoped admin may only invite into its own company.
   The response is always `202 {"status": "invited"}` with no user lookup and no
@@ -164,8 +167,12 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
   rather than left in the listing or allowed to become valid again. The admin
   and self-service listings hide idle sessions and their ids answer `404` to
   revocation, matching authentication. Existing auth files receive the tracking
-  column on first open, backfilled from the session's creation time.
-- `POST /api/auth/invitations/{token}/accept` (public) sets the password and
+  column on first open, backfilled from the session's creation time. Activity
+  touches the column at most once a minute, so a stream of GET requests does
+  not write to the auth database on every call. All auth-database writes, the
+  touch included, are serialized by an in-process reentrant lock.
+- `POST /api/auth/invitations/accept` (public) takes `{"token", "password"}`
+  in the JSON body; the token is never carried in a URL path. It sets the password and
   creates the account with the role and company stored on the invitation. The
   token is single-use; invalid, used, expired and already-registered addresses
   all return the same `400 invalid_invitation`.
@@ -236,9 +243,13 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
   `POST
   /api/auth/password-resets/{id}/link` (install-wide administrator only) mints a
   single-use 24-hour token, rotating any previous one; `POST
-  /api/auth/password-resets/{token}/accept` (public) sets the new password and
-  revokes every session for that user in the same transaction. Invalid, used and
-  expired links share one `400 invalid_reset` response.
+  /api/auth/password-resets/accept` (public) takes `{"token", "password"}` in
+  the JSON body and sets the new password, revoking every session for that user
+  in the same transaction. Invalid, used and   expired links share one `400 invalid_reset` response.
+- Every `/api/auth` response carries `Cache-Control: no-store` and `Pragma:
+  no-cache`, so tokens, account lists and session listings are never retained
+  by a shared cache.
+
 - Every path that sets a password — registration, invitation acceptance, reset
   link redemption, the self-service change and the direct admin reset — requires
   8 to 128 characters and

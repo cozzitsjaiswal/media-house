@@ -137,10 +137,12 @@ class InvitationRequest(BaseModel):
 
 
 class InvitationAcceptRequest(BaseModel):
+    token: str
     password: str
 
 
 class PasswordResetAcceptRequest(BaseModel):
+    token: str
     password: str
 
 

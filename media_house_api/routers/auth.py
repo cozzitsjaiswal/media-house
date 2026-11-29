@@ -402,20 +402,22 @@ def reactivate_user(
     """Admin-only: re-enable sign-in for a deactivated account."""
     user = _scoped_target_user(user_id, current, auth)
     _reject_self_modification(current, user)
-    updated = auth.set_user_active(user_id, active=True)
-    recorded = _write_audit(
-        store,
-        actor=current["email"],
-        action="user_reactivated",
-        object_type="user",
-        object_id=user_id,
-        metadata={
+    audit = {
+        "actor": current["email"],
+        "action": "user_reactivated",
+        "object_type": "user",
+        "object_id": user_id,
+        "metadata": {
             "actor_id": current["id"],
             "target_email": user["email"],
             "target_user_id": user["id"],
             "company_id": user["company_id"],
         },
-    )
+    }
+    updated = auth.set_user_active(user_id, active=True, audit=audit)
+    if updated is None:
+        raise not_found("user_not_found", "User not found")
+    recorded = _write_audit(store, **audit)
     response.headers[AUDIT_HEADER] = "true" if recorded else "false"
     return _user_payload(updated)
 
@@ -439,20 +441,22 @@ def unlock_login(
     """
     user = _scoped_target_user(user_id, current, auth)
     email = canonical_email(user["email"])
-    was_throttled = email_throttle.clear(email)
-    recorded = _write_audit(
-        store,
-        actor=current["email"],
-        action="login_lockout_cleared",
-        object_type="user",
-        object_id=user_id,
-        metadata={
+    audit = {
+        "actor": current["email"],
+        "action": "login_lockout_cleared",
+        "object_type": "user",
+        "object_id": user_id,
+        "metadata": {
             "actor_id": current["id"],
             "target_email": user["email"],
             "target_user_id": user["id"],
             "company_id": user["company_id"],
-            "was_throttled": was_throttled,
         },
+    }
+    was_throttled = email_throttle.clear(email, audit=audit)
+    recorded = _write_audit(
+        store,
+        **{**audit, "metadata": {**audit["metadata"], "was_throttled": was_throttled}},
     )
     response.headers[AUDIT_HEADER] = "true" if recorded else "false"
     return {"email": user["email"], "was_throttled": was_throttled}
@@ -615,9 +619,8 @@ def issue_invitation_link(
     return {"token": token, "expires_at": invitation["expires_at"]}
 
 
-@router.post("/auth/invitations/{token}/accept", status_code=201)
+@router.post("/auth/invitations/accept", status_code=201)
 def accept_invitation(
-    token: str,
     payload: InvitationAcceptRequest,
     response: Response,
     auth: AuthStore = Depends(get_auth),
@@ -629,7 +632,7 @@ def accept_invitation(
     # role and company are the invitation's, and the new user id exists only
     # inside the transaction.
     audit: dict = {}
-    user = auth.accept_invitation(token, payload.password, audit_out=audit)
+    user = auth.accept_invitation(payload.token, payload.password, audit_out=audit)
     if user is None:
         raise bad_request("invalid_invitation", "Invitation is invalid or expired")
     recorded = _write_audit(store, **audit)
@@ -992,9 +995,8 @@ def issue_password_reset_link(
     return {"token": token, "expires_at": reset["expires_at"]}
 
 
-@router.post("/auth/password-resets/{token}/accept", status_code=200)
+@router.post("/auth/password-resets/accept", status_code=200)
 def accept_password_reset(
-    token: str,
     payload: PasswordResetAcceptRequest,
     response: Response,
     auth: AuthStore = Depends(get_auth),
@@ -1005,7 +1007,7 @@ def accept_password_reset(
     # The audit row is written inside the redemption transaction, so the user
     # has to be known before the claim. A stale or unknown token simply skips
     # the audit and fails the same way as before.
-    reset = auth.get_password_reset_by_token(token)
+    reset = auth.get_password_reset_by_token(payload.token)
     target = auth.get_user(reset["user_id"]) if reset is not None else None
     audit = None
     if target is not None:
@@ -1019,7 +1021,7 @@ def accept_password_reset(
                 "role": target["role"],
             },
         }
-    user = auth.accept_password_reset(token, payload.password, audit=audit)
+    user = auth.accept_password_reset(payload.token, payload.password, audit=audit)
     if user is None:
         raise bad_request("invalid_reset", "Password reset link is invalid or expired")
     recorded = _write_audit(store, **audit)

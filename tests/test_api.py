@@ -566,7 +566,7 @@ class APIHighLevelTest(unittest.TestCase):
         for password in ("", "short", "x" * 129):
             with self.subTest(length=len(password)):
                 rejected = self.client.post(
-                    f"/api/auth/invitations/{token}/accept", json={"password": password}
+                    "/api/auth/invitations/accept", json={"token": token, "password": password}
                 )
                 self.assertEqual(rejected.status_code, 400, rejected.text)
                 self.assertEqual(rejected.json()["detail"]["code"], "invalid_password")
@@ -574,7 +574,7 @@ class APIHighLevelTest(unittest.TestCase):
 
         # A rejected attempt does not consume the single-use link.
         accepted = self.client.post(
-            f"/api/auth/invitations/{token}/accept", json={"password": "x" * 8}
+            "/api/auth/invitations/accept", json={"token": token, "password": "x" * 8}
         )
         self.assertEqual(accepted.status_code, 201, accepted.text)
 
@@ -603,7 +603,7 @@ class APIHighLevelTest(unittest.TestCase):
         for password in ("", "short", "x" * 129):
             with self.subTest(length=len(password)):
                 rejected = self.client.post(
-                    f"/api/auth/password-resets/{token}/accept", json={"password": password}
+                    "/api/auth/password-resets/accept", json={"token": token, "password": password}
                 )
                 self.assertEqual(rejected.status_code, 400, rejected.text)
                 self.assertEqual(rejected.json()["detail"]["code"], "invalid_password")
@@ -616,7 +616,7 @@ class APIHighLevelTest(unittest.TestCase):
             200,
         )
         accepted = self.client.post(
-            f"/api/auth/password-resets/{token}/accept", json={"password": "x" * 8}
+            "/api/auth/password-resets/accept", json={"token": token, "password": "x" * 8}
         )
         self.assertEqual(accepted.status_code, 200, accepted.text)
 
@@ -704,7 +704,7 @@ class APIHighLevelTest(unittest.TestCase):
         ).json()["token"]
 
         rejected = self.client.post(
-            f"/api/auth/invitations/{token}/accept", json={"password": " " * 8}
+            "/api/auth/invitations/accept", json={"token": token, "password": " " * 8}
         )
         self.assertEqual(rejected.status_code, 400, rejected.text)
         self.assertEqual(rejected.json()["detail"]["code"], "invalid_password")
@@ -713,7 +713,7 @@ class APIHighLevelTest(unittest.TestCase):
 
         # A rejected attempt leaves the single-use link redeemable.
         accepted = self.client.post(
-            f"/api/auth/invitations/{token}/accept", json={"password": "correct-horse"}
+            "/api/auth/invitations/accept", json={"token": token, "password": "correct-horse"}
         )
         self.assertEqual(accepted.status_code, 201, accepted.text)
 
@@ -728,7 +728,7 @@ class APIHighLevelTest(unittest.TestCase):
         ).json()["token"]
 
         rejected = self.client.post(
-            f"/api/auth/password-resets/{token}/accept", json={"password": "\t" * 8}
+            "/api/auth/password-resets/accept", json={"token": token, "password": "\t" * 8}
         )
         self.assertEqual(rejected.status_code, 400, rejected.text)
         self.assertEqual(rejected.json()["detail"]["code"], "invalid_password")
@@ -742,7 +742,7 @@ class APIHighLevelTest(unittest.TestCase):
             200,
         )
         accepted = self.client.post(
-            f"/api/auth/password-resets/{token}/accept", json={"password": "correct-horse"}
+            "/api/auth/password-resets/accept", json={"token": token, "password": "correct-horse"}
         )
         self.assertEqual(accepted.status_code, 200, accepted.text)
 
@@ -1125,8 +1125,8 @@ class APIHighLevelTest(unittest.TestCase):
         auth = self.client.app.state.auth
         client = self._break_audit_table(auth)
         response = client.post(
-            f"/api/auth/invitations/{token}/accept",
-            json={"password": "correct-horse"},
+            "/api/auth/invitations/accept",
+            json={"token": token, "password": "correct-horse"},
         )
         self.assertEqual(response.status_code, 500, response.text)
         self.assertIsNone(auth.get_user_by_email("audit-invite@local"))
@@ -1191,7 +1191,7 @@ class APIHighLevelTest(unittest.TestCase):
             f"/api/auth/invitations/{invitation_id}/link", headers=headers
         ).json()["token"]
         accepted = self.client.post(
-            f"/api/auth/invitations/{token}/accept", json={"password": "correct-horse"}
+            "/api/auth/invitations/accept", json={"token": token, "password": "correct-horse"}
         )
         self.assertEqual(accepted.status_code, 201, accepted.text)
         user_id = accepted.json()["user"]["id"]
@@ -3483,8 +3483,8 @@ class APIHighLevelTest(unittest.TestCase):
 
         # The link should work before deactivation
         accepted = self.client.post(
-            f"/api/auth/password-resets/{token}/accept",
-            json={"password": "correct-horse"}
+            "/api/auth/password-resets/accept",
+            json={"token": token, "password": "correct-horse"}
         )
         # Reset the password so we can test fresh after reactivation
         # Actually we'll just check the link is revoked
@@ -3496,8 +3496,8 @@ class APIHighLevelTest(unittest.TestCase):
 
         # The previously issued link should now be rejected
         rejected = self.client.post(
-            f"/api/auth/password-resets/{token}/accept",
-            json={"password": "another-password"}
+            "/api/auth/password-resets/accept",
+            json={"token": token, "password": "another-password"}
         )
         self.assertEqual(rejected.status_code, 400, rejected.text)
         self.assertEqual(rejected.json()["detail"]["code"], "invalid_reset")
@@ -3520,8 +3520,8 @@ class APIHighLevelTest(unittest.TestCase):
             f"/api/auth/password-resets/{new_reset_id}/link", headers=admin
         ).json()["token"]
         new_accepted = self.client.post(
-            f"/api/auth/password-resets/{new_token}/accept",
-            json={"password": "fresh-password"}
+            "/api/auth/password-resets/accept",
+            json={"token": new_token, "password": "fresh-password"}
         )
         self.assertEqual(new_accepted.status_code, 200, new_accepted.text)
 
@@ -4437,8 +4437,8 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(refreshed.json()["reset_id"], reset_id)
         self.assertEqual(
             self.client.post(
-                f"/api/auth/password-resets/{stale_token}/accept",
-                json={"password": "new-password-1"},
+                "/api/auth/password-resets/accept",
+                json={"token": stale_token, "password": "new-password-1"},
             ).status_code,
             400,
         )
@@ -4447,7 +4447,7 @@ class APIHighLevelTest(unittest.TestCase):
         ).json()["token"]
 
         accepted = self.client.post(
-            f"/api/auth/password-resets/{token}/accept", json={"password": "new-password-1"}
+            "/api/auth/password-resets/accept", json={"token": token, "password": "new-password-1"}
         )
         self.assertEqual(accepted.status_code, 200, accepted.text)
         self.assertEqual(accepted.headers["X-Audit-Recorded"], "true")
@@ -4471,8 +4471,8 @@ class APIHighLevelTest(unittest.TestCase):
         # The link is single-use.
         self.assertEqual(
             self.client.post(
-                f"/api/auth/password-resets/{token}/accept",
-                json={"password": "third-password-1"},
+                "/api/auth/password-resets/accept",
+                json={"token": token, "password": "third-password-1"},
             ).status_code,
             400,
         )
@@ -4514,8 +4514,8 @@ class APIHighLevelTest(unittest.TestCase):
         # The link handed out before the change must not set a second password.
         self.assertEqual(
             self.client.post(
-                f"/api/auth/password-resets/{token}/accept",
-                json={"password": "attacker-password-1"},
+                "/api/auth/password-resets/accept",
+                json={"token": token, "password": "attacker-password-1"},
             ).status_code,
             400,
         )
@@ -4545,8 +4545,8 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(reset.status_code, 204, reset.text)
         self.assertEqual(
             self.client.post(
-                f"/api/auth/password-resets/{token}/accept",
-                json={"password": "attacker-password-1"},
+                "/api/auth/password-resets/accept",
+                json={"token": token, "password": "attacker-password-1"},
             ).status_code,
             400,
         )
@@ -4704,7 +4704,7 @@ class APIHighLevelTest(unittest.TestCase):
         token = link.json()["token"]
 
         accepted = self.client.post(
-            f"/api/auth/invitations/{token}/accept", json={"password": "new-pass"}
+            "/api/auth/invitations/accept", json={"token": token, "password": "new-pass"}
         )
         self.assertEqual(accepted.status_code, 201, accepted.text)
         user = accepted.json()["user"]
@@ -4712,7 +4712,7 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(self.client.post("/api/auth/login", json={"email": "hire@local", "password": "new-pass"}).status_code, 200)
 
         # The token is single use, and the scoped roster now includes the hire.
-        replay = self.client.post(f"/api/auth/invitations/{token}/accept", json={"password": "again-password"})
+        replay = self.client.post("/api/auth/invitations/accept", json={"token": token, "password": "again-password"})
         self.assertEqual(replay.status_code, 400)
         self.assertEqual(replay.json()["detail"]["code"], "invalid_invitation")
         emails = {u["email"] for u in self.client.get("/api/auth/users", headers=scoped_admin).json()}
@@ -4767,7 +4767,7 @@ class APIHighLevelTest(unittest.TestCase):
 
         # An existing address is not duplicated and its password is untouched.
         token = invite_and_link("alice@local")
-        rejected = self.client.post(f"/api/auth/invitations/{token}/accept", json={"password": "hijack-password"})
+        rejected = self.client.post("/api/auth/invitations/accept", json={"token": token, "password": "hijack-password"})
         self.assertEqual(rejected.status_code, 400)
         self.assertEqual(rejected.json()["detail"]["code"], "invalid_invitation")
         self.assertEqual(
@@ -4787,7 +4787,7 @@ class APIHighLevelTest(unittest.TestCase):
         )
         self.client.app.state.auth.connection.commit()
         expired = self.client.post(
-            f"/api/auth/invitations/{expired_token}/accept", json={"password": "correct-horse"}
+            "/api/auth/invitations/accept", json={"token": expired_token, "password": "correct-horse"}
         )
         self.assertEqual(expired.status_code, 400)
         self.assertEqual(expired.content, rejected.content)
@@ -4798,7 +4798,7 @@ class APIHighLevelTest(unittest.TestCase):
         # Unknown tokens get the same body.
         self.assertEqual(
             self.client.post(
-                "/api/auth/invitations/not-a-real-token/accept", json={"password": "correct-horse"}
+                "/api/auth/invitations/accept", json={"token": "not-a-real-token", "password": "correct-horse"}
             ).content,
             rejected.content,
         )
@@ -4844,7 +4844,7 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(revoked.headers["X-Audit-Recorded"], "true")
         # The link minted before revocation no longer works.
         self.assertEqual(
-            self.client.post(f"/api/auth/invitations/{token}/accept", json={"password": "correct-horse"}).status_code,
+            self.client.post("/api/auth/invitations/accept", json={"token": token, "password": "correct-horse"}).status_code,
             400,
         )
         rows = {
@@ -4937,7 +4937,7 @@ class APIHighLevelTest(unittest.TestCase):
         # The pre-refresh link is dead; a fresh link grants the updated role.
         self.assertEqual(
             self.client.post(
-                f"/api/auth/invitations/{stale_token}/accept", json={"password": "correct-horse"}
+                "/api/auth/invitations/accept", json={"token": stale_token, "password": "correct-horse"}
             ).status_code,
             400,
         )
@@ -4945,7 +4945,7 @@ class APIHighLevelTest(unittest.TestCase):
             f"/api/auth/invitations/{first_id}/link", headers=headers
         ).json()["token"]
         accepted = self.client.post(
-            f"/api/auth/invitations/{fresh_token}/accept", json={"password": "correct-horse"}
+            "/api/auth/invitations/accept", json={"token": fresh_token, "password": "correct-horse"}
         )
         self.assertEqual(accepted.status_code, 201, accepted.text)
         self.assertEqual(accepted.json()["user"]["role"], "operator")

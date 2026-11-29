@@ -27,6 +27,10 @@ PASSWORD_RESET_TTL_DAYS = 1
 # bounds a session that is used continuously.
 SESSION_IDLE_SECONDS = 30 * 60
 
+# An authenticated GET refreshes the idle clock at most this often, so a
+# steady stream of reads does not write to the auth database every time.
+SESSION_TOUCH_SECONDS = 60
+
 # Password length policy for every path that sets a password. The minimum keeps
 # trivially guessable credentials out of the database; the maximum bounds the
 # PBKDF2 work spent on caller-supplied input. Sign-in deliberately does not

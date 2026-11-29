@@ -33,6 +33,7 @@ by a crashed worker stops counting after ``PENDING_TTL_SECONDS``.
 
 from __future__ import annotations
 
+import json
 import math
 import sqlite3
 import threading
@@ -74,6 +75,18 @@ CREATE TABLE IF NOT EXISTS login_throttle_pending (
 );
 CREATE INDEX IF NOT EXISTS login_throttle_pending_source
     ON login_throttle_pending (scope, subject, source);
+
+-- An admin clearing a lockout is a security-relevant change. Fail-closed:
+-- the row is inserted in the same transaction as the counter deletion.
+CREATE TABLE IF NOT EXISTS throttle_audit (
+    id INTEGER PRIMARY KEY,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    object_type TEXT NOT NULL,
+    object_id INTEGER,
+    metadata TEXT NOT NULL,
+    occurred_at TEXT NOT NULL
+);
 """
 
 
@@ -200,7 +213,7 @@ class LoginThrottle:
                 return int(math.ceil(self._lockout))
             return 0
 
-    def clear(self, subject: str) -> bool:
+    def clear(self, subject: str, audit: dict | None = None) -> bool:
         """Forget a key and every source under it.
 
         Reports whether the throttle would have refused an attempt at that
@@ -223,6 +236,22 @@ class LoginThrottle:
                 "DELETE FROM login_throttle_locks WHERE scope = ? AND subject = ?",
                 (self._scope, subject),
             )
+            if audit is not None:
+                conn.execute(
+                    "INSERT INTO throttle_audit "
+                    "(actor, action, object_type, object_id, metadata, occurred_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        audit["actor"],
+                        audit["action"],
+                        audit["object_type"],
+                        audit["object_id"],
+                        json.dumps(
+                            audit["metadata"], sort_keys=True, separators=(",", ":")
+                        ),
+                        time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    ),
+                )
             return refusing
 
     @contextmanager

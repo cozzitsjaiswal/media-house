@@ -1102,3 +1102,47 @@ invitation audit out-parameter is a plain dict updated in place instead of a
 | `.venv/bin/python -m pytest tests/test_api.py -q -k "bulk or logout or idle or session or audit or invitation"` | 0 | 45 passed, 97 deselected, 3 subtests passed |
 | `.venv/bin/python -m pytest tests -q` | 0 | 246 passed, 51 skipped, 1 warning, 78 subtests passed |
 | `git diff --check` | 0 | clean |
+
+## 23. Auth writes serialized, security-state audits fail closed, tokens leave URLs (P10D)
+
+**Serialized writes and throttled touches.** `AuthStore` holds a reentrant
+`threading.RLock` for every write, including the `INSERT`/`UPDATE` statement
+and its commit, because the default sqlite3 isolation mode starts a deferred
+transaction on the first write. `touch_session` now reads `last_seen_at` and
+only writes when it is older than `SESSION_TOUCH_SECONDS` (60s), so a burst of
+authenticated GETs no longer commits on every request. The idle refresh stays
+automatic inside `get_current_user`; there is no separate activity endpoint.
+The lock is in-process only — the throttle's `BEGIN IMMEDIATE` still serializes
+writers across processes.
+
+**Fail-closed security-state audits.** `reactivate_user` now passes an audit
+dict to `AuthStore.set_user_active`, and `set_user_active` skips no-op
+reactivations (`rowcount == 0`); the `auth_audit` insert rolls the change back
+if it fails. `unlock_login` passes an audit dict to `LoginThrottle.clear`,
+which inserts into a new `throttle_audit` table inside the same
+`BEGIN IMMEDIATE`, so a failed insert restores every lockout counter. The CRM
+mirror remains best-effort; `X-Audit-Recorded` still describes only the mirror.
+The stored `was_throttled` flag is added to the CRM mirror but not to the
+fail-closed row, which is written before the flag is known.
+
+**Link tokens leave URL paths.** `POST /auth/invitations/accept` and
+`POST /auth/password-resets/accept` now take `token` in the JSON body alongside
+`password`; the old `/.../{token}/accept` paths are gone. Claim semantics are
+unchanged: both stores still match `token_hash = ?` inside the redemption
+transaction, and the audit rows identify the invitation/reset by id only — no
+raw or hashed token is written to either audit ledger.
+
+**No-store auth responses.** A middleware sets `Cache-Control: no-store` and
+`Pragma: no-cache` on every response under the configured `/api/auth` prefix,
+including errors; other routes are unchanged.
+
+**Verification (actual output).**
+
+| Command | Exit | Result |
+|---|---|---|
+| `.venv/bin/python -m pytest tests/test_api_security_followups.py -q` | 0 | 6 passed |
+| `.venv/bin/python -m pytest tests -q` | 0 | 252 passed, 51 skipped, 1 warning, 78 subtests passed |
+| `git diff --check` | 0 | clean |
+
+Not verified: cross-process concurrency on the shared auth connection (the lock
+is in-process), and a real SQLite I/O failure beyond dropping the audit tables.

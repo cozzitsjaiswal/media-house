@@ -71,6 +71,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(title="Media House API", version="0.1.0")
 
+    @app.middleware("http")
+    async def no_store_auth(request: Request, call_next):
+        """Never let a shared cache retain an authentication response."""
+        response = await call_next(request)
+        if request.url.path.startswith(f"{settings.api_prefix}/auth"):
+            response.headers["Cache-Control"] = "no-store"
+            response.headers["Pragma"] = "no-cache"
+        return response
+
     app.state.store = store
     app.state.auth = auth
     app.state.settings = settings
