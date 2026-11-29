@@ -1,12 +1,14 @@
-"""Unit tests for the in-process login throttle.
+"""Unit tests for the durable login throttle.
 
 A fake clock is injected so lockout expiry and the sliding window are tested
-deterministically instead of by sleeping.
+deterministically instead of by sleeping, and every test uses a real SQLite file
+so restart persistence and cross-worker sharing are exercised too.
 """
 
 from __future__ import annotations
 
 import sys
+import tempfile
 import threading
 import unittest
 from pathlib import Path
@@ -20,6 +22,7 @@ from media_house_api.throttle import (  # noqa: E402
     EMAIL_WINDOW_SECONDS,
     IP_LOCKOUT_SECONDS,
     IP_MAX_FAILURES,
+    PENDING_TTL_SECONDS,
     LoginThrottle,
     build_email_throttle,
     build_ip_throttle,
@@ -47,13 +50,29 @@ def wait_for(throttle: LoginThrottle, key: str) -> int:
 
 class LoginThrottleTest(unittest.TestCase):
     def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.database = str(Path(self.tmp.name) / "auth.sqlite3")
         self.clock = FakeClock()
-        self.throttle = LoginThrottle(
-            max_failures=3,
-            window_seconds=100,
-            lockout_seconds=50,
-            clock=self.clock,
-        )
+        self.throttle = self._open()
+
+    def _open(self, **overrides) -> LoginThrottle:
+        values = {
+            "scope": "test",
+            "max_failures": 3,
+            "window_seconds": 100,
+            "lockout_seconds": 50,
+            "clock": self.clock,
+        }
+        values.update(overrides)
+        throttle = LoginThrottle(self.database, **values)
+        self.addCleanup(throttle.close)
+        return throttle
+
+    def _email(self) -> LoginThrottle:
+        throttle = build_email_throttle(self.database, clock=self.clock)
+        self.addCleanup(throttle.close)
+        return throttle
 
     def test_threshold_reached_locks_the_key(self):
         self.assertEqual(self.throttle.record_failure("k"), 0)
@@ -91,7 +110,7 @@ class LoginThrottleTest(unittest.TestCase):
         self.assertEqual(wait_for(self.throttle, "a"), 0)
 
     def test_one_source_cannot_lock_the_account(self):
-        throttle = build_email_throttle(clock=self.clock)
+        throttle = self._email()
         for _ in range(EMAIL_MAX_FAILURES_PER_SOURCE):
             self.assertEqual(
                 throttle.record_failure("someone@local", source="198.51.100.1"), 0
@@ -107,7 +126,7 @@ class LoginThrottleTest(unittest.TestCase):
         throttle.release("someone@local", source="198.51.100.2")
 
     def test_account_locks_only_across_distinct_sources(self):
-        throttle = build_email_throttle(clock=self.clock)
+        throttle = self._email()
         for source in ("198.51.100.1", "198.51.100.2"):
             for _ in range(2):
                 self.assertEqual(
@@ -129,7 +148,7 @@ class LoginThrottleTest(unittest.TestCase):
         throttle.release("someone@local", source="198.51.100.4")
 
     def test_a_refused_source_recovers_as_the_window_moves(self):
-        throttle = build_email_throttle(clock=self.clock)
+        throttle = self._email()
         for _ in range(EMAIL_MAX_FAILURES_PER_SOURCE):
             throttle.record_failure("someone@local", source="198.51.100.1")
         self.assertGreaterEqual(
@@ -142,7 +161,7 @@ class LoginThrottleTest(unittest.TestCase):
         throttle.release("someone@local", source="198.51.100.1")
 
     def test_clear_reports_whether_attempts_were_refused(self):
-        throttle = build_email_throttle(clock=self.clock)
+        throttle = self._email()
         # A few failures still allow attempts, so nothing was throttled.
         for _ in range(EMAIL_MAX_FAILURES_PER_SOURCE - 1):
             throttle.record_failure("someone@local", source="198.51.100.1")
@@ -154,7 +173,7 @@ class LoginThrottleTest(unittest.TestCase):
         self.assertFalse(throttle.clear("someone@local"))
 
     def test_clear_forgets_distributed_failures(self):
-        throttle = build_email_throttle(clock=self.clock)
+        throttle = self._email()
         for index in range(EMAIL_MAX_FAILURES - 1):
             self.assertEqual(
                 throttle.record_failure(
@@ -170,25 +189,8 @@ class LoginThrottleTest(unittest.TestCase):
         self.assertEqual(throttle.reserve("someone@local", source="198.51.100.9"), 0)
         throttle.release("someone@local", source="198.51.100.9")
 
-    def test_ip_policy_threshold_is_twenty(self):
-        throttle = build_ip_throttle(clock=self.clock)
-        for _ in range(IP_MAX_FAILURES - 1):
-            self.assertEqual(throttle.record_failure("203.0.113.7"), 0)
-        self.assertEqual(throttle.record_failure("203.0.113.7"), IP_LOCKOUT_SECONDS)
-        self.assertEqual(wait_for(throttle, "203.0.113.7"), IP_LOCKOUT_SECONDS)
-        # Another address is still allowed.
-        self.assertEqual(wait_for(throttle, "203.0.113.8"), 0)
-        # And the lockout expires for the blocked address.
-        self.clock.advance(IP_LOCKOUT_SECONDS)
-        self.assertEqual(wait_for(throttle, "203.0.113.7"), 0)
-
     def test_concurrent_failures_never_exceed_the_threshold(self):
-        throttle = LoginThrottle(
-            max_failures=5,
-            window_seconds=100,
-            lockout_seconds=50,
-            clock=self.clock,
-        )
+        throttle = self._open(max_failures=5, lockout_seconds=50)
         barrier = threading.Barrier(40)
         results: list[int] = []
         results_lock = threading.Lock()
@@ -212,12 +214,7 @@ class LoginThrottleTest(unittest.TestCase):
         self.assertEqual(wait_for(throttle, "burst"), 50)
 
     def test_concurrent_reservations_are_capped(self):
-        throttle = LoginThrottle(
-            max_failures=3,
-            window_seconds=100,
-            lockout_seconds=50,
-            clock=self.clock,
-        )
+        throttle = self._open(max_failures=3, lockout_seconds=50)
         barrier = threading.Barrier(20)
         granted: list[int] = []
         granted_lock = threading.Lock()
@@ -235,7 +232,7 @@ class LoginThrottleTest(unittest.TestCase):
         for thread in threads:
             thread.join()
 
-        # The check and the reservation share one critical section, so a burst
+        # The check and the reservation share one transaction, so a burst
         # cannot squeeze more than the threshold past the check.
         self.assertEqual(len(granted), 3)
 
@@ -257,25 +254,61 @@ class LoginThrottleTest(unittest.TestCase):
         for _ in range(3):
             self.assertEqual(self.throttle.reserve("k"), 0)
         self.assertEqual(self.throttle.reserve("k"), 1)
-        # A successful attempt drops the bucket, so the reservations cannot
-        # linger and hold the key at its limit.
+        # A successful attempt drops the key, so the reservations cannot
+        # linger and hold it at its limit.
         self.throttle.clear("k")
         for _ in range(3):
             self.assertEqual(self.throttle.reserve("k"), 0)
 
-    def test_map_size_is_bounded(self):
-        throttle = LoginThrottle(
-            max_failures=10,
-            window_seconds=100,
-            lockout_seconds=50,
-            clock=self.clock,
-            max_keys=2,
-        )
-        for key in ("a", "b", "c"):
-            for _ in range(9):
-                throttle.record_failure(key)
-        # The oldest key was evicted so the map cannot grow without bound.
-        self.assertEqual(len(throttle._buckets), 2)  # noqa: SLF001 - bounded-state assertion
+    def test_counters_survive_a_restart(self):
+        # Two failures, then a fresh instance on the same file counts the third
+        # as the one that crosses the threshold.
+        self.assertEqual(self.throttle.record_failure("k"), 0)
+        self.assertEqual(self.throttle.record_failure("k"), 0)
+        restarted = self._open()
+        self.assertEqual(restarted.record_failure("k"), 50)
+        self.assertEqual(restarted.reserve("k"), 50)
+
+    def test_workers_share_reservations(self):
+        worker = self._open()
+        for _ in range(3):
+            self.assertEqual(self.throttle.reserve("k"), 0)
+        # The fourth in-flight attempt is refused, whichever worker asks.
+        self.assertEqual(worker.reserve("k"), 1)
+        self.throttle.release("k")
+        self.assertEqual(worker.reserve("k"), 0)
+        worker.release("k")
+
+    def test_workers_share_clears(self):
+        for _ in range(3):
+            self.throttle.record_failure("k")
+        worker = self._open()
+        self.assertTrue(worker.clear("k"))
+        self.assertEqual(self.throttle.reserve("k"), 0)
+        self.throttle.release("k")
+
+    def test_abandoned_reservations_expire(self):
+        for _ in range(3):
+            self.assertEqual(self.throttle.reserve("k"), 0)
+        worker = self._open()
+        self.assertEqual(worker.reserve("k"), 1)
+        # A worker that died mid-request must not hold the key forever.
+        self.clock.advance(PENDING_TTL_SECONDS + 1)
+        self.assertEqual(worker.reserve("k"), 0)
+        worker.release("k")
+
+    def test_ip_policy_threshold_is_twenty(self):
+        throttle = build_ip_throttle(self.database, clock=self.clock)
+        self.addCleanup(throttle.close)
+        for _ in range(IP_MAX_FAILURES - 1):
+            self.assertEqual(throttle.record_failure("203.0.113.7"), 0)
+        self.assertEqual(throttle.record_failure("203.0.113.7"), IP_LOCKOUT_SECONDS)
+        self.assertEqual(wait_for(throttle, "203.0.113.7"), IP_LOCKOUT_SECONDS)
+        # Another address is still allowed.
+        self.assertEqual(wait_for(throttle, "203.0.113.8"), 0)
+        # And the lockout expires for the blocked address.
+        self.clock.advance(IP_LOCKOUT_SECONDS)
+        self.assertEqual(wait_for(throttle, "203.0.113.7"), 0)
 
 
 if __name__ == "__main__":

@@ -86,10 +86,12 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
   when the password is correct, and a successful sign-in clears both counters.
   An unknown email address still runs a full password-hash verification
   against a throwaway value, so response timing does not reveal whether an
-  account exists. The counters live in the API process: restarting resets
-  them, and multiple workers do not share them. The check, the reservation and
-  the failure count happen under one lock, so a burst of concurrent requests
-  cannot all pass before any failure is recorded.
+  account exists. The counters are stored in the auth database, so they
+  survive a restart and every worker sees the same state. Each attempt writes
+  inside a `BEGIN IMMEDIATE` transaction, which serializes concurrent writers,
+  so a burst of requests cannot all pass before any failure is recorded. A
+  reservation left behind by a worker that dies mid-request stops counting
+  after 2 minutes.
 - Email addresses have one canonical form: surrounding whitespace is removed
   and the value is lowercased. Registration, sign-in, invitations and user
   lookups all compare that form, so `User@Example.com`, `user@example.com` and

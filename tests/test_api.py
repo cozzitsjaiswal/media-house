@@ -24,7 +24,11 @@ from media_house.store import REQUIRED_COLUMNS, MediaHouseStore, ParsedLead
 from media_house_api.config import Settings, validate_prod_settings
 from media_house_api.db import AuthStore, LastAdminError  # noqa: E402
 from media_house_api.main import create_app  # noqa: E402
-from media_house_api.throttle import EMAIL_MAX_FAILURES_PER_SOURCE  # noqa: E402
+from media_house_api.throttle import (  # noqa: E402
+    EMAIL_MAX_FAILURES,
+    EMAIL_MAX_FAILURES_PER_SOURCE,
+    IP_MAX_FAILURES,
+)
 from media_house_api.security import hash_token, now_iso
 
 import sqlite3  # stdlib
@@ -102,15 +106,20 @@ class APIHighLevelTest(unittest.TestCase):
                     json={"email": "leak@local", "password": "correct-horse"},
                 )
         # An attempt that never produced an outcome leaves no reservation
-        # behind to count toward a later lockout.
+        # behind, so the source still has its full quota on both throttles.
         email_throttle = self.client.app.state.login_email_throttle
-        ip_throttle = self.client.app.state.login_ip_throttle
-        for throttle in (email_throttle, ip_throttle):
-            self.assertFalse(
-                any(bucket.pending for bucket in throttle._buckets.values()),  # noqa: SLF001
-                throttle._buckets,  # noqa: SLF001
+        for _ in range(EMAIL_MAX_FAILURES_PER_SOURCE):
+            self.assertEqual(
+                email_throttle.reserve("leak@local", source="testclient"), 0
             )
-        self.assertNotIn("leak@local", email_throttle._buckets)  # noqa: SLF001
+        for _ in range(EMAIL_MAX_FAILURES_PER_SOURCE):
+            email_throttle.release("leak@local", source="testclient")
+        ip_throttle = self.client.app.state.login_ip_throttle
+        for _ in range(IP_MAX_FAILURES):
+            self.assertEqual(ip_throttle.reserve("testclient"), 0)
+        for _ in range(IP_MAX_FAILURES):
+            ip_throttle.release("testclient")
+        self.assertFalse(email_throttle.clear("leak@local"))
 
     def test_bootstrap_admin_password_must_meet_the_policy(self):
         tmp = tempfile.TemporaryDirectory()
@@ -1130,6 +1139,78 @@ class APIHighLevelTest(unittest.TestCase):
                 "/api/auth/login",
                 json={"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD},
                 headers={"X-Forwarded-For": "203.0.113.52"},
+            ).status_code,
+            200,
+        )
+
+    def test_login_throttle_is_shared_between_workers_and_restarts(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        settings = Settings(
+            database_path=str(Path(tmp.name) / "media.sqlite3"),
+            auth_database_path=str(Path(tmp.name) / "auth.sqlite3"),
+            cors_origins="*",
+            api_prefix="/api",
+            admin_password=ADMIN_PASSWORD,
+        )
+        first = TestClient(create_app(settings))
+        login = first.post(
+            "/api/auth/login", json={"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}
+        )
+        self.assertEqual(login.status_code, 200, login.text)
+        headers = {"Authorization": f"Bearer {login.json()['token']}"}
+        created = first.post(
+            "/api/auth/register",
+            json={
+                "email": "shared@local",
+                "password": "correct-horse",
+                "name": "Shared",
+                "role": "viewer",
+            },
+            headers=headers,
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        user_id = created.json()["user"]["id"]
+
+        # Five failures across three sources lock the account for every worker.
+        throttle = first.app.state.login_email_throttle
+        sources = ("198.51.100.1", "198.51.100.2", "198.51.100.3")
+        for index in range(EMAIL_MAX_FAILURES):
+            throttle.record_failure("shared@local", source=sources[index % 3])
+        self.assertEqual(
+            first.post(
+                "/api/auth/login",
+                json={"email": "shared@local", "password": "correct-horse"},
+            ).status_code,
+            429,
+        )
+
+        # A second worker (or the same process after a restart) opens the same
+        # auth database and sees the lock.
+        second = TestClient(create_app(settings))
+        still_locked = second.post(
+            "/api/auth/login",
+            json={"email": "shared@local", "password": "correct-horse"},
+        )
+        self.assertEqual(still_locked.status_code, 429, still_locked.text)
+        self.assertGreaterEqual(int(still_locked.headers["Retry-After"]), 1)
+
+        # Clearing the lockout on the second worker frees the account for the
+        # first, because they share one record.
+        admin = second.post(
+            "/api/auth/login", json={"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}
+        )
+        self.assertEqual(admin.status_code, 200, admin.text)
+        unlocked = second.post(
+            f"/api/auth/users/{user_id}/unlock-login",
+            headers={"Authorization": f"Bearer {admin.json()['token']}"},
+        )
+        self.assertEqual(unlocked.status_code, 200, unlocked.text)
+        self.assertTrue(unlocked.json()["was_throttled"])
+        self.assertEqual(
+            first.post(
+                "/api/auth/login",
+                json={"email": "shared@local", "password": "correct-horse"},
             ).status_code,
             200,
         )

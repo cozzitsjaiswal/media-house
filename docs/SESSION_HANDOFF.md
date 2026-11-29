@@ -558,8 +558,9 @@ unthrottled oracle, and the request that crosses the threshold is itself the
 `429`. Because the bucket is shared with sign-in, a guessing spree also blocks
 sign-in for that address and a successful sign-in clears the change counter —
 deliberate, since both paths verify the same secret, and consistent with
-sign-in already lockable per address. The counter lives in process memory, so
-it resets on restart and is per worker, exactly like the sign-in throttle.
+sign-in already lockable per address. The counter is the sign-in throttle's
+record; §18 later moved it into the auth database, so it survives a restart
+and is shared by every worker.
 Failed confirmations are not written to `audit_events`; only the successful
 change is (`password_changed_self`, with `actor_id`, `company_id` and
 `revoked_sessions`).
@@ -864,5 +865,65 @@ tests now expect five counted failures followed by a refused sixth attempt.
 | `.venv/bin/python -m pytest tests/test_api.py -q -k "unlock or distributed_failures_lock or one_source_cannot_lock_out or lockout or throttle"` | 0 | 9 passed, 116 deselected |
 | `.venv/bin/python -m pytest tests -q` | 0 | 223 passed, 51 skipped, 1 warning, 78 subtests passed |
 
-`git diff --check` is clean. Not verified: no live server or multi-process
-deployment; counters still reset on restart and are not shared between workers.
+`git diff --check` is clean. Not verified at the time: no live server or
+multi-process deployment; §18 later moved the counters into the auth database,
+which addresses the restart and worker limitations noted here.
+
+## 18. Sign-in throttle counters are durable (P10D)
+
+The throttle was a per-process dict keyed by `time.monotonic`, so a restart
+forgot every lockout and a second worker had its own counters — silently
+weakening the 5-per-15-minute and 20-per-15-minute policies.
+
+**Storage.** `LoginThrottle` now takes the auth database path and keeps three
+tables there: `login_throttle_failures(scope, subject, source, failed_at)`,
+`login_throttle_locks(scope, subject, locked_until)` and
+`login_throttle_pending(scope, subject, source, reserved_at)`. The schema is
+created with `CREATE ... IF NOT EXISTS` when a throttle opens, so it travels
+with the auth file and needs no separate migration; indexes cover
+`(scope, subject, failed_at)` and `(scope, subject, source, failed_at)`. The two
+policies are separated by `scope` (`"email"`, `"ip"`), so an address string can
+never collide with an email.
+
+**Transactions.** Each public operation runs `BEGIN IMMEDIATE`, performs its
+reads and writes, and commits (rolling back on error). That serializes the
+check-and-reserve and count-and-lock sequences across processes; an in-process
+`threading.Lock` keeps one SQLite connection from being used by two threads at
+once, and SQLite's busy timeout makes a competing writer wait rather than fail.
+
+**Semantics preserved.** `reserve` checks the lockout, the per-source quota and
+the in-flight cap before writing a reservation; `release` deletes one
+reservation; `record_failure` resolves one reservation and either counts the
+failure or writes the lock and clears the key; `clear` reports whether an
+attempt would have been refused and deletes the key's rows. Expired failures,
+expired locks and reservations older than `PENDING_TTL_SECONDS` (2 minutes) are
+deleted on every operation. `PENDING_TTL_SECONDS` is what keeps a worker that
+died mid-request from holding a key forever; the old in-memory `max_keys` bound
+is gone, since the database is pruned by time instead.
+
+**Cost.** Every sign-in attempt now writes to SQLite (the reservation and then
+its resolution), including successful ones, because the other workers have to
+see it. That is the price of sharing state without adding Redis.
+
+**Tests.** `tests/test_throttle.py` (18 passed):
+`test_counters_survive_a_restart` (two failures, a fresh instance counts the
+third as the lockout), `test_workers_share_reservations` (three reservations on
+one instance refuse the fourth on another), `test_workers_share_clears`,
+`test_abandoned_reservations_expire` (the TTL frees the key), plus the existing
+threshold, window, per-source and concurrency coverage now running against the
+file. `tests/test_api.py`:
+`test_login_throttle_is_shared_between_workers_and_restarts` opens two apps on
+the same auth database, locks an account from the first, sees `429` from the
+second, and unlocks it through the second so the first can sign in.
+
+**Verification (actual output).**
+
+| Command | Exit | Result |
+|---|---|---|
+| `.venv/bin/python -m pytest tests/test_throttle.py -q` | 0 | 18 passed |
+| `.venv/bin/python -m pytest tests/test_api.py -q -k "login_throttle_is_shared or throttle or lockout or unlock or one_source"` | 0 | 9 passed, 117 deselected |
+| `.venv/bin/python -m pytest tests -q` | 0 | 227 passed, 51 skipped, 1 warning, 78 subtests passed |
+
+`git diff --check` is clean. Not verified: no multi-process run (the shared-state
+test uses two app instances and two connections in one process) and no load
+test of the extra write per attempt.

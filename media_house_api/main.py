@@ -76,10 +76,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = settings
     # Parsed once so a bad entry fails startup instead of every request.
     app.state.trusted_proxies = parse_trusted_proxies(settings.trusted_proxies)
-    # Per-process sign-in throttles: counters reset when the process restarts
-    # and are not shared between workers.
-    app.state.login_email_throttle = build_email_throttle()
-    app.state.login_ip_throttle = build_ip_throttle()
+    # Sign-in throttles stored in the auth database, so counters survive a
+    # restart and every worker sees the same state.
+    app.state.login_email_throttle = build_email_throttle(settings.auth_database_path)
+    app.state.login_ip_throttle = build_ip_throttle(settings.auth_database_path)
 
     origins = [o.strip() for o in settings.cors_origins.split(",") if o.strip()] or ["*"]
     app.add_middleware(
