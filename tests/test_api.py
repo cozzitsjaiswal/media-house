@@ -3114,6 +3114,73 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(events[0]["metadata"]["previous_role"], "viewer")
         self.assertEqual(events[0]["metadata"]["role"], "admin")
 
+    def test_last_company_admin_cannot_be_demoted_or_deactivated(self):
+        headers, _alice = self._two_tenant_fixture()
+        sole = self._register_user(
+            headers, "sole-admin@local", role="admin", company_id=1
+        )
+
+        # Company 1's only active admin cannot be removed either way.
+        demoted = self.client.patch(
+            f"/api/auth/users/{sole['id']}/role",
+            json={"role": "operator"},
+            headers=headers,
+        )
+        self.assertEqual(demoted.status_code, 409, demoted.text)
+        self.assertEqual(demoted.json()["detail"]["code"], "last_admin")
+        deactivated = self.client.post(
+            f"/api/auth/users/{sole['id']}/deactivate", headers=headers
+        )
+        self.assertEqual(deactivated.status_code, 409, deactivated.text)
+        self.assertEqual(deactivated.json()["detail"]["code"], "last_admin")
+
+        # The refused changes left the account and the audit trail untouched.
+        stored = self.client.app.state.auth.get_user(sole["id"])
+        self.assertEqual(stored["role"], "admin")
+        self.assertIsNone(stored["deactivated_at"])
+        for action in ("user_role_changed", "user_deactivated"):
+            self.assertEqual(
+                self.client.get(
+                    f"/api/audit-events?action={action}", headers=headers
+                ).json(),
+                [],
+            )
+
+        # A second active admin in the same company lifts the guard.
+        self._register_user(headers, "second-admin@local", role="admin", company_id=1)
+        self.assertEqual(
+            self.client.post(
+                f"/api/auth/users/{sole['id']}/deactivate", headers=headers
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/api/auth/users/{sole['id']}/reactivate", headers=headers
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.patch(
+                f"/api/auth/users/{sole['id']}/role",
+                json={"role": "operator"},
+                headers=headers,
+            ).status_code,
+            200,
+        )
+
+        # The count is per company: another tenant's admins do not satisfy it.
+        beta_admin = self._register_user(
+            headers, "beta-admin@local", role="admin", company_id=2
+        )
+        refused = self.client.patch(
+            f"/api/auth/users/{beta_admin['id']}/role",
+            json={"role": "viewer"},
+            headers=headers,
+        )
+        self.assertEqual(refused.status_code, 409, refused.text)
+        self.assertEqual(refused.json()["detail"]["code"], "last_admin")
+
     def test_admin_cannot_change_own_access(self):
         headers = self.admin_headers()
         me = self.client.get("/api/auth/me", headers=headers).json()

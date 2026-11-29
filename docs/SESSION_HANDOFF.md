@@ -753,3 +753,42 @@ exception inside `authenticate()` leaves no `pending` entry on either throttle).
 deployment was exercised — the concurrency tests drive the throttle object
 directly from threads, and the counters still reset on restart and are not
 shared between workers.
+
+## 16. Last administrator invariant (P10D)
+
+A company could previously lose its only administrator: `PATCH
+/api/auth/users/{id}/role` demoted it and `POST /api/auth/users/{id}/deactivate`
+disabled it, leaving the tenant with nobody able to manage users. Self
+modification was already refused, but an install-wide administrator could still
+remove a company's last one.
+
+**Guard.** `AuthStore.update_user_role()` and `set_user_active(active=False)`
+raise `LastAdminError` when the target is an active `admin` and its scope holds
+one active administrator. `_active_admin_count()` counts per company, and the
+company-less install scope (`company_id IS NULL`) is its own scope, so one
+tenant's administrators never satisfy another's count. The count is read inside
+the same `with self.connection` transaction as the write. Demoting an
+already-deactivated administrator is allowed because it does not reduce the
+number of active admins, and reactivation never raises.
+
+**API.** The role and deactivation routes map the error to `409 last_admin`
+("The last active administrator cannot be demoted" / "...cannot be
+deactivated") before any audit write, so a refused change leaves the audit
+trail untouched.
+
+**Test.** `tests/test_api.py`:
+`test_last_company_admin_cannot_be_demoted_or_deactivated` registers the sole
+admin of company 1, asserts both operations answer `409 last_admin` with the
+account unchanged (still `admin`, still active) and no `user_role_changed` or
+`user_deactivated` audit event, then adds a second admin in the same company and
+shows deactivate, reactivate and demote all succeed, then registers the sole
+admin of company 2 and shows its demotion is still refused.
+
+**Verification (actual output).**
+
+| Command | Exit | Result |
+|---|---|---|
+| `.venv/bin/python -m pytest tests -q` | 0 | 215 passed, 51 skipped, 1 warning, 78 subtests passed |
+
+`git diff --check` is clean. Not verified: no live server was exercised; the
+guard is covered through the in-process `TestClient` only.

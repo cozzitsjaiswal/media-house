@@ -9,7 +9,7 @@ from media_house.errors import NotFoundError
 from media_house.store import MediaHouseStore
 
 from ..config import Settings
-from ..db import AuthStore
+from ..db import AuthStore, LastAdminError
 from ..deps import (
     admin_only,
     company_scope,
@@ -361,11 +361,18 @@ def deactivate_user(
 
     Deactivation keeps the account and its rows; it only blocks authentication
     and drops the sessions the user already holds. Reactivation restores
-    sign-in without touching the password.
+    sign-in without touching the password. A company's last active
+    administrator cannot be deactivated, so the tenant stays manageable.
     """
     user = _scoped_target_user(user_id, current, auth)
     _reject_self_modification(current, user)
-    updated = auth.set_user_active(user_id, active=False)
+    try:
+        updated = auth.set_user_active(user_id, active=False)
+    except LastAdminError:
+        raise conflict(
+            "last_admin",
+            "The last active administrator cannot be deactivated",
+        ) from None
     recorded = _write_audit(
         store,
         actor=current["email"],
@@ -426,7 +433,8 @@ def change_user_role(
     The role is read from the account row for every authenticated request, so
     a demotion needs no session revocation to take effect. A company-scoped
     administrator may manage its own tenant's users but may not mint another
-    administrator, matching the invitation rules.
+    administrator, matching the invitation rules. A company's last active
+    administrator cannot be demoted, so the tenant stays manageable.
     """
     if payload.role not in ("admin", "operator", "viewer"):
         raise bad_request("invalid_role", "role must be admin, operator, or viewer")
@@ -437,7 +445,13 @@ def change_user_role(
             "insufficient_role",
             "only an install-wide administrator may grant the admin role",
         )
-    updated = auth.update_user_role(user_id, payload.role)
+    try:
+        updated = auth.update_user_role(user_id, payload.role)
+    except LastAdminError:
+        raise conflict(
+            "last_admin",
+            "The last active administrator cannot be demoted",
+        ) from None
     recorded = _write_audit(
         store,
         actor=current["email"],

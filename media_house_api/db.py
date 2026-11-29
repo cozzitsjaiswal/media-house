@@ -107,6 +107,15 @@ class _InvitationConsumed(Exception):
     """Another request accepted or revoked the invitation first."""
 
 
+class LastAdminError(Exception):
+    """The change would leave a scope without an active administrator.
+
+    Raised by ``update_user_role()`` and ``set_user_active()`` when the target
+    is the only active administrator of its company (or of the company-less
+    install scope), so a tenant cannot be left with nobody able to manage it.
+    """
+
+
 class AuthStore:
     """Lightweight store over a dedicated SQLite file for identity data."""
 
@@ -326,10 +335,46 @@ class AuthStore:
         rows = self.connection.execute(query + " ORDER BY id", params).fetchall()
         return [dict(row) for row in rows]
 
+    def _active_admin_count(self, company_id: int | None) -> int:
+        """Count active administrators in one scope; ``None`` is install-wide."""
+        if company_id is None:
+            row = self.connection.execute(
+                "SELECT COUNT(*) AS count FROM users "
+                "WHERE company_id IS NULL AND role = 'admin' "
+                "AND deactivated_at IS NULL"
+            ).fetchone()
+        else:
+            row = self.connection.execute(
+                "SELECT COUNT(*) AS count FROM users "
+                "WHERE company_id = ? AND role = 'admin' "
+                "AND deactivated_at IS NULL",
+                (company_id,),
+            ).fetchone()
+        return row["count"]
+
     def update_user_role(self, user_id: int, role: str) -> dict | None:
+        """Set one user's role, keeping at least one active admin in the scope.
+
+        Demoting the only active administrator of a company is refused with
+        ``LastAdminError``; otherwise the tenant could be left with no account
+        able to manage it. The count and the write share the transaction, and
+        the company-less install scope follows the same rule.
+        """
         if role not in ("admin", "operator", "viewer"):
             raise ValueError("role must be admin, operator, or viewer")
         with self.connection:
+            user = self.get_user(user_id)
+            if user is None:
+                return None
+            if (
+                user["role"] == "admin"
+                and role != "admin"
+                and not user["deactivated_at"]
+                and self._active_admin_count(user["company_id"]) <= 1
+            ):
+                raise LastAdminError(
+                    "the last active administrator cannot be demoted"
+                )
             self.connection.execute(
                 "UPDATE users SET role = ?, updated_at = ? WHERE id = ?",
                 (role, now_iso(), user_id),
@@ -342,10 +387,23 @@ class AuthStore:
         Deactivation writes a timestamp and drops every session in the same
         transaction, so an offline copy of the user's token stops working at
         the same moment the account flips to inactive. Any pending password-reset
-        links are also invalidated so they can no longer be used.
+        links are also invalidated so they can no longer be used. The only
+        active administrator of a company (or of the company-less install
+        scope) cannot be deactivated; that raises ``LastAdminError``.
         """
         now = now_iso()
         with self.connection:
+            if not active:
+                user = self.get_user(user_id)
+                if (
+                    user is not None
+                    and user["role"] == "admin"
+                    and not user["deactivated_at"]
+                    and self._active_admin_count(user["company_id"]) <= 1
+                ):
+                    raise LastAdminError(
+                        "the last active administrator cannot be deactivated"
+                    )
             self.connection.execute(
                 "UPDATE users SET deactivated_at = ?, updated_at = ? WHERE id = ?",
                 (None if active else now, now, user_id),

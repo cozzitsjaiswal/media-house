@@ -120,7 +120,11 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
   (`404 user_not_found` for other tenants, matching unknown ids), audited as
   `user_deactivated`, `user_reactivated` and `user_role_changed`, and refuse
   changes to the caller's own account (`400 cannot_modify_self`). A scoped
-  administrator may not grant the `admin` role (`403 insufficient_role`).
+  administrator may not grant the `admin` role (`403 insufficient_role`). A
+  company cannot lose its last active administrator: demoting or deactivating
+  that account returns `409 last_admin` and writes no audit row. The count is
+  per company, so one tenant's administrators never satisfy another's, and the
+  company-less install scope is guarded the same way.
 - `POST /api/auth/invitations` (admin only) creates a pending invitation for an
   `operator` or `viewer`; a scoped admin may only invite into its own company.
   The response is always `202 {"status": "invited"}` with no user lookup and no
