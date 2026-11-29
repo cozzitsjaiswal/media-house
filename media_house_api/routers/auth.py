@@ -42,7 +42,6 @@ from ..models.schemas import (
 from ..net import IPNetwork, resolve_client_ip
 from ..security import (
     canonical_email,
-    hash_password,
     now_iso,
     password_policy_error,
     verify_password,
@@ -366,26 +365,26 @@ def deactivate_user(
     """
     user = _scoped_target_user(user_id, current, auth)
     _reject_self_modification(current, user)
-    try:
-        updated = auth.set_user_active(user_id, active=False)
-    except LastAdminError:
-        raise conflict(
-            "last_admin",
-            "The last active administrator cannot be deactivated",
-        ) from None
-    recorded = _write_audit(
-        store,
-        actor=current["email"],
-        action="user_deactivated",
-        object_type="user",
-        object_id=user_id,
-        metadata={
+    audit = {
+        "actor": current["email"],
+        "action": "user_deactivated",
+        "object_type": "user",
+        "object_id": user_id,
+        "metadata": {
             "actor_id": current["id"],
             "target_email": user["email"],
             "target_user_id": user["id"],
             "company_id": user["company_id"],
         },
-    )
+    }
+    try:
+        updated = auth.set_user_active(user_id, active=False, audit=audit)
+    except LastAdminError:
+        raise conflict(
+            "last_admin",
+            "The last active administrator cannot be deactivated",
+        ) from None
+    recorded = _write_audit(store, **audit)
     response.headers[AUDIT_HEADER] = "true" if recorded else "false"
     return _user_payload(updated)
 
@@ -483,28 +482,28 @@ def change_user_role(
             "insufficient_role",
             "only an install-wide administrator may grant the admin role",
         )
-    try:
-        updated = auth.update_user_role(user_id, payload.role)
-    except LastAdminError:
-        raise conflict(
-            "last_admin",
-            "The last active administrator cannot be demoted",
-        ) from None
-    recorded = _write_audit(
-        store,
-        actor=current["email"],
-        action="user_role_changed",
-        object_type="user",
-        object_id=user_id,
-        metadata={
+    audit = {
+        "actor": current["email"],
+        "action": "user_role_changed",
+        "object_type": "user",
+        "object_id": user_id,
+        "metadata": {
             "actor_id": current["id"],
             "target_email": user["email"],
             "target_user_id": user["id"],
             "company_id": user["company_id"],
             "previous_role": user["role"],
-            "role": updated["role"],
+            "role": payload.role,
         },
-    )
+    }
+    try:
+        updated = auth.update_user_role(user_id, payload.role, audit=audit)
+    except LastAdminError:
+        raise conflict(
+            "last_admin",
+            "The last active administrator cannot be demoted",
+        ) from None
+    recorded = _write_audit(store, **audit)
     response.headers[AUDIT_HEADER] = "true" if recorded else "false"
     return _user_payload(updated)
 
@@ -673,21 +672,20 @@ def revoke(
     auth: AuthStore = Depends(get_auth),
     store: MediaHouseStore = Depends(get_store),
 ) -> None:
-    revoked = auth.delete_sessions_for_user(current["id"])
-    if revoked == 0:
-        raise unauthorized("missing_or_invalid_token", "No active session to revoke")
-    recorded = _write_audit(
-        store,
-        actor=current["email"],
-        action="logout_succeeded",
-        object_type="user",
-        object_id=current["id"],
-        metadata={
+    audit = {
+        "actor": current["email"],
+        "action": "logout_succeeded",
+        "object_type": "user",
+        "object_id": current["id"],
+        "metadata": {
             "actor_id": current["id"],
             "company_id": current["company_id"],
-            "revoked": revoked,
         },
-    )
+    }
+    revoked = auth.delete_sessions_for_user(current["id"], audit=audit)
+    if revoked == 0:
+        raise unauthorized("missing_or_invalid_token", "No active session to revoke")
+    recorded = _write_audit(store, **audit)
     response.headers[AUDIT_HEADER] = "true" if recorded else "false"
 
 
@@ -730,22 +728,17 @@ def revoke_session(
     A session belonging to another tenant answers exactly like an unknown id,
     so the endpoint cannot be used to probe or cut off other tenants.
     """
-    session = auth.revoke_session(session_id, company_scope(current))
+    audit = {
+        "actor": current["email"],
+        "action": "session_revoked",
+        "object_type": "session",
+        "object_id": session_id,
+        "metadata": {"actor_id": current["id"]},
+    }
+    session = auth.revoke_session(session_id, company_scope(current), audit=audit)
     if session is None:
         raise not_found("session_not_found", "Session not found")
-    recorded = _write_audit(
-        store,
-        actor=current["email"],
-        action="session_revoked",
-        object_type="session",
-        object_id=session["id"],
-        metadata={
-            "actor_id": current["id"],
-            "target_user_id": session["user_id"],
-            "target_email": session["user_email"],
-            "company_id": session["company_id"],
-        },
-    )
+    recorded = _write_audit(store, **audit)
     response.headers[AUDIT_HEADER] = "true" if recorded else "false"
 
 
@@ -763,22 +756,24 @@ def revoke_my_session(
     session id answers exactly like an unknown id and cannot be probed or cut
     off without an administrator.
     """
-    session = auth.revoke_session(session_id, user_id=current["id"])
-    if session is None:
-        raise not_found("session_not_found", "Session not found")
-    recorded = _write_audit(
-        store,
-        actor=current["email"],
-        action="session_revoked_self",
-        object_type="session",
-        object_id=session["id"],
-        # Target and actor are the same account here, so the row does not
-        # repeat the id and address a third time.
-        metadata={
+    audit = {
+        "actor": current["email"],
+        "action": "session_revoked_self",
+        "object_type": "session",
+        "object_id": session_id,
+        # The target is the actor here; the store adds the session's own
+        # account so the row stands on its own.
+        "metadata": {
             "actor_id": current["id"],
             "company_id": current["company_id"],
         },
+    }
+    session = auth.revoke_session(
+        session_id, user_id=current["id"], audit=audit
     )
+    if session is None:
+        raise not_found("session_not_found", "Session not found")
+    recorded = _write_audit(store, **audit)
     response.headers[AUDIT_HEADER] = "true" if recorded else "false"
 
 
@@ -797,21 +792,20 @@ def revoke_sessions_for_user(
     matches the other account-management endpoints.
     """
     user = _scoped_target_user(user_id, current, auth)
-    revoked = auth.delete_sessions_for_user(user_id)
-    recorded = _write_audit(
-        store,
-        actor=current["email"],
-        action="sessions_revoked",
-        object_type="user",
-        object_id=user_id,
-        metadata={
+    audit = {
+        "actor": current["email"],
+        "action": "sessions_revoked",
+        "object_type": "user",
+        "object_id": user_id,
+        "metadata": {
             "actor_id": current["id"],
             "target_user_id": user["id"],
             "target_email": user["email"],
             "company_id": user["company_id"],
-            "revoked": revoked,
         },
-    )
+    }
+    revoked = auth.delete_sessions_for_user(user_id, audit=audit)
+    recorded = _write_audit(store, **audit)
     response.headers[AUDIT_HEADER] = "true" if recorded else "false"
     return {"revoked": revoked}
 
@@ -856,21 +850,23 @@ def change_own_password(
     # limit even if the new password is then rejected by the policy.
     email_throttle.clear(email_key)
     _require_password_policy(payload.new_password)
-    revoked = auth.change_password(
-        current["id"], payload.new_password, keep_token=get_token(request)
-    )
-    recorded = _write_audit(
-        store,
-        actor=current["email"],
-        action="password_changed_self",
-        object_type="user",
-        object_id=current["id"],
-        metadata={
+    audit = {
+        "actor": current["email"],
+        "action": "password_changed_self",
+        "object_type": "user",
+        "object_id": current["id"],
+        "metadata": {
             "actor_id": current["id"],
             "company_id": current["company_id"],
-            "revoked_sessions": revoked,
         },
+    }
+    revoked = auth.change_password(
+        current["id"],
+        payload.new_password,
+        keep_token=get_token(request),
+        audit=audit,
     )
+    recorded = _write_audit(store, **audit)
     response.headers[AUDIT_HEADER] = "true" if recorded else "false"
 
 
@@ -899,33 +895,20 @@ def reset_password(
     # unknown address (404) from an existing one by sending a short password.
     _require_password_policy(payload.password)
 
-    # The password change and the session revocation commit together.
-    with auth.connection:
-        auth.connection.execute(
-            "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?",
-            (hash_password(payload.password), now_iso(), user["id"]),
-        )
-        auth.connection.execute("DELETE FROM sessions WHERE user_id = ?", (user["id"],))
-        # A link minted before the reset would otherwise set another password.
-        auth.connection.execute(
-            "UPDATE password_resets SET token_hash = NULL "
-            "WHERE user_id = ? AND used_at IS NULL",
-            (user["id"],),
-        )
-
-    recorded = _write_audit(
-        store,
-        actor=current["email"],
-        action="password_reset",
-        object_type="user",
-        object_id=user["id"],
-        metadata={
+    audit = {
+        "actor": current["email"],
+        "action": "password_reset",
+        "object_type": "user",
+        "object_id": user["id"],
+        "metadata": {
             "actor_id": current["id"],
             "target_email": user["email"],
             "target_user_id": user["id"],
             "company_id": user["company_id"],
         },
-    )
+    }
+    auth.reset_password(user["id"], payload.password, audit=audit)
+    recorded = _write_audit(store, **audit)
     response.headers[AUDIT_HEADER] = "true" if recorded else "false"
 
 
@@ -1018,16 +1001,26 @@ def accept_password_reset(
 ) -> dict:
     """Redeem a reset link: set the password and drop every live session."""
     _require_password_policy(payload.password)
-    user = auth.accept_password_reset(token, payload.password)
+    # The audit row is written inside the redemption transaction, so the user
+    # has to be known before the claim. A stale or unknown token simply skips
+    # the audit and fails the same way as before.
+    reset = auth.get_password_reset_by_token(token)
+    target = auth.get_user(reset["user_id"]) if reset is not None else None
+    audit = None
+    if target is not None:
+        audit = {
+            "actor": target["email"],
+            "action": "password_reset_completed",
+            "object_type": "user",
+            "object_id": target["id"],
+            "metadata": {
+                "company_id": target["company_id"],
+                "role": target["role"],
+            },
+        }
+    user = auth.accept_password_reset(token, payload.password, audit=audit)
     if user is None:
         raise bad_request("invalid_reset", "Password reset link is invalid or expired")
-    recorded = _write_audit(
-        store,
-        actor=user["email"],
-        action="password_reset_completed",
-        object_type="user",
-        object_id=user["id"],
-        metadata={"company_id": user["company_id"], "role": user["role"]},
-    )
+    recorded = _write_audit(store, **audit)
     response.headers[AUDIT_HEADER] = "true" if recorded else "false"
     return {"status": "password_reset"}

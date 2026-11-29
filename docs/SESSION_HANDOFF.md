@@ -945,3 +945,63 @@ second, and unlocks it through the second so the first can sign in.
 `git diff --check` is clean. Not verified: no simultaneous multi-process race
 (`CrossProcessTest` runs one child at a time) and no sustained-load run of the
 benchmark; the numbers above are a single-process, warm-cache measurement.
+
+## 19. Security-critical audit is fail-closed (P10D)
+
+A privileged change used to commit first and only then write its audit row to
+the CRM `audit_events` feed, best-effort: if that write failed the response said
+`X-Audit-Recorded: false` but the demotion, deactivation, password change or
+session revocation had already happened. A change that cannot be recorded is
+now not applied.
+
+**Storage.** `AuthStore` owns an `auth_audit(id, actor, action, object_type,
+object_id, metadata, occurred_at)` table in the auth database, created with the
+rest of `_AUTH_SCHEMA` and indexed by `(action, occurred_at)`. `metadata` is
+JSON with sorted keys and no spaces, matching the CRM feed.
+`_record_audit(conn, audit)` inserts one row into the caller's open transaction;
+`record_audit(audit)` is the standalone form for callers changing no auth state.
+
+**Threading.** `update_user_role`, `set_user_active` (deactivation),
+`change_password`, `accept_password_reset`, `revoke_session`,
+`delete_sessions_for_user` and the new `reset_password` (the three writes that
+used to be inline SQL in `/auth/reset-password`) accept an optional `audit` dict
+and insert it inside their existing `with self.connection` block, after the
+state write. A failing insert raises out of the context manager, which rolls the
+whole transaction back; the route then fails with `500` and the previous
+role/deactivation/password/session state is still in place. Values the route
+cannot know up front are filled by the store before the insert:
+`revoked_sessions` (self-service password change), `revoked` (bulk revoke and
+logout), and `target_user_id`/`target_email`/`company_id` for an admin session
+revocation. `delete_sessions_for_user` skips the row when it deleted nothing,
+because a no-op has no state change to record; `accept_password_reset` writes
+only after its claim `UPDATE` succeeds.
+
+**Routes.** Each route now builds one audit dict before the mutation, passes it
+to the store (fail-closed), and then hands the same dict to `_write_audit` for
+the CRM mirror — `X-Audit-Recorded` still describes only that mirror. The
+link-reset route reads the reset and its user first so the actor is known before
+the redemption transaction; a stale token still answers the same `400` and
+writes no row. `session_revoked_self` rows now also carry `target_user_id` and
+`target_email`, because the store records the session's owner.
+
+**Tests.** `tests/test_api.py` adds four rollback tests that patch
+`AuthStore._record_audit` to raise and assert the exception plus the unchanged
+state: role still `viewer`, `deactivated_at` still `NULL`, password hash
+unchanged with all three sessions intact, revoked session still valid.
+`test_critical_actions_write_a_durable_auth_audit_row` asserts the committed
+role change left an `auth_audit` row with the acting admin, the target id and
+`previous_role: viewer` in its metadata. The existing
+`test_self_service_sessions_list_and_revoke_own_only` expectation was updated
+for the added target fields.
+
+**Verification (actual output).**
+
+| Command | Exit | Result |
+|---|---|---|
+| `.venv/bin/python -m pytest tests/test_api.py -q -k "audit or role_change or deactivat or password_change or session"` | 0 | 30 passed, 101 deselected |
+| `.venv/bin/python -m pytest tests -q` | 0 | 235 passed, 51 skipped, 1 warning, 78 subtests passed |
+| `git diff --check` | 0 | clean |
+
+Not verified: no fault injection at the SQLite file level (the tests raise from
+`_record_audit`, not from a read-only or full disk), and the CRM mirror remains
+untested against a mid-write crash.

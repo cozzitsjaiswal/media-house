@@ -937,6 +937,132 @@ class APIHighLevelTest(unittest.TestCase):
             {"actor_id": user_id, "company_id": None, "revoked_sessions": 1},
         )
 
+    def test_role_change_rolls_back_when_the_audit_write_fails(self):
+        headers, _alice = self._two_tenant_fixture()
+        user = self._register_user(headers, "audit-role@local", company_id=1)
+        auth = self.client.app.state.auth
+        with mock.patch.object(
+            auth, "_record_audit", side_effect=RuntimeError("audit down")
+        ):
+            with self.assertRaises(RuntimeError):
+                self.client.patch(
+                    f"/api/auth/users/{user['id']}/role",
+                    json={"role": "operator"},
+                    headers=headers,
+                )
+        # The change and its audit row share a transaction, so neither lands.
+        self.assertEqual(auth.get_user(user["id"])["role"], "viewer")
+
+    def test_deactivation_rolls_back_when_the_audit_write_fails(self):
+        headers, _alice = self._two_tenant_fixture()
+        user = self._register_user(headers, "audit-off@local", company_id=1)
+        auth = self.client.app.state.auth
+        with mock.patch.object(
+            auth, "_record_audit", side_effect=RuntimeError("audit down")
+        ):
+            with self.assertRaises(RuntimeError):
+                self.client.post(
+                    f"/api/auth/users/{user['id']}/deactivate", headers=headers
+                )
+        self.assertIsNone(auth.get_user(user["id"])["deactivated_at"])
+
+    def test_password_change_rolls_back_when_the_audit_write_fails(self):
+        admin = self.admin_headers()
+        created = self.client.post(
+            "/api/auth/register",
+            json={
+                "email": "audit-pass@local",
+                "password": "correct-horse",
+                "name": "Audit",
+                "role": "viewer",
+            },
+            headers=admin,
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        user_id = created.json()["user"]["id"]
+        for _ in range(2):
+            self.client.post(
+                "/api/auth/login",
+                json={"email": "audit-pass@local", "password": "correct-horse"},
+            )
+        login = self.client.post(
+            "/api/auth/login",
+            json={"email": "audit-pass@local", "password": "correct-horse"},
+        )
+        headers = {"Authorization": f"Bearer {login.json()['token']}"}
+        auth = self.client.app.state.auth
+        before = auth.get_user(user_id)["password_hash"]
+        with mock.patch.object(
+            auth, "_record_audit", side_effect=RuntimeError("audit down")
+        ):
+            with self.assertRaises(RuntimeError):
+                self.client.post(
+                    "/api/auth/password-change",
+                    json={
+                        "current_password": "correct-horse",
+                        "new_password": "new-password-1",
+                    },
+                    headers=headers,
+                )
+        self.assertEqual(auth.get_user(user_id)["password_hash"], before)
+        # The other sessions were deleted in the same transaction, so they
+        # survive the rollback too.
+        self.assertEqual(len(auth.list_sessions(user_id=user_id)), 3)
+
+    def test_session_revocation_rolls_back_when_the_audit_write_fails(self):
+        admin = self.admin_headers()
+        created = self.client.post(
+            "/api/auth/register",
+            json={
+                "email": "audit-session@local",
+                "password": "correct-horse",
+                "name": "Audit",
+                "role": "viewer",
+            },
+            headers=admin,
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        login = self.client.post(
+            "/api/auth/login",
+            json={"email": "audit-session@local", "password": "correct-horse"},
+        )
+        token = login.json()["token"]
+        auth = self.client.app.state.auth
+        session_id = auth.get_session_by_token(token)["id"]
+        with mock.patch.object(
+            auth, "_record_audit", side_effect=RuntimeError("audit down")
+        ):
+            with self.assertRaises(RuntimeError):
+                self.client.post(
+                    f"/api/auth/sessions/{session_id}/revoke", headers=admin
+                )
+        self.assertIsNotNone(auth.get_session(session_id))
+        self.assertEqual(
+            self.client.get(
+                "/api/auth/me", headers={"Authorization": f"Bearer {token}"}
+            ).status_code,
+            200,
+        )
+
+    def test_critical_actions_write_a_durable_auth_audit_row(self):
+        headers, _alice = self._two_tenant_fixture()
+        user = self._register_user(headers, "audit-ledger@local", company_id=1)
+        changed = self.client.patch(
+            f"/api/auth/users/{user['id']}/role",
+            json={"role": "operator"},
+            headers=headers,
+        )
+        self.assertEqual(changed.status_code, 200, changed.text)
+        auth = self.client.app.state.auth
+        row = auth.connection.execute(
+            "SELECT actor, action, object_id, metadata FROM auth_audit "
+            "ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        self.assertEqual(row["action"], "user_role_changed")
+        self.assertEqual(row["actor"], ADMIN_EMAIL)
+        self.assertEqual(row["object_id"], user["id"])
+        self.assertIn('"previous_role":"viewer"', row["metadata"])
+
     def test_password_change_throttles_wrong_current_password_guesses(self):
         admin = self.admin_headers()
         created = self.client.post(
@@ -3777,7 +3903,13 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(event["object_type"], "session")
         self.assertEqual(event["object_id"], second_id)
         self.assertEqual(
-            event["metadata"], {"actor_id": user_id, "company_id": None}
+            event["metadata"],
+            {
+                "actor_id": user_id,
+                "company_id": None,
+                "target_email": "own-sessions@local",
+                "target_user_id": user_id,
+            },
         )
 
     def test_revoking_the_current_session_signs_the_caller_out(self):

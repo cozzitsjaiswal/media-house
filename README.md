@@ -257,10 +257,16 @@ actor and target. No row ever contains a
 password, bearer token or token digest. An attempt refused while a lockout is
 already active is refused before the password check and is not audited again,
 so the unauthenticated endpoint cannot grow the table without bound.
-Because the auth database and the CRM database are separate SQLite files, the
-audit row is written after the committed change and is best-effort — the
-successful `2xx` response reports it with `X-Audit-Recorded: true|false`, and a
-`false` value is also logged at ERROR.
+Security-critical changes — role changes, deactivations, direct resets,
+self-service password changes, completed link resets, session revocations and
+logout — are audited fail-closed. The change first writes an `auth_audit` row in
+the auth database, inside the same transaction as the change itself, so an audit
+write that fails rolls the change back and the caller gets a `500` with the
+previous state intact. (A no-op, such as revoking no live sessions, changes
+nothing and writes no row.) The row also mirrors into the CRM `audit_events`
+feed; that copy lives in a different SQLite file, is written after the commit
+and remains best-effort, which the `2xx` response reports with
+`X-Audit-Recorded: true|false` — a `false` value is also logged at ERROR.
 
 ## Safety boundary
 
