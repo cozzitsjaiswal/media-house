@@ -249,6 +249,21 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
 - Every `/api/auth` response carries `Cache-Control: no-store` and `Pragma:
   no-cache`, so tokens, account lists and session listings are never retained
   by a shared cache.
+- `GET /api/auth/audit` (admin only) reads the append-only auth ledger. It
+  accepts `action`, `occurred_from`, `occurred_to`, `after`, `limit` and
+  `format=json|csv`; JSON returns `{items, next_cursor, has_more}`, CSV returns
+  one bounded page with `X-Next-Cursor`/`X-Has-More`. A scoped admin sees only
+  rows tagged with its own `company_id`; install-scope rows remain private to
+  the install-wide administrator. `auth_audit` and `throttle_audit` reject
+  `UPDATE` with a trigger but allow `DELETE` only through the explicit
+  `prune_audit(before=...)` retention helpers, so an operator can bound growth
+  without editing history.
+- `GET /api/auth/users`, `/api/auth/invitations`, `/api/auth/sessions`,
+  `/api/auth/sessions/me` and `/api/audit-events` accept `limit` (default 100,
+  max 500) and `after` (an id cursor). The default response remains a flat
+  array; `paginated=true` returns `{items, next_cursor, has_more}`. Invitations
+  are ordered newest-first, all other listings oldest-first. Supporting indexes
+  cover tenant scopes and `(object_type, object_id)` lookups.
 
 - Every path that sets a password — registration, invitation acceptance, reset
   link redemption, the self-service change and the direct admin reset — requires

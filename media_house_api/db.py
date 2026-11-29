@@ -17,8 +17,10 @@ from typing import Any, Iterator
 
 from .config import Settings
 from .security import (
+    DEFAULT_PAGE_SIZE,
     DUMMY_PASSWORD_HASH,
     INVITATION_TTL_DAYS,
+    MAX_PAGE_SIZE,
     SESSION_TOUCH_SECONDS,
     PASSWORD_RESET_TTL_DAYS,
     canonical_email,
@@ -47,6 +49,7 @@ CREATE TABLE IF NOT EXISTS users (
     deactivated_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
+CREATE INDEX IF NOT EXISTS idx_users_company ON users(company_id, id);
 
 CREATE TABLE IF NOT EXISTS sessions (
     id INTEGER PRIMARY KEY,
@@ -63,6 +66,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
 CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token);
+CREATE INDEX IF NOT EXISTS idx_sessions_live ON sessions(expires_at, last_seen_at, id);
 
 CREATE TABLE IF NOT EXISTS invitations (
     id INTEGER PRIMARY KEY,
@@ -108,6 +112,17 @@ CREATE TABLE IF NOT EXISTS auth_audit (
 );
 CREATE INDEX IF NOT EXISTS idx_auth_audit_action
     ON auth_audit(action, occurred_at);
+CREATE INDEX IF NOT EXISTS idx_auth_audit_object
+    ON auth_audit(object_type, object_id, id);
+CREATE INDEX IF NOT EXISTS idx_auth_audit_time
+    ON auth_audit(occurred_at, id);
+-- Audit rows are append-only. Retention still works: DELETE is deliberately
+-- allowed so an explicit prune path can remove old rows.
+CREATE TRIGGER IF NOT EXISTS auth_audit_no_update
+BEFORE UPDATE ON auth_audit
+BEGIN
+    SELECT RAISE(ABORT, 'auth_audit rows are immutable');
+END;
 """
 
 _PENDING_INVITATION_INDEX = """
@@ -367,6 +382,64 @@ class AuthStore:
             ),
         )
 
+    def list_audit(
+        self,
+        *,
+        action: str | None = None,
+        occurred_from: str | None = None,
+        occurred_to: str | None = None,
+        company_id: int | None = None,
+        after: int | None = None,
+        limit: int,
+    ) -> list[dict]:
+        """Read append-only auth audit rows, newest first.
+
+        No raw or hashed token is stored in this table, so the rows are safe
+        to expose to a scoped administrator for its own tenant. Tenant scope
+        is resolved from the metadata by the caller, which filters the rows
+        by `company_id` before returning them.
+        """
+        query = (
+            "SELECT id, actor, action, object_type, object_id, metadata, occurred_at "
+            "FROM auth_audit WHERE 1 = 1"
+        )
+        params: list[Any] = []
+        if action is not None:
+            query += " AND action = ?"
+            params.append(action)
+        if company_id is not None:
+            # Scoped admins see only rows tagged with their company; company-
+            # less install rows remain visible to the install-wide admin.
+            query += " AND json_extract(metadata, '$.company_id') = ?"
+            params.append(company_id)
+        if occurred_from is not None:
+            query += " AND occurred_at >= ?"
+            params.append(occurred_from)
+        if occurred_to is not None:
+            query += " AND occurred_at <= ?"
+            params.append(occurred_to)
+        if after is not None:
+            query += " AND id < ?"
+            params.append(after)
+        query += " ORDER BY id DESC LIMIT ?"
+        params.append(limit)
+        return [dict(row) for row in self.connection.execute(query, params).fetchall()]
+
+    def prune_audit(self, *, before: str) -> int:
+        """Delete audit rows older than ``before``; the explicit retention path.
+
+        UPDATE is blocked by a trigger, but DELETE is deliberately allowed so
+        this helper can bound growth. It runs under the write lock and returns
+        the number of rows removed. Callers must supply a cutoff; there is no
+        implicit retention policy.
+        """
+        with self._writing():
+            cursor = self.connection.execute(
+                "DELETE FROM auth_audit WHERE occurred_at < ?", (before,)
+            )
+            self.connection.commit()
+        return cursor.rowcount
+
     def close(self) -> None:
         self.connection.close()
 
@@ -427,7 +500,13 @@ class AuthStore:
         row = self.connection.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
         return dict(row) if row is not None else None
 
-    def list_users(self, company_id: int | None = None) -> list[dict]:
+    def list_users(
+        self,
+        company_id: int | None = None,
+        *,
+        limit: int | None = None,
+        after: int | None = None,
+    ) -> list[dict]:
         """List accounts, optionally narrowed to one company.
 
         ``company_id=None`` lists every account, including company-less ones;
@@ -438,7 +517,14 @@ class AuthStore:
         if company_id is not None:
             query += " WHERE company_id = ?"
             params = (company_id,)
-        rows = self.connection.execute(query + " ORDER BY id", params).fetchall()
+        if after is not None:
+            query += " AND id > ?" if company_id is not None else " WHERE id > ?"
+            params = (*params, after)
+        query += " ORDER BY id"
+        if limit is not None:
+            query += " LIMIT ?"
+            params = (*params, limit)
+        rows = self.connection.execute(query, params).fetchall()
         return [dict(row) for row in rows]
 
     def update_user_role(
@@ -616,7 +702,12 @@ class AuthStore:
         return cursor.rowcount
 
     def list_sessions(
-        self, company_id: int | None = None, *, user_id: int | None = None
+        self,
+        company_id: int | None = None,
+        *,
+        user_id: int | None = None,
+        limit: int | None = None,
+        after: int | None = None,
     ) -> list[dict]:
         """List live sessions, optionally narrowed to one company or account.
 
@@ -642,7 +733,14 @@ class AuthStore:
         if user_id is not None:
             query += " AND s.user_id = ?"
             params.append(user_id)
-        rows = self.connection.execute(query + " ORDER BY s.id", params).fetchall()
+        if after is not None:
+            query += " AND s.id > ?"
+            params.append(after)
+        query += " ORDER BY s.id"
+        if limit is not None:
+            query += " LIMIT ?"
+            params.append(limit)
+        rows = self.connection.execute(query, params).fetchall()
         return [dict(row) for row in rows]
 
     def revoke_session(
@@ -799,13 +897,27 @@ class AuthStore:
         ).fetchone()
         return dict(row) if row is not None else None
 
-    def list_invitations(self, company_id: int | None = None) -> list[dict]:
+    def list_invitations(
+        self,
+        company_id: int | None = None,
+        *,
+        limit: int | None = None,
+        after: int | None = None,
+    ) -> list[dict]:
         query = "SELECT * FROM invitations"
-        params: tuple[int, ...] = ()
+        params: list[int] = []
         if company_id is not None:
             query += " WHERE company_id = ?"
-            params = (company_id,)
-        rows = self.connection.execute(query + " ORDER BY id DESC", params).fetchall()
+            params.append(company_id)
+        if after is not None:
+            query += " AND id < ?" if company_id is not None else " WHERE id < ?"
+            params.append(after)
+        # Newest first; a cursor therefore moves towards smaller ids.
+        query += " ORDER BY id DESC"
+        if limit is not None:
+            query += " LIMIT ?"
+            params.append(limit)
+        rows = self.connection.execute(query, params).fetchall()
         return [dict(row) for row in rows]
 
     def issue_invitation_link(

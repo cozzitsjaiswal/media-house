@@ -87,6 +87,16 @@ CREATE TABLE IF NOT EXISTS throttle_audit (
     metadata TEXT NOT NULL,
     occurred_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_throttle_audit_action
+    ON throttle_audit(action, occurred_at);
+CREATE INDEX IF NOT EXISTS idx_throttle_audit_object
+    ON throttle_audit(object_type, object_id, id);
+-- Append-only like auth_audit; DELETE remains available for retention.
+CREATE TRIGGER IF NOT EXISTS throttle_audit_no_update
+BEFORE UPDATE ON throttle_audit
+BEGIN
+    SELECT RAISE(ABORT, 'throttle_audit rows are immutable');
+END;
 """
 
 
@@ -127,6 +137,14 @@ class LoginThrottle:
         self._connection.row_factory = sqlite3.Row
         self._connection.executescript(_THROTTLE_SCHEMA)
         self._mutex = threading.Lock()
+
+    def prune_audit(self, *, before: str) -> int:
+        """Delete throttle-audit rows older than ``before`` (retention path)."""
+        with self._mutex, self._transaction() as conn:
+            cursor = conn.execute(
+                "DELETE FROM throttle_audit WHERE occurred_at < ?", (before,)
+            )
+        return cursor.rowcount
 
     def close(self) -> None:
         with self._mutex:
