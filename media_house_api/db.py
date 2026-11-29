@@ -297,23 +297,16 @@ class AuthStore:
             )
             self.connection.execute(_PENDING_INVITATION_INDEX)
 
-    def record_audit(self, audit: dict) -> None:
-        """Write one security-critical audit row in its own transaction.
+    def _record_audit(self, audit: dict | None) -> None:
+        """Insert one fail-closed audit row on the open transaction.
 
-        The mutation methods call ``_record_audit`` inside the transaction that
-        applies their change, so the row and the change commit or roll back
-        together. This public form is for callers changing no auth state; the
-        CRM feed mirror stays best-effort because it lives in another file.
+        The mutation methods call this inside the transaction that applies
+        their change, so the row and the change commit or roll back together.
+        The CRM feed mirror is written separately and stays best-effort.
         """
-        with self.connection:
-            self._record_audit(self.connection, audit)
-
-    def _record_audit(
-        self, conn: sqlite3.Connection, audit: dict | None
-    ) -> None:
         if audit is None:
             return
-        conn.execute(
+        self.connection.execute(
             "INSERT INTO auth_audit "
             "(actor, action, object_type, object_id, metadata, occurred_at) "
             "VALUES (?, ?, ?, ?, ?, ?)",
@@ -436,7 +429,7 @@ class AuthStore:
                     raise LastAdminError(
                         "the last active administrator cannot be demoted"
                     )
-            self._record_audit(self.connection, audit)
+            self._record_audit(audit)
         return self.get_user(user_id)
 
     def set_user_active(
@@ -481,7 +474,7 @@ class AuthStore:
                     "UPDATE password_resets SET token_hash = NULL WHERE user_id = ? AND used_at IS NULL",
                     (user_id,),
                 )
-            self._record_audit(self.connection, audit)
+            self._record_audit(audit)
         return self.get_user(user_id)
 
     # -- session helpers ---------------------------------------------------
@@ -534,7 +527,7 @@ class AuthStore:
             )
             if audit is not None and cursor.rowcount:
                 audit["metadata"]["revoked"] = cursor.rowcount
-                self._record_audit(self.connection, audit)
+                self._record_audit(audit)
         return cursor.rowcount
 
     def list_sessions(
@@ -609,7 +602,7 @@ class AuthStore:
                         "company_id": row["company_id"],
                     }
                 )
-                self._record_audit(self.connection, audit)
+                self._record_audit(audit)
         return dict(row)
 
     def change_password(
@@ -649,32 +642,8 @@ class AuthStore:
             )
             if audit is not None:
                 audit["metadata"]["revoked_sessions"] = cursor.rowcount
-                self._record_audit(self.connection, audit)
+                self._record_audit(audit)
         return cursor.rowcount
-
-    def reset_password(
-        self, user_id: int, password: str, *, audit: dict | None = None
-    ) -> None:
-        """Administrator reset: new hash, no live sessions, no pending link.
-
-        The three writes and the audit row share one transaction, so a reset
-        that cannot be recorded does not happen.
-        """
-        now = now_iso()
-        with self.connection:
-            self.connection.execute(
-                "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?",
-                (hash_password(password), now, user_id),
-            )
-            self.connection.execute(
-                "DELETE FROM sessions WHERE user_id = ?", (user_id,)
-            )
-            self.connection.execute(
-                "UPDATE password_resets SET token_hash = NULL "
-                "WHERE user_id = ? AND used_at IS NULL",
-                (user_id,),
-            )
-            self._record_audit(self.connection, audit)
 
     # -- invitation helpers ------------------------------------------------
 
@@ -945,7 +914,7 @@ class AuthStore:
             self.connection.execute(
                 "DELETE FROM sessions WHERE user_id = ?", (reset["user_id"],)
             )
-            self._record_audit(self.connection, audit)
+            self._record_audit(audit)
         return self.get_user(reset["user_id"])
 
     # -- authentication ----------------------------------------------------

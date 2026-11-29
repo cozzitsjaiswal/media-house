@@ -907,7 +907,9 @@ def reset_password(
             "company_id": user["company_id"],
         },
     }
-    auth.reset_password(user["id"], payload.password, audit=audit)
+    # No ``keep_token``, so this is the reset case of the same transaction:
+    # every session goes and any pending reset link is cleared.
+    auth.change_password(user["id"], payload.password, audit=audit)
     recorded = _write_audit(store, **audit)
     response.headers[AUDIT_HEADER] = "true" if recorded else "false"
 

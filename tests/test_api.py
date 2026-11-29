@@ -937,13 +937,16 @@ class APIHighLevelTest(unittest.TestCase):
             {"actor_id": user_id, "company_id": None, "revoked_sessions": 1},
         )
 
+    def _failing_audit(self, auth):
+        return mock.patch.object(
+            auth, "_record_audit", side_effect=RuntimeError("audit down")
+        )
+
     def test_role_change_rolls_back_when_the_audit_write_fails(self):
         headers, _alice = self._two_tenant_fixture()
         user = self._register_user(headers, "audit-role@local", company_id=1)
         auth = self.client.app.state.auth
-        with mock.patch.object(
-            auth, "_record_audit", side_effect=RuntimeError("audit down")
-        ):
+        with self._failing_audit(auth):
             with self.assertRaises(RuntimeError):
                 self.client.patch(
                     f"/api/auth/users/{user['id']}/role",
@@ -957,9 +960,7 @@ class APIHighLevelTest(unittest.TestCase):
         headers, _alice = self._two_tenant_fixture()
         user = self._register_user(headers, "audit-off@local", company_id=1)
         auth = self.client.app.state.auth
-        with mock.patch.object(
-            auth, "_record_audit", side_effect=RuntimeError("audit down")
-        ):
+        with self._failing_audit(auth):
             with self.assertRaises(RuntimeError):
                 self.client.post(
                     f"/api/auth/users/{user['id']}/deactivate", headers=headers
@@ -992,9 +993,7 @@ class APIHighLevelTest(unittest.TestCase):
         headers = {"Authorization": f"Bearer {login.json()['token']}"}
         auth = self.client.app.state.auth
         before = auth.get_user(user_id)["password_hash"]
-        with mock.patch.object(
-            auth, "_record_audit", side_effect=RuntimeError("audit down")
-        ):
+        with self._failing_audit(auth):
             with self.assertRaises(RuntimeError):
                 self.client.post(
                     "/api/auth/password-change",
@@ -1029,14 +1028,39 @@ class APIHighLevelTest(unittest.TestCase):
         token = login.json()["token"]
         auth = self.client.app.state.auth
         session_id = auth.get_session_by_token(token)["id"]
-        with mock.patch.object(
-            auth, "_record_audit", side_effect=RuntimeError("audit down")
-        ):
+        with self._failing_audit(auth):
             with self.assertRaises(RuntimeError):
                 self.client.post(
                     f"/api/auth/sessions/{session_id}/revoke", headers=admin
                 )
         self.assertIsNotNone(auth.get_session(session_id))
+        self.assertEqual(
+            self.client.get(
+                "/api/auth/me", headers={"Authorization": f"Bearer {token}"}
+            ).status_code,
+            200,
+        )
+
+    def test_admin_password_reset_rolls_back_when_the_audit_write_fails(self):
+        headers, _alice = self._two_tenant_fixture()
+        user = self._register_user(headers, "audit-reset@local", company_id=1)
+        login = self.client.post(
+            "/api/auth/login",
+            json={"email": "audit-reset@local", "password": "correct-horse"},
+        )
+        self.assertEqual(login.status_code, 200, login.text)
+        token = login.json()["token"]
+        auth = self.client.app.state.auth
+        before = auth.get_user(user["id"])["password_hash"]
+        with self._failing_audit(auth):
+            with self.assertRaises(RuntimeError):
+                self.client.post(
+                    "/api/auth/reset-password",
+                    json={"email": "audit-reset@local", "password": "new-password-1"},
+                    headers=headers,
+                )
+        self.assertEqual(auth.get_user(user["id"])["password_hash"], before)
+        # The reset also drops every session in the same transaction.
         self.assertEqual(
             self.client.get(
                 "/api/auth/me", headers={"Authorization": f"Bearer {token}"}
