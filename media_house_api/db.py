@@ -19,8 +19,10 @@ from .security import (
     INVITATION_TTL_DAYS,
     PASSWORD_RESET_TTL_DAYS,
     canonical_email,
+    SESSION_IDLE_SECONDS,
     expires_at,
     hash_password,
+    idle_cutoff,
     hash_token,
     new_token,
     now_iso,
@@ -225,18 +227,22 @@ class AuthStore:
             self.connection.execute("ALTER TABLE users ADD COLUMN deactivated_at TEXT")
 
     def _purge_expired_rows(self) -> None:
-        """Delete expired sessions, invitations and password-reset requests.
+        """Delete expired or idle sessions, invitations and password-resets.
 
-        Expiry is the only criterion: a live row is never touched, so a
+        A session is swept when its absolute expiry or its idle window has
+        passed, matching ``get_current_user`` and the listing/revocation
+        queries. Other row kinds still use expiry alone: a
         revoked-but-unexpired invitation or a used-but-unexpired reset request
         stays until its window closes. The sweep runs on every open and is
-        idempotent. Audit rows live in the CRM database and are not touched, so
-        the trail of what happened survives the cleanup.
+        idempotent. Audit rows live in the auth database and are not touched,
+        so the trail of what happened survives the cleanup.
         """
         now = now_iso()
         with self.connection:
             self.connection.execute(
-                "DELETE FROM sessions WHERE expires_at <= ?", (now,)
+                "DELETE FROM sessions WHERE expires_at <= ? OR "
+                "COALESCE(last_seen_at, created_at) <= ?",
+                (now, idle_cutoff(SESSION_IDLE_SECONDS, now)),
             )
             self.connection.execute(
                 "DELETE FROM invitations WHERE expires_at <= ?", (now,)
@@ -572,8 +578,8 @@ class AuthStore:
     ) -> list[dict]:
         """List live sessions, optionally narrowed to one company or account.
 
-        Expired rows are filtered here so the listing and the revocation
-        endpoints agree on what an active session is. The bearer-token digest
+        Expired and idle rows are filtered here so the listing and the
+        revocation endpoints agree on what an active session is. The bearer-token digest
         is never selected: no client needs it, and it is better left in the
         database than in a response body. ``user_id`` is the self-service
         scope, applied in SQL like the company scope.
@@ -584,8 +590,10 @@ class AuthStore:
               FROM sessions s
               JOIN users u ON u.id = s.user_id
              WHERE s.expires_at > ?
+               AND COALESCE(s.last_seen_at, s.created_at) > ?
         """
-        params: list[Any] = [now_iso()]
+        now = now_iso()
+        params: list[Any] = [now, idle_cutoff(SESSION_IDLE_SECONDS, now)]
         if company_id is not None:
             query += " AND u.company_id = ?"
             params.append(company_id)
@@ -609,8 +617,9 @@ class AuthStore:
         Another tenant's session answers exactly like a missing id, so a
         company-scoped administrator cannot probe sessions outside its company.
         ``user_id`` applies the same rule for self-service: another account's
-        session resolves to no row. An expired row answers the same way too:
-        there is nothing left to revoke, and the startup sweep removes it.
+        session resolves to no row. An expired or idle row answers the same
+        way too: there is nothing left to revoke, and the startup sweep
+        removes it.
         """
         query = """
             SELECT s.id, s.user_id, s.expires_at,
@@ -618,8 +627,12 @@ class AuthStore:
               FROM sessions s
               JOIN users u ON u.id = s.user_id
              WHERE s.id = ? AND s.expires_at > ?
+               AND COALESCE(s.last_seen_at, s.created_at) > ?
         """
-        params: list[Any] = [session_id, now_iso()]
+        now = now_iso()
+        params: list[Any] = [
+            session_id, now, idle_cutoff(SESSION_IDLE_SECONDS, now)
+        ]
         if company_id is not None:
             query += " AND u.company_id = ?"
             params.append(company_id)
@@ -801,7 +814,10 @@ class AuthStore:
         return self.get_invitation(invitation_id)
 
     def accept_invitation(
-        self, token: str, password: str, *, audit: dict | None = None
+        self,
+        token: str,
+        password: str,
+        audit_out: dict[str, dict] | None = None,
     ) -> dict | None:
         """Create the invited account; any invalid/used/expired/duplicate
         invitation returns ``None`` so callers cannot distinguish the reason.
@@ -848,9 +864,22 @@ class AuthStore:
                 )
                 if updated.rowcount != 1:
                     raise _InvitationConsumed()
-                if audit is not None:
-                    audit["object_id"] = user_id
-                    self._record_audit(audit)
+                # The claim carries the actor, role and company; the account
+                # id exists only now, so this is the one place that can build
+                # the audit row for both the ledger and the CRM mirror.
+                audit = {
+                    "actor": canonical_email(invitation["email"]),
+                    "action": "invitation_accepted",
+                    "object_type": "user",
+                    "object_id": user_id,
+                    "metadata": {
+                        "company_id": invitation["company_id"],
+                        "role": invitation["role"],
+                    },
+                }
+                self._record_audit(audit)
+                if audit_out is not None:
+                    audit_out["value"] = audit
         except (sqlite3.IntegrityError, _InvitationConsumed):
             return None
         return self.get_user(user_id)

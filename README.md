@@ -160,9 +160,11 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
   already-revoked or other-tenant invitation is a `404`.
 - A bearer token is also refused after 30 minutes without an authenticated
   request, even if its 7-day expiry has not arrived. Activity refreshes this
-  idle window, and an idle session is deleted on refusal rather than left in
-  the listing or allowed to become valid again. Existing auth files receive the
-  tracking column on first open, backfilled from the session's creation time.
+  idle window, and an idle session is deleted on refusal or startup sweep
+  rather than left in the listing or allowed to become valid again. The admin
+  and self-service listings hide idle sessions and their ids answer `404` to
+  revocation, matching authentication. Existing auth files receive the tracking
+  column on first open, backfilled from the session's creation time.
 - `POST /api/auth/invitations/{token}/accept` (public) sets the password and
   creates the account with the role and company stored on the invitation. The
   token is single-use; invalid, used, expired and already-registered addresses
@@ -208,8 +210,8 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
   tenants, identical to an unknown id) and returns `{"revoked": <count>}`. The
   change writes `sessions_revoked` and reports it with `X-Audit-Recorded`.
 - `GET /api/auth/sessions/me` (any authenticated caller) is the self-service
-  listing: only the caller's own live sessions, with the same fields and expiry
-  filter as the admin listing and never the token digest.
+  listing: only the caller's own live sessions, with the same fields, expiry
+  and idle filters as the admin listing and never the token digest.
 - `POST /api/auth/sessions/me/{id}/revoke` (any authenticated caller) deletes one
   of the caller's own sessions and answers `204`; another account's session id
   answers `404 session_not_found` exactly like an unknown id. The change writes

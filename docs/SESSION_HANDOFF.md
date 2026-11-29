@@ -1047,3 +1047,30 @@ row deletion after the window, and refresh on activity just inside it.
 
 No fault injection at the SQLite file level beyond dropping the table, and the
 idle window is not yet configurable per deployment.
+
+## 21. Idle sessions align everywhere; creation audit rows asserted (P10D)
+
+**Session alignment.** `list_sessions`, `revoke_session` and
+`_purge_expired_rows` use the same liveness test as `get_current_user`:
+`expires_at > now AND COALESCE(last_seen_at, created_at) >
+idle_cutoff(SESSION_IDLE_SECONDS, now)`. An idle session is absent from both
+listings, cannot be revoked (`404`) and is removed by the startup sweep, so
+there is no window where it is unusable but still appears live. Tests cover
+hidden/non-revocable idle rows and deletion on the next `AuthStore` open. The
+purge docstring also no longer claims that audit rows live in the CRM database.
+
+**Invitation audit simplified.** The route no longer pre-reads the invitation
+and builds an audit dict. `AuthStore.accept_invitation` builds it from the
+invitation it claims inside the transaction, writes it to `auth_audit`, and
+reports it through an optional `audit_out` dict for the CRM mirror. The
+store's public return value stays a user dict (the migration tests rely on
+it). Two new tests assert durable `auth_audit` rows for registration and
+invitation acceptance: actor, action, object type/id and the full metadata.
+
+**Verification (actual output).**
+
+| Command | Exit | Result |
+|---|---|---|
+| `.venv/bin/python -m pytest tests/test_api.py -q -k "audit or idle or session or invitation or register"` | 0 | 47 passed, 93 deselected, 10 subtests passed |
+| `.venv/bin/python -m pytest tests -q` | 0 | 244 passed, 51 skipped, 1 warning, 78 subtests passed |
+| `git diff --check` | 0 | clean |

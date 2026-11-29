@@ -625,25 +625,14 @@ def accept_invitation(
 ) -> dict:
     """Redeem an invitation. Role and company come from the invitation row."""
     _require_password_policy(payload.password)
-    # The account id only exists after the insert, so the store fills it into
-    # the same audit dict before writing the row in that transaction.
-    invitation = auth.get_invitation_by_token(token)
-    audit = None
-    if invitation is not None:
-        audit = {
-            "actor": canonical_email(invitation["email"]),
-            "action": "invitation_accepted",
-            "object_type": "user",
-            "object_id": None,
-            "metadata": {
-                "company_id": invitation["company_id"],
-                "role": invitation["role"],
-            },
-        }
-    user = auth.accept_invitation(token, payload.password, audit=audit)
+    # The store builds the audit row from the invitation it claims: the actor,
+    # role and company are the invitation's, and the new user id exists only
+    # inside the transaction.
+    audit_out: dict[str, dict] = {}
+    user = auth.accept_invitation(token, payload.password, audit_out=audit_out)
     if user is None:
         raise bad_request("invalid_invitation", "Invitation is invalid or expired")
-    recorded = _write_audit(store, **audit)
+    recorded = _write_audit(store, **audit_out["value"])
     response.headers[AUDIT_HEADER] = "true" if recorded else "false"
     return {"user": _user_payload(user)}
 
