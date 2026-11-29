@@ -1011,3 +1011,39 @@ for the added target fields.
 Not verified: the tests make the `INSERT` fail by dropping the table, not by a
 read-only or full disk, and the CRM mirror remains untested against a mid-write
 crash.
+
+## 20. Account creation fails closed; sessions expire when idle (P10D)
+
+**Account creation.** `AuthStore.create_user` and `AuthStore.accept_invitation`
+now take the same `audit` dict as the other critical mutations and insert its
+`auth_audit` row inside the existing transaction, before the commit. Both routes
+fill in the metadata the store cannot know (actor, target email, role, company)
+and leave `object_id` for the store to set from the new user's id; the CRM
+`audit_events` copy remains best-effort and is still described by
+`X-Audit-Recorded`. Two new rollback tests drop the real `auth_audit` table,
+post an `register` and an invitation `accept` through a non-raising client, and
+assert `500` with no user row; the invitation test also checks the single-use
+claim rolled back, so the link is still valid.
+
+**Idle timeout.** `sessions` gained `last_seen_at`, set at sign-in and refreshed
+on every successfully authenticated request via `AuthStore.touch_session`.
+`get_current_user` rejects a session that has not been seen for
+`SESSION_IDLE_SECONDS` (30 minutes in `security.py`), deleting the row so the
+token cannot become valid again; the response is the same
+`401 missing_or_invalid_token` as an expired or revoked token. The expiry
+check still comes first and the absolute 7-day expiry is unchanged. Old auth
+files get the column on first open, backfilled from `created_at` so existing
+sessions cannot skip the window. `idle_cutoff()` is the single clock helper so
+the tests can anchor a stale/recent boundary. Tests cover rejection and
+row deletion after the window, and refresh on activity just inside it.
+
+**Verification (actual output).**
+
+| Command | Exit | Result |
+|---|---|---|
+| `.venv/bin/python -m pytest tests/test_api.py -q -k "audit or idle or invitation or session or reset_password or role_change or deactivat or password_change or register"` | 0 | 50 passed, 86 deselected, 10 subtests passed |
+| `.venv/bin/python -m pytest tests -q` | 0 | 240 passed, 51 skipped, 1 warning, 78 subtests passed |
+| `git diff --check` | 0 | clean |
+
+No fault injection at the SQLite file level beyond dropping the table, and the
+idle window is not yet configurable per deployment.

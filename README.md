@@ -158,6 +158,11 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
 - `DELETE /api/auth/invitations/{id}` (admin only) revokes a pending invitation
   in the caller's company, invalidating its link immediately. An accepted,
   already-revoked or other-tenant invitation is a `404`.
+- A bearer token is also refused after 30 minutes without an authenticated
+  request, even if its 7-day expiry has not arrived. Activity refreshes this
+  idle window, and an idle session is deleted on refusal rather than left in
+  the listing or allowed to become valid again. Existing auth files receive the
+  tracking column on first open, backfilled from the session's creation time.
 - `POST /api/auth/invitations/{token}/accept` (public) sets the password and
   creates the account with the role and company stored on the invitation. The
   token is single-use; invalid, used, expired and already-registered addresses
@@ -257,9 +262,9 @@ actor and target. No row ever contains a
 password, bearer token or token digest. An attempt refused while a lockout is
 already active is refused before the password check and is not audited again,
 so the unauthenticated endpoint cannot grow the table without bound.
-Security-critical changes — role changes, deactivations, direct resets,
-self-service password changes, completed link resets, session revocations and
-logout — are audited fail-closed. The change first writes an `auth_audit` row in
+Security-critical changes — account creation, invitation acceptance, role
+changes, deactivations, direct resets, self-service password changes, completed
+link resets, session revocations and logout — are audited fail-closed. The change first writes an `auth_audit` row in
 the auth database, inside the same transaction as the change itself, so an audit
 write that fails rolls the change back and the caller gets a `500` with the
 previous state intact. (A no-op, such as revoking no live sessions, changes

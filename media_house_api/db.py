@@ -50,6 +50,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     -- SHA-256 digest of the bearer token, never the token itself.
     token TEXT NOT NULL UNIQUE,
     created_at TEXT NOT NULL,
+    -- Last authenticated request; NULL on rows written before idle tracking.
+    last_seen_at TEXT,
     expires_at TEXT NOT NULL,
     ip TEXT,
     user_agent TEXT
@@ -161,6 +163,7 @@ class AuthStore:
         self.connection.commit()
         try:
             self._migrate_session_tokens()
+            self._ensure_session_last_seen_column()
             self._ensure_pending_invitation_index()
             self._ensure_user_deactivation_column()
             self._migrate_user_emails()
@@ -188,6 +191,27 @@ class AuthStore:
                     (hash_token(row["token"]), row["id"]),
                 )
             self.connection.execute("PRAGMA user_version = 1")
+
+    def _ensure_session_last_seen_column(self) -> None:
+        """Add ``sessions.last_seen_at`` and backfill it from ``created_at``.
+
+        A session written before idle tracking started from its creation time,
+        so an old but still valid token cannot escape the new idle window.
+        """
+        columns = {
+            row["name"]
+            for row in self.connection.execute("PRAGMA table_info(sessions)").fetchall()
+        }
+        if "last_seen_at" in columns:
+            return
+        with self.connection:
+            self.connection.execute(
+                "ALTER TABLE sessions ADD COLUMN last_seen_at TEXT"
+            )
+            self.connection.execute(
+                "UPDATE sessions SET last_seen_at = created_at "
+                "WHERE last_seen_at IS NULL"
+            )
 
     def _ensure_user_deactivation_column(self) -> None:
         """Add ``users.deactivated_at`` to auth files created before it existed."""
@@ -342,6 +366,7 @@ class AuthStore:
         name: str,
         role: str = "viewer",
         company_id: int | None = None,
+        audit: dict | None = None,
     ) -> dict | None:
         if role not in ("admin", "operator", "viewer"):
             raise ValueError("role must be admin, operator, or viewer")
@@ -351,20 +376,23 @@ class AuthStore:
         password_hash = hash_password(password)
         now = now_iso()
         try:
-            cursor = self.connection.execute(
-                """
-                INSERT INTO users (email, password_hash, name, role, company_id, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (email, password_hash, name, role, company_id, now, now),
-            )
+            with self.connection:
+                cursor = self.connection.execute(
+                    """
+                    INSERT INTO users (email, password_hash, name, role, company_id, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (email, password_hash, name, role, company_id, now, now),
+                )
+                if audit is not None:
+                    audit["object_id"] = cursor.lastrowid
+                    self._record_audit(audit)
         except sqlite3.IntegrityError as exc:
             if "users.email" not in str(exc):
                 raise
             # The race-safe twin of the check above: the nocase index is the
             # authority when two writes for one address arrive together.
             raise ValueError(f"user {email!r} already exists") from None
-        self.connection.commit()
         return self.get_user(cursor.lastrowid)
 
     def get_user_by_email(self, email: str) -> dict | None:
@@ -485,10 +513,11 @@ class AuthStore:
         expires = expires_at(now)
         cursor = self.connection.execute(
             """
-            INSERT INTO sessions (user_id, token, created_at, expires_at, ip, user_agent)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO sessions
+                (user_id, token, created_at, last_seen_at, expires_at, ip, user_agent)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (user_id, hash_token(token), now, expires, ip, user_agent),
+            (user_id, hash_token(token), now, now, expires, ip, user_agent),
         )
         self.connection.commit()
         session = self.get_session(cursor.lastrowid)
@@ -508,6 +537,14 @@ class AuthStore:
             "SELECT * FROM sessions WHERE token = ?", (hash_token(token),)
         ).fetchone()
         return dict(row) if row is not None else None
+
+    def touch_session(self, session_id: int, seen_at: str | None = None) -> None:
+        """Record that the session just authenticated a request."""
+        self.connection.execute(
+            "UPDATE sessions SET last_seen_at = ? WHERE id = ?",
+            (seen_at or now_iso(), session_id),
+        )
+        self.connection.commit()
 
     def delete_session(self, session_id: int) -> None:
         self.connection.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
@@ -763,7 +800,9 @@ class AuthStore:
             return None
         return self.get_invitation(invitation_id)
 
-    def accept_invitation(self, token: str, password: str) -> dict | None:
+    def accept_invitation(
+        self, token: str, password: str, *, audit: dict | None = None
+    ) -> dict | None:
         """Create the invited account; any invalid/used/expired/duplicate
         invitation returns ``None`` so callers cannot distinguish the reason.
 
@@ -809,6 +848,9 @@ class AuthStore:
                 )
                 if updated.rowcount != 1:
                     raise _InvitationConsumed()
+                if audit is not None:
+                    audit["object_id"] = user_id
+                    self._record_audit(audit)
         except (sqlite3.IntegrityError, _InvitationConsumed):
             return None
         return self.get_user(user_id)

@@ -18,7 +18,7 @@ from .config import Settings
 from .db import AuthStore
 from .exceptions import forbidden, not_found, unauthorized
 from .net import IPNetwork
-from .security import now_iso, is_operator_role
+from .security import SESSION_IDLE_SECONDS, idle_cutoff, now_iso, is_operator_role
 from .throttle import LoginThrottle
 
 
@@ -59,9 +59,18 @@ def get_current_user(request: Request) -> dict:
         raise unauthorized("missing_or_invalid_token", "Authorization: Bearer <token> is required")
     auth = get_auth(request)
     session = auth.get_session_by_token(token)
+    now = now_iso()
     # ``<=``: a session whose expiry second has arrived is over, matching the
     # listing query and the startup sweep that deletes expired rows.
-    if session is None or session["expires_at"] <= now_iso():
+    if session is None or session["expires_at"] <= now:
+        raise unauthorized("missing_or_invalid_token", "Token missing, expired, or revoked")
+    # A session idle past the window is over too. Deleting it keeps the
+    # listing honest and stops a token from waiting out the window and then
+    # coming back to life; rows written before idle tracking fall back to
+    # their creation time.
+    last_seen = session["last_seen_at"] or session["created_at"]
+    if last_seen <= idle_cutoff(SESSION_IDLE_SECONDS, now):
+        auth.delete_session(session["id"])
         raise unauthorized("missing_or_invalid_token", "Token missing, expired, or revoked")
     user = auth.get_user(session["user_id"])
     if user is None or user.get("deactivated_at"):
@@ -69,6 +78,7 @@ def get_current_user(request: Request) -> dict:
         # its sessions were deleted when it was disabled, so this is only a
         # guard against a row that survived the revocation.
         raise unauthorized("missing_or_invalid_token", "Token missing, expired, or revoked")
+    auth.touch_session(session["id"], now)
     return user
 
 

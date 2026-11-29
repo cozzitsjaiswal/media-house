@@ -22,6 +22,11 @@ _TOKEN_TTL_DAYS = 7
 INVITATION_TTL_DAYS = 7
 PASSWORD_RESET_TTL_DAYS = 1
 
+# A session that authenticates no request for this long stops working even
+# though its absolute expiry has not arrived. The 7-day token lifetime still
+# bounds a session that is used continuously.
+SESSION_IDLE_SECONDS = 30 * 60
+
 # Password length policy for every path that sets a password. The minimum keeps
 # trivially guessable credentials out of the database; the maximum bounds the
 # PBKDF2 work spent on caller-supplied input. Sign-in deliberately does not
@@ -104,6 +109,18 @@ def now_iso() -> str:
 
 def expires_at(now: str | None = None, days: int = _TOKEN_TTL_DAYS) -> str:
     return (datetime.now(timezone.utc) + timedelta(days=days)).isoformat(
+        timespec="seconds"
+    ).replace("+00:00", "Z")
+
+
+def idle_cutoff(seconds: int = SESSION_IDLE_SECONDS, now: str | None = None) -> str:
+    """Return the oldest ``last_seen_at`` a session may still have."""
+    current = (
+        datetime.fromisoformat(now.replace("Z", "+00:00"))
+        if now is not None
+        else datetime.now(timezone.utc)
+    )
+    return (current - timedelta(seconds=seconds)).isoformat(
         timespec="seconds"
     ).replace("+00:00", "Z")
 

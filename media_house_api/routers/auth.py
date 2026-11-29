@@ -190,6 +190,19 @@ def register(
             store.get_company(payload.company_id)
         except NotFoundError:
             raise bad_request("unknown_company", "company_id does not exist") from None
+    audit = {
+        "actor": current["email"],
+        "action": "user_created",
+        "object_type": "user",
+        # The store fills the new id inside the insert transaction.
+        "object_id": None,
+        "metadata": {
+            "actor_id": current["id"],
+            "target_email": canonical_email(payload.email),
+            "role": payload.role,
+            "company_id": payload.company_id,
+        },
+    }
     try:
         created = auth.create_user(
             email=payload.email,
@@ -197,22 +210,11 @@ def register(
             name=payload.name,
             role=payload.role,
             company_id=payload.company_id,
+            audit=audit,
         )
     except ValueError as exc:
         raise conflict("user_exists", str(exc))
-    recorded = _write_audit(
-        store,
-        actor=current["email"],
-        action="user_created",
-        object_type="user",
-        object_id=created["id"],
-        metadata={
-            "actor_id": current["id"],
-            "target_email": created["email"],
-            "role": created["role"],
-            "company_id": created["company_id"],
-        },
-    )
+    recorded = _write_audit(store, **audit)
     response = JSONResponse(status_code=201, content={"user": _user_payload(created)})
     response.headers[AUDIT_HEADER] = "true" if recorded else "false"
     return response
@@ -623,17 +625,25 @@ def accept_invitation(
 ) -> dict:
     """Redeem an invitation. Role and company come from the invitation row."""
     _require_password_policy(payload.password)
-    user = auth.accept_invitation(token, payload.password)
+    # The account id only exists after the insert, so the store fills it into
+    # the same audit dict before writing the row in that transaction.
+    invitation = auth.get_invitation_by_token(token)
+    audit = None
+    if invitation is not None:
+        audit = {
+            "actor": canonical_email(invitation["email"]),
+            "action": "invitation_accepted",
+            "object_type": "user",
+            "object_id": None,
+            "metadata": {
+                "company_id": invitation["company_id"],
+                "role": invitation["role"],
+            },
+        }
+    user = auth.accept_invitation(token, payload.password, audit=audit)
     if user is None:
         raise bad_request("invalid_invitation", "Invitation is invalid or expired")
-    recorded = _write_audit(
-        store,
-        actor=user["email"],
-        action="invitation_accepted",
-        object_type="user",
-        object_id=user["id"],
-        metadata={"company_id": user["company_id"], "role": user["role"]},
-    )
+    recorded = _write_audit(store, **audit)
     response.headers[AUDIT_HEADER] = "true" if recorded else "false"
     return {"user": _user_payload(user)}
 

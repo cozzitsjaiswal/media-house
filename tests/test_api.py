@@ -29,7 +29,12 @@ from media_house_api.throttle import (  # noqa: E402
     EMAIL_MAX_FAILURES_PER_SOURCE,
     IP_MAX_FAILURES,
 )
-from media_house_api.security import hash_token, now_iso
+from media_house_api.security import (
+    SESSION_IDLE_SECONDS,
+    hash_token,
+    idle_cutoff,
+    now_iso,
+)
 
 import sqlite3  # stdlib
 
@@ -1072,6 +1077,61 @@ class APIHighLevelTest(unittest.TestCase):
             ).status_code,
             200,
         )
+
+    def test_account_creation_rolls_back_when_the_audit_write_fails(self):
+        headers = self.admin_headers()
+        auth = self.client.app.state.auth
+        client = self._break_audit_table(auth)
+        response = client.post(
+            "/api/auth/register",
+            json={
+                "email": "audit-create@local",
+                "password": "correct-horse",
+                "name": "Audit",
+                "role": "viewer",
+            },
+            headers=headers,
+        )
+        self.assertEqual(response.status_code, 500, response.text)
+        self.assertIsNone(auth.get_user_by_email("audit-create@local"))
+
+    def test_invitation_acceptance_rolls_back_when_the_audit_write_fails(self):
+        headers, _alice = self._two_tenant_fixture()
+        scoped_admin = self._scoped_admin(headers)
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/invitations",
+                json={
+                    "email": "audit-invite@local",
+                    "name": "Audit",
+                    "role": "operator",
+                    "company_id": 1,
+                },
+                headers=scoped_admin,
+            ).status_code,
+            202,
+        )
+        invitation_id = next(
+            row["id"]
+            for row in self.client.get(
+                "/api/auth/invitations", headers=scoped_admin
+            ).json()
+            if row["email"] == "audit-invite@local"
+        )
+        token = self.client.post(
+            f"/api/auth/invitations/{invitation_id}/link", headers=headers
+        ).json()["token"]
+        auth = self.client.app.state.auth
+        client = self._break_audit_table(auth)
+        response = client.post(
+            f"/api/auth/invitations/{token}/accept",
+            json={"password": "correct-horse"},
+        )
+        self.assertEqual(response.status_code, 500, response.text)
+        self.assertIsNone(auth.get_user_by_email("audit-invite@local"))
+        # The single-use claim rolled back with the insert, so the link is
+        # still unredeemed rather than consumed by the failed acceptance.
+        self.assertIsNone(auth.get_invitation(invitation_id)["accepted_at"])
 
     def test_critical_actions_write_a_durable_auth_audit_row(self):
         headers, _alice = self._two_tenant_fixture()
@@ -3986,6 +4046,44 @@ class APIHighLevelTest(unittest.TestCase):
         self.assertEqual(events[0]["object_id"], session_id)
         # And the administrator's own session was not touched.
         self.assertEqual(self.client.get("/api/auth/me", headers=admin).status_code, 200)
+
+    def test_idle_session_is_rejected_and_deleted(self):
+        headers = self.admin_headers()
+        auth = self.client.app.state.auth
+        token = headers["Authorization"].split(" ", 1)[1]
+        session = auth.get_session_by_token(token)
+        stale = idle_cutoff(SESSION_IDLE_SECONDS + 60)
+        auth.connection.execute(
+            "UPDATE sessions SET last_seen_at = ? WHERE id = ?",
+            (stale, session["id"]),
+        )
+        auth.connection.commit()
+
+        self.assertEqual(
+            self.client.get("/api/auth/me", headers=headers).status_code, 401
+        )
+        # The row is gone, so the same token cannot be revived by a later
+        # request and the listing cannot show it as live.
+        self.assertIsNone(auth.get_session(session["id"]))
+
+    def test_session_activity_refreshes_the_idle_clock(self):
+        headers = self.admin_headers()
+        auth = self.client.app.state.auth
+        token = headers["Authorization"].split(" ", 1)[1]
+        session = auth.get_session_by_token(token)
+        recent = idle_cutoff(SESSION_IDLE_SECONDS - 60)
+        auth.connection.execute(
+            "UPDATE sessions SET last_seen_at = ? WHERE id = ?",
+            (recent, session["id"]),
+        )
+        auth.connection.commit()
+
+        self.assertEqual(
+            self.client.get("/api/auth/me", headers=headers).status_code, 200
+        )
+        self.assertGreater(
+            auth.get_session(session["id"])["last_seen_at"], recent
+        )
 
     def test_session_exactly_at_its_expiry_is_rejected(self):
         admin = self.admin_headers()
