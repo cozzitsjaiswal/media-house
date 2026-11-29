@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Request, Response
+import csv
+import io
+import json
+
+from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import JSONResponse
 
 from media_house.errors import NotFoundError
@@ -40,7 +44,10 @@ from ..models.schemas import (
     RoleUpdateRequest,
 )
 from ..net import IPNetwork, resolve_client_ip
+from ..pagination import PageParams, page_params, paginate, parse_cursor
 from ..security import (
+    DEFAULT_PAGE_SIZE,
+    MAX_PAGE_SIZE,
     canonical_email,
     now_iso,
     password_policy_error,
@@ -341,13 +348,108 @@ def me(current: dict = Depends(get_current_user)) -> dict:
     return _user_payload(current)
 
 
+def _audit_row_public(row: dict) -> dict:
+    """Return the safe view of an auth audit row (metadata is trusted data)."""
+    return {
+        "id": row["id"],
+        "actor": row["actor"],
+        "action": row["action"],
+        "object_type": row["object_type"],
+        "object_id": row["object_id"],
+        "metadata": json.loads(row["metadata"]),
+        "occurred_at": row["occurred_at"],
+    }
+
+
+def _audit_csv(rows: list[dict]) -> str:
+    output = io.StringIO()
+    writer = csv.writer(output, lineterminator="\n")
+    writer.writerow(
+        ["id", "actor", "action", "object_type", "object_id", "metadata", "occurred_at"]
+    )
+    for row in rows:
+        writer.writerow(
+            [
+                row["id"],
+                row["actor"],
+                row["action"],
+                row["object_type"],
+                row["object_id"],
+                json.dumps(row["metadata"], sort_keys=True, separators=(",", ":")),
+                row["occurred_at"],
+            ]
+        )
+    return output.getvalue()
+
+
+@router.get("/auth/audit", status_code=200, response_model=None)
+def list_auth_audit(
+    response: Response,
+    current: dict = Depends(admin_only()),
+    auth: AuthStore = Depends(get_auth),
+    action: str | None = Query(default=None),
+    occurred_from: str | None = Query(default=None),
+    occurred_to: str | None = Query(default=None),
+    after: str | None = Query(default=None),
+    limit: int = Query(default=DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
+    format: str = Query(default="json"),
+) -> dict | Response:
+    """Admin-only append-only audit ledger for the auth database.
+
+    Scoped administrators see only rows tagged with their own `company_id`;
+    company-less rows are visible only to an install-wide administrator.
+    Timestamps use the same ISO-8601 UTC strings as the stored rows.
+    """
+    if format not in ("json", "csv"):
+        raise bad_request("invalid_format", "format must be json or csv")
+    cursor = parse_cursor(after)
+    # Tenant scoping is applied in SQL, so the fetched page contains only rows
+    # the caller is allowed to see and the cursor is stable for that scope.
+    stored = auth.list_audit(
+        action=action,
+        occurred_from=occurred_from,
+        occurred_to=occurred_to,
+        company_id=company_scope(current),
+        after=cursor,
+        limit=limit + 1,
+    )
+    page = paginate(stored, limit=limit)
+    visible = page["items"]
+    if format == "csv":
+        has_more = page["has_more"]
+        next_cursor = page["next_cursor"]
+        return Response(
+            content=_audit_csv([_audit_row_public(row) for row in visible]),
+            media_type="text/csv",
+            headers={
+                "Content-Disposition": 'attachment; filename="auth-audit.csv"',
+                "X-Next-Cursor": str(next_cursor or ""),
+                "X-Has-More": "true" if has_more else "false",
+            },
+        )
+    page["items"] = [_audit_row_public(row) for row in visible]
+    return page
+
+
 @router.get("/auth/users", status_code=200)
 def list_users(
     current: dict = Depends(admin_only()),
     auth: AuthStore = Depends(get_auth),
-) -> list[dict]:
-    """Admin-only. A scoped admin sees only its own company's accounts."""
-    return [_user_payload(user) for user in auth.list_users(company_scope(current))]
+    page: PageParams = Depends(page_params),
+    paginated: bool = Query(default=False),
+) -> dict | list[dict]:
+    """Admin-only. A scoped admin sees only its own company's accounts.
+
+    ``paginated=true`` returns ``{items, next_cursor, has_more}``; the default
+    keeps the original flat array for existing clients. Both forms cap a page
+    at ``page.limit``.
+    """
+    rows = auth.list_users(
+        company_scope(current), limit=page.limit + 1, after=page.after
+    )
+    items = [_user_payload(row) for row in rows]
+    result = paginate(items, limit=page.limit)
+    return result if paginated else result["items"]
 
 
 @router.post("/auth/users/{user_id}/deactivate", status_code=200)
@@ -573,11 +675,17 @@ def create_invitation(
 def list_invitations(
     current: dict = Depends(admin_only()),
     auth: AuthStore = Depends(get_auth),
-) -> list[dict]:
+    page: PageParams = Depends(page_params),
+    paginated: bool = Query(default=False),
+) -> dict | list[dict]:
     """Admin-only. A scoped admin sees only invitations for its own company."""
     now = now_iso()
-    rows = auth.list_invitations(company_scope(current))
-    return [_invitation_payload(row, now) for row in rows]
+    rows = auth.list_invitations(
+        company_scope(current), limit=page.limit + 1, after=page.after
+    )
+    items = [_invitation_payload(row, now) for row in rows]
+    result = paginate(items, limit=page.limit)
+    return result if paginated else result["items"]
 
 
 @router.post("/auth/invitations/{invitation_id}/link", status_code=200)
@@ -695,26 +803,38 @@ def revoke(
 def list_sessions(
     current: dict = Depends(admin_only()),
     auth: AuthStore = Depends(get_auth),
-) -> list[dict]:
+    page: PageParams = Depends(page_params),
+    paginated: bool = Query(default=False),
+) -> dict | list[dict]:
     """Admin-only: list live sessions.
 
     A company-scoped administrator sees only its own company's sessions, and
     expired rows are never listed. The bearer-token digest is not returned.
     """
-    return auth.list_sessions(company_scope(current))
+    rows = auth.list_sessions(
+        company_scope(current), limit=page.limit + 1, after=page.after
+    )
+    result = paginate(rows, limit=page.limit)
+    return result if paginated else result["items"]
 
 
 @router.get("/auth/sessions/me", status_code=200)
 def list_my_sessions(
     current: dict = Depends(get_current_user),
     auth: AuthStore = Depends(get_auth),
-) -> list[dict]:
+    page: PageParams = Depends(page_params),
+    paginated: bool = Query(default=False),
+) -> dict | list[dict]:
     """Any authenticated caller: list only its own live sessions.
 
     The payload matches the admin listing, so the caller's current session is
     present in it; no token digest is returned.
     """
-    return auth.list_sessions(user_id=current["id"])
+    rows = auth.list_sessions(
+        user_id=current["id"], limit=page.limit + 1, after=page.after
+    )
+    result = paginate(rows, limit=page.limit)
+    return result if paginated else result["items"]
 
 
 @router.post("/auth/sessions/{session_id}/revoke", status_code=204)

@@ -31,6 +31,11 @@ SESSION_IDLE_SECONDS = 30 * 60
 # steady stream of reads does not write to the auth database every time.
 SESSION_TOUCH_SECONDS = 60
 
+# Unified listing caps. A page is at most MAX_PAGE_SIZE rows; callers that do
+# not ask for a size get DEFAULT_PAGE_SIZE.
+DEFAULT_PAGE_SIZE = 100
+MAX_PAGE_SIZE = 500
+
 # Password length policy for every path that sets a password. The minimum keeps
 # trivially guessable credentials out of the database; the maximum bounds the
 # PBKDF2 work spent on caller-supplied input. Sign-in deliberately does not

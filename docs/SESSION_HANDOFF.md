@@ -1146,3 +1146,46 @@ including errors; other routes are unchanged.
 
 Not verified: cross-process concurrency on the shared auth connection (the lock
 is in-process), and a real SQLite I/O failure beyond dropping the audit tables.
+
+## 24. Append-only audit reads and unified pagination (P10D)
+
+**Immutable ledgers and retention.** `auth_audit` and `throttle_audit` now have
+`BEFORE UPDATE` triggers that `RAISE(ABORT)`, so a historical row cannot be
+edited. No `BEFORE DELETE` trigger was added: `AuthStore.prune_audit(before=)`
+and `LoginThrottle.prune_audit(before=)` are the documented retention paths and
+delete rows older than an explicit ISO-8601 UTC cutoff. Both run under the
+existing write lock/transaction. New indexes cover `(action, occurred_at)`,
+`(object_type, object_id, id)` and time-ordered reads in the auth database and
+the throttle database.
+
+**Auth audit endpoint.** `GET /api/auth/audit` is admin-only and returns
+`{items, next_cursor, has_more}` with `action`, `occurred_from`, `occurred_to`,
+`after` and `limit` filters. `format=csv` streams the same bounded page as CSV
+with `X-Next-Cursor`/`X-Has-More` headers. A scoped admin sees only rows whose
+metadata `company_id` matches its tenant; company-less install rows stay
+install-wide. The response inherits the `/api/auth` no-store middleware and
+never includes a raw or hashed token because those are not stored in the
+ledger.
+
+**Indexed tenant scope.** `auth_audit.company_id` is a real indexed column,
+backfilled once from the existing JSON metadata when an older auth file is
+opened. The backfill temporarily drops and then restores the immutability
+trigger, so no metadata is rewritten. `list_audit(company_id=...)` filters on
+the column (with index `idx_auth_audit_company`) instead of parsing JSON, so a
+scoped admin's feed is a bounded index search.
+
+**Pagination.** A shared `pagination.py` helper gives `/api/auth/users`,
+`/api/auth/invitations`, `/api/auth/sessions`, `/api/auth/sessions/me` and
+`/api/audit-events` the same `limit` (default 100, max 500) and `after` id
+cursor. The default remains a flat array for existing clients; `paginated=true`
+adds the cursor envelope. Store queries fetch `limit + 1` rows with the filter
+applied in SQL, under new tenant/liveness indexes, so neither endpoint scans
+the whole table to build a page.
+
+**Verification (actual output).**
+
+| Command | Exit | Result |
+|---|---|---|
+| `.venv/bin/python -m pytest tests/test_api_audit_pagination.py -q` | 0 | 5 passed |
+| `.venv/bin/python -m pytest tests -q` | 0 | 257 passed, 51 skipped, 1 warning, 78 subtests passed |
+| `git diff --check` | 0 | clean |

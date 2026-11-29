@@ -342,6 +342,8 @@ CREATE TABLE IF NOT EXISTS audit_events (
 );
 CREATE INDEX IF NOT EXISTS audit_events_object_index
     ON audit_events(object_type, object_id);
+CREATE INDEX IF NOT EXISTS audit_events_action_index
+    ON audit_events(action, id);
 
 CREATE TABLE IF NOT EXISTS support_tickets (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -377,6 +379,8 @@ CREATE INDEX IF NOT EXISTS renewals_invoice_index ON renewals(invoice_id);
 
 CREATE INDEX IF NOT EXISTS audit_events_object_index
     ON audit_events(object_type, object_id);
+CREATE INDEX IF NOT EXISTS audit_events_action_index
+    ON audit_events(action, id);
 """
 
 
@@ -1895,13 +1899,26 @@ class MediaHouseStore:
             problems.append(f"lead status is {lead_status}")
         return problems
 
-    def list_audit_events(self, *, action: str | None = None) -> list[dict[str, Any]]:
+    def list_audit_events(
+        self,
+        *,
+        action: str | None = None,
+        after: int | None = None,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        query = "SELECT * FROM audit_events WHERE 1 = 1"
+        params: list[Any] = []
         if action:
-            rows = self.connection.execute(
-                "SELECT * FROM audit_events WHERE action = ? ORDER BY id", (action,)
-            ).fetchall()
-        else:
-            rows = self.connection.execute("SELECT * FROM audit_events ORDER BY id").fetchall()
+            query += " AND action = ?"
+            params.append(action)
+        if after is not None:
+            query += " AND id > ?"
+            params.append(after)
+        query += " ORDER BY id"
+        if limit is not None:
+            query += " LIMIT ?"
+            params.append(limit)
+        rows = self.connection.execute(query, params).fetchall()
         result: list[dict[str, Any]] = []
         for row in rows:
             item = _row_dict(row)
