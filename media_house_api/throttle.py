@@ -95,7 +95,6 @@ class LoginThrottle:
             remaining = self._lockout_remaining(bucket, now)
             if remaining:
                 return remaining
-            bucket.locked_until = 0.0
             self._prune(bucket, now)
             source_wait = self._source_wait(bucket, source, now)
             if source_wait:
@@ -133,7 +132,6 @@ class LoginThrottle:
             remaining = self._lockout_remaining(bucket, now)
             if remaining:
                 return remaining
-            bucket.locked_until = 0.0
             self._prune(bucket, now)
             bucket.failures.append((now, source))
             if (
@@ -170,12 +168,12 @@ class LoginThrottle:
             return True
         if self._per_source is None:
             return False
-        cutoff = now - self._window
-        counts = dict(bucket.pending)
-        for stamp, origin in bucket.failures:
-            if stamp > cutoff:
-                counts[origin] = counts.get(origin, 0) + 1
-        return any(count >= self._per_source for count in counts.values())
+        # The bucket is discarded right after this check, so pruning is free.
+        self._prune(bucket, now)
+        sources = {origin for _, origin in bucket.failures} | set(bucket.pending)
+        return any(
+            self._source_wait(bucket, source, now) for source in sources
+        )
 
     def _source_wait(self, bucket: _Bucket, source: str, now: float) -> int:
         """Seconds this source must wait for the key, ignoring the lockout."""
