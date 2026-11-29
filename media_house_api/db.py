@@ -116,6 +116,22 @@ class LastAdminError(Exception):
     """
 
 
+# Shared by role demotion and deactivation: the row may be written only when it
+# is not an active administrator, or when its scope keeps another one. The
+# count is evaluated by the same statement as the write, so two concurrent
+# removals of a scope's final two administrators cannot both pass.
+_KEEP_ACTIVE_ADMIN_SQL = """(
+    role != 'admin'
+    OR deactivated_at IS NOT NULL
+    OR (
+        SELECT COUNT(*) FROM users AS peer
+         WHERE peer.company_id IS users.company_id
+           AND peer.role = 'admin'
+           AND peer.deactivated_at IS NULL
+    ) > 1
+)"""
+
+
 class AuthStore:
     """Lightweight store over a dedicated SQLite file for identity data."""
 
@@ -335,50 +351,41 @@ class AuthStore:
         rows = self.connection.execute(query + " ORDER BY id", params).fetchall()
         return [dict(row) for row in rows]
 
-    def _active_admin_count(self, company_id: int | None) -> int:
-        """Count active administrators in one scope; ``None`` is install-wide."""
-        if company_id is None:
-            row = self.connection.execute(
-                "SELECT COUNT(*) AS count FROM users "
-                "WHERE company_id IS NULL AND role = 'admin' "
-                "AND deactivated_at IS NULL"
-            ).fetchone()
-        else:
-            row = self.connection.execute(
-                "SELECT COUNT(*) AS count FROM users "
-                "WHERE company_id = ? AND role = 'admin' "
-                "AND deactivated_at IS NULL",
-                (company_id,),
-            ).fetchone()
-        return row["count"]
-
     def update_user_role(self, user_id: int, role: str) -> dict | None:
         """Set one user's role, keeping at least one active admin in the scope.
 
-        Demoting the only active administrator of a company is refused with
-        ``LastAdminError``; otherwise the tenant could be left with no account
-        able to manage it. The count and the write share the transaction, and
-        the company-less install scope follows the same rule.
+        Demoting the only active administrator of a company raises
+        ``LastAdminError``; the company-less install scope follows the same
+        rule. The guard is part of the ``UPDATE`` itself, so two concurrent
+        demotions of the final two administrators cannot both read a count of
+        two and then both write.
         """
         if role not in ("admin", "operator", "viewer"):
             raise ValueError("role must be admin, operator, or viewer")
+        now = now_iso()
         with self.connection:
-            user = self.get_user(user_id)
-            if user is None:
-                return None
-            if (
-                user["role"] == "admin"
-                and role != "admin"
-                and not user["deactivated_at"]
-                and self._active_admin_count(user["company_id"]) <= 1
-            ):
-                raise LastAdminError(
-                    "the last active administrator cannot be demoted"
+            if role == "admin":
+                # Promotion never removes an administrator, so no guard is due.
+                self.connection.execute(
+                    "UPDATE users SET role = ?, updated_at = ? WHERE id = ?",
+                    (role, now, user_id),
                 )
-            self.connection.execute(
-                "UPDATE users SET role = ?, updated_at = ? WHERE id = ?",
-                (role, now_iso(), user_id),
-            )
+            else:
+                cursor = self.connection.execute(
+                    f"""
+                    UPDATE users
+                       SET role = ?, updated_at = ?
+                     WHERE id = ?
+                       AND {_KEEP_ACTIVE_ADMIN_SQL}
+                    """,
+                    (role, now, user_id),
+                )
+                if cursor.rowcount != 1:
+                    if self.get_user(user_id) is None:
+                        return None
+                    raise LastAdminError(
+                        "the last active administrator cannot be demoted"
+                    )
         return self.get_user(user_id)
 
     def set_user_active(self, user_id: int, *, active: bool) -> dict | None:
@@ -389,26 +396,33 @@ class AuthStore:
         the same moment the account flips to inactive. Any pending password-reset
         links are also invalidated so they can no longer be used. The only
         active administrator of a company (or of the company-less install
-        scope) cannot be deactivated; that raises ``LastAdminError``.
+        scope) cannot be deactivated; that raises ``LastAdminError``. The guard
+        is part of the ``UPDATE`` itself, so concurrent deactivations of the
+        final two administrators cannot both pass.
         """
         now = now_iso()
         with self.connection:
-            if not active:
-                user = self.get_user(user_id)
-                if (
-                    user is not None
-                    and user["role"] == "admin"
-                    and not user["deactivated_at"]
-                    and self._active_admin_count(user["company_id"]) <= 1
-                ):
+            if active:
+                self.connection.execute(
+                    "UPDATE users SET deactivated_at = NULL, updated_at = ? WHERE id = ?",
+                    (now, user_id),
+                )
+            else:
+                cursor = self.connection.execute(
+                    f"""
+                    UPDATE users
+                       SET deactivated_at = ?, updated_at = ?
+                     WHERE id = ?
+                       AND {_KEEP_ACTIVE_ADMIN_SQL}
+                    """,
+                    (now, now, user_id),
+                )
+                if cursor.rowcount != 1:
+                    if self.get_user(user_id) is None:
+                        return None
                     raise LastAdminError(
                         "the last active administrator cannot be deactivated"
                     )
-            self.connection.execute(
-                "UPDATE users SET deactivated_at = ?, updated_at = ? WHERE id = ?",
-                (None if active else now, now, user_id),
-            )
-            if not active:
                 self.connection.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
                 self.connection.execute(
                     "UPDATE password_resets SET token_hash = NULL WHERE user_id = ? AND used_at IS NULL",

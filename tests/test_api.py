@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -21,6 +22,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 from media_house.errors import SelfBackupError, ValidationError, NotFoundError
 from media_house.store import REQUIRED_COLUMNS, MediaHouseStore, ParsedLead
 from media_house_api.config import Settings, validate_prod_settings
+from media_house_api.db import AuthStore, LastAdminError  # noqa: E402
 from media_house_api.main import create_app  # noqa: E402
 from media_house_api.security import hash_token, now_iso
 
@@ -3180,6 +3182,78 @@ class APIHighLevelTest(unittest.TestCase):
         )
         self.assertEqual(refused.status_code, 409, refused.text)
         self.assertEqual(refused.json()["detail"]["code"], "last_admin")
+
+    def test_concurrent_admin_removals_cannot_strand_a_company(self):
+        headers, _alice = self._two_tenant_fixture()
+        first = self._register_user(
+            headers, "first-admin@local", role="admin", company_id=1
+        )
+        second = self._register_user(
+            headers, "second-admin@local", role="admin", company_id=1
+        )
+        auth = self.client.app.state.auth
+        # A separate connection, so the race exercises the database guard and
+        # not just one connection's statement ordering.
+        peer = AuthStore(auth.database)
+        self.addCleanup(peer.close)
+
+        def race(left, right):
+            barrier = threading.Barrier(2)
+            outcomes: list[object] = []
+            guard = threading.Lock()
+
+            def run(call):
+                barrier.wait()
+                try:
+                    outcome: object = call()
+                except BaseException as exc:  # noqa: BLE001 - asserted below
+                    outcome = exc
+                with guard:
+                    outcomes.append(outcome)
+
+            threads = [
+                threading.Thread(target=run, args=(left,)),
+                threading.Thread(target=run, args=(right,)),
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            return outcomes
+
+        def assert_one_refusal(outcomes):
+            refused = [o for o in outcomes if isinstance(o, LastAdminError)]
+            removed = [o for o in outcomes if isinstance(o, dict)]
+            self.assertEqual(len(refused), 1, outcomes)
+            self.assertEqual(len(removed), 1, outcomes)
+
+        def active_admins():
+            return [
+                user
+                for user in auth.list_users(1)
+                if user["role"] == "admin" and not user["deactivated_at"]
+            ]
+
+        # Both demoted at once: exactly one is refused, so one admin remains.
+        assert_one_refusal(
+            race(
+                lambda: auth.update_user_role(first["id"], "operator"),
+                lambda: peer.update_user_role(second["id"], "operator"),
+            )
+        )
+        self.assertEqual(len(active_admins()), 1, active_admins())
+
+        # Restore both, then race the deactivations the same way.
+        for user in (first, second):
+            auth.update_user_role(user["id"], "admin")
+        self.assertEqual(len(active_admins()), 2, active_admins())
+        assert_one_refusal(
+            race(
+                lambda: auth.set_user_active(first["id"], active=False),
+                lambda: peer.set_user_active(second["id"], active=False),
+            )
+        )
+        self.assertEqual(len(active_admins()), 1, active_admins())
 
     def test_admin_cannot_change_own_access(self):
         headers = self.admin_headers()

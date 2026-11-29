@@ -763,13 +763,16 @@ modification was already refused, but an install-wide administrator could still
 remove a company's last one.
 
 **Guard.** `AuthStore.update_user_role()` and `set_user_active(active=False)`
-raise `LastAdminError` when the target is an active `admin` and its scope holds
-one active administrator. `_active_admin_count()` counts per company, and the
-company-less install scope (`company_id IS NULL`) is its own scope, so one
-tenant's administrators never satisfy another's count. The count is read inside
-the same `with self.connection` transaction as the write. Demoting an
-already-deactivated administrator is allowed because it does not reduce the
-number of active admins, and reactivation never raises.
+run a single conditional `UPDATE`: the row is written only when it is not an
+active administrator, or when its scope keeps another active administrator. The
+scope is `company_id` (company-less install accounts share their own scope via
+`company_id IS NULL`), so one tenant's administrators never satisfy another's
+count. `_KEEP_ACTIVE_ADMIN_SQL` holds that predicate once for both methods.
+Because the count is evaluated by the same statement as the write, two
+concurrent removals of a scope's final two administrators cannot both pass;
+an earlier version read the count in a separate `SELECT` and could demote both.
+Demoting an already-deactivated administrator is allowed because it does not
+reduce the number of active admins, and reactivation never raises.
 
 **API.** The role and deactivation routes map the error to `409 last_admin`
 ("The last active administrator cannot be demoted" / "...cannot be
@@ -783,12 +786,20 @@ account unchanged (still `admin`, still active) and no `user_role_changed` or
 `user_deactivated` audit event, then adds a second admin in the same company and
 shows deactivate, reactivate and demote all succeed, then registers the sole
 admin of company 2 and shows its demotion is still refused.
+`test_concurrent_admin_removals_cannot_strand_a_company` races two removals
+from a company's final two admins — demotions first, then deactivations — over
+two `AuthStore` connections released from a barrier. Exactly one call is
+refused each time and exactly one active administrator remains; run against the
+earlier read-then-write guard it fails on every attempt (5/5).
 
 **Verification (actual output).**
 
 | Command | Exit | Result |
 |---|---|---|
-| `.venv/bin/python -m pytest tests -q` | 0 | 215 passed, 51 skipped, 1 warning, 78 subtests passed |
+| `.venv/bin/python -m pytest tests/test_throttle.py -q` | 0 | 11 passed |
+| `.venv/bin/python -m pytest tests/test_api.py -q -k "concurrent_admin_removals or last_company_admin or deactivates_and_reactivates or scoped_admin_manages or role_change_applies or password_change or login_throttle"` | 0 | 10 passed, 112 deselected |
+| `.venv/bin/python -m pytest tests -q` | 0 | 216 passed, 51 skipped, 1 warning, 78 subtests passed |
 
 `git diff --check` is clean. Not verified: no live server was exercised; the
-guard is covered through the in-process `TestClient` only.
+guard is covered through the in-process `TestClient` and two local SQLite
+connections, not a multi-process deployment.
