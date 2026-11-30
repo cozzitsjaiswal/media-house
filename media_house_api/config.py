@@ -29,6 +29,9 @@ class Settings:
     auth_database_path: str
     """Path to the authentication SQLite database (users/sessions)."""
 
+    jobs_database_path: str = ".media_house/jobs.sqlite3"
+    """Path to the durable SQLite job queue (Phase 2 autonomous workflows)."""
+
     secret_key: str = "dev-only-change-me-before-prod"
     """Cryptographic secret used for session/token signing. Rotate out of band."""
 
@@ -89,6 +92,9 @@ def load_settings() -> Settings:
         database_path=os.environ.get("MEDIA_HOUSE_DB", ".media_house/media_house.sqlite3"),
         auth_database_path=os.environ.get(
             "MEDIA_HOUSE_AUTH_DB", ".media_house/auth.sqlite3"
+        ),
+        jobs_database_path=os.environ.get(
+            "MEDIA_HOUSE_JOBS_DB", ".media_house/jobs.sqlite3"
         ),
         cors_origins=os.environ.get("MEDIA_HOUSE_CORS_ORIGINS", "*"),
         trusted_proxies=os.environ.get("MEDIA_HOUSE_TRUSTED_PROXIES", ""),

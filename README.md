@@ -266,6 +266,22 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
   are ordered newest-first, all other listings oldest-first. Supporting indexes
   cover tenant scopes and `(object_type, object_id)` lookups.
 
+- Operators can queue durable autonomous jobs in a separate SQLite queue
+  (`MEDIA_HOUSE_JOBS_DB`, default `.media_house/jobs.sqlite3`) with
+  `POST /api/jobs`; `GET /api/jobs` uses the same `limit`/`after` cursor as other
+  listings, and `GET /api/jobs/{id}`, `retry` and `cancel` are tenant-scoped with
+  identical 404s for unknown/foreign ids. The queue claims jobs atomically,
+  requeues failures with exponential backoff, dead-letters after `max_attempts`,
+  and recovers stale locks from crashed workers. Run a worker with
+  `.venv/bin/python -m media_house_api.cli worker --once` (or continuously
+  without `--once`, with SIGINT/SIGTERM graceful shutdown).
+- The three real handlers stay inside existing safety gates:
+  `discover_leads` runs bounded discovery (one authorized Overpass POST or a
+  saved result), then reuses the existing normalization, scoring, dedupe and
+  prospect import; `prepare_outreach_drafts` creates drafts only for eligible
+  verified/scored prospects without an existing draft, always
+  `PENDING_APPROVAL` with no send; `prune_audit_logs` calls the existing retention
+  helpers with a validated cutoff. No external queue service is required.
 - Every path that sets a password — registration, invitation acceptance, reset
   link redemption, the self-service change and the direct admin reset — requires
   8 to 128 characters and

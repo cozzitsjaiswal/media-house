@@ -17,6 +17,7 @@ from media_house.store import MediaHouseStore
 from .config import Settings
 from .db import AuthStore
 from .exceptions import forbidden, not_found, unauthorized
+from .jobs import JobStore
 from .net import IPNetwork
 from .security import idle_cutoff, is_operator_role, now_iso
 from .throttle import LoginThrottle
@@ -28,6 +29,10 @@ def get_store(request: Request) -> MediaHouseStore:
 
 def get_auth(request: Request) -> AuthStore:
     return request.app.state.auth
+
+
+def get_jobs(request: Request) -> JobStore:
+    return request.app.state.jobs
 
 
 def get_settings(request: Request) -> Settings:

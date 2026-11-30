@@ -1189,3 +1189,61 @@ the whole table to build a page.
 | `.venv/bin/python -m pytest tests/test_api_audit_pagination.py -q` | 0 | 5 passed |
 | `.venv/bin/python -m pytest tests -q` | 0 | 257 passed, 51 skipped, 1 warning, 78 subtests passed |
 | `git diff --check` | 0 | clean |
+
+## 25. Durable autonomous job engine (Phase 2)
+
+**Queue.** `media_house_api/jobs.py` owns a separate SQLite file
+(`MEDIA_HOUSE_JOBS_DB`, default `.media_house/jobs.sqlite3`). Writes are
+serialized by an `RLock` plus `BEGIN IMMEDIATE`; claiming is one transaction that
+selects `status='queued' AND run_after <= now`, increments `attempts`, and sets
+`locked_by/locked_at`, so two workers cannot run the same job. Failed attempts
+are requeued with exponential backoff (capped at one hour) and a bounded error;
+after `max_attempts` the job is `dead_letter`. `recover_stale_locks()` and the
+same transaction inside `claim_job()` requeue `running` rows whose `locked_at`
+is older than `stale_seconds` (default 300), so a crashed worker never stalls
+the queue. `retry` resets failed/dead-lettered jobs; `cancel` only affects
+non-running jobs. A per-company partial unique index makes `idempotency_key`
+return the existing job instead of inserting a duplicate. Install-wide jobs use
+a second partial unique index on the key because SQLite treats NULL tenants as
+distinct; legacy duplicates are removed before that index is created.
+
+**API.** `media_house_api/routers/jobs.py` adds tenant-scoped admin/operator
+`POST /api/jobs`, `GET /api/jobs` (shared `limit` + `after` cursor pagination),
+`GET /api/jobs/{id}`, `POST /api/jobs/{id}/retry` and `POST /api/jobs/{id}/cancel`.
+Scope comes from the authenticated user, never the request body. Unknown and
+foreign ids return the same `404 job_not_found` envelope, preserving the no-oracle
+contract. The API mounts `app.state.jobs` at startup.
+
+**Handlers.** `media_house_api/handlers.py` wires three real jobs with zero new
+external dependencies:
+
+- `discover_leads` builds a bounded `DiscoveryConfig` and calls the existing
+  Overpass adapter with one explicit network authorization (or loads a saved
+  result file), then calls `import_discovery` so normalization, scoring,
+  deduplication and prospect upserts remain in `MediaHouseStore`. No send occurs.
+- `prepare_outreach_drafts` lists only the job's company, skips prospects that
+  already have drafts or are unverified/unscored, and requires an explicitly
+  permitted status (`granted` or `not_required_confirmed`) plus a known contact
+  channel; blocked/withdrawn/unknown permissions and unknown channels are
+  skipped. It calls `create_outreach_draft`, which creates only
+  `PENDING_APPROVAL` drafts. No
+  approval or send is automated.
+- `prune_audit_logs` validates an ISO-8601 cutoff and calls the existing
+  `prune_audit(before=...)` helpers on both auth ledgers and both throttles.
+
+**Worker.** `media_house_api/worker.py` exposes `run_once()` for cron/tests and
+`run()` for continuous polling. `run()` drains the current job before checking
+the shutdown flag and restores any SIGINT/SIGTERM handlers it replaces. The CLI
+is `.venv/bin/python -m media_house_api.cli worker [--once] [--max-jobs N]
+[--poll-seconds S] [--stale-seconds S]`.
+
+**Verification (actual output).**
+
+| Command | Exit | Result |
+|---|---|---|
+| `.venv/bin/python -m pytest tests/test_jobs.py -q` | 0 | 13 passed |
+| `.venv/bin/python -m pytest tests -q` | 0 | 272 passed, 51 skipped, 1 warning, 78 subtests passed |
+| `git diff --check` | 0 | clean |
+
+Not verified: multi-process worker contention beyond the SQLite claim
+transaction, and a real Overpass request (tests mock the HTTP opener).

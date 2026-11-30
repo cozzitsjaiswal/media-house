@@ -25,6 +25,7 @@ from fastapi.responses import JSONResponse
 
 from .config import Settings, load_settings, validate_prod_settings
 from .db import AuthStore
+from .jobs import JobStore
 from .exceptions import ApiError
 from .logging import logger
 from .net import parse_trusted_proxies
@@ -46,6 +47,7 @@ from .routers import (
     analytics as analytics_router,
     support as support_router,
     renewals as renewals_router,
+    jobs as jobs_router,
     health as health_router,
     root as root_router,
 )
@@ -67,6 +69,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     store = MediaHouseStore(settings.database_path)
     auth = AuthStore(settings.auth_database_path)
+    jobs = JobStore(settings.jobs_database_path)
     _ensure_admin(auth, settings)
 
     app = FastAPI(title="Media House API", version="0.1.0")
@@ -82,6 +85,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app.state.store = store
     app.state.auth = auth
+    app.state.jobs = jobs
     app.state.settings = settings
     # Parsed once so a bad entry fails startup instead of every request.
     app.state.trusted_proxies = parse_trusted_proxies(settings.trusted_proxies)
@@ -116,6 +120,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(analytics_router.router, prefix=settings.api_prefix, tags=["analytics"])
     app.include_router(support_router.router, prefix=settings.api_prefix, tags=["support"])
     app.include_router(renewals_router.router, prefix=settings.api_prefix, tags=["renewals"])
+    app.include_router(jobs_router.router, prefix=settings.api_prefix, tags=["jobs"])
 
     @app.exception_handler(ValidationError)
     async def _validation_exception_handler(request: Request, exc: ValidationError) -> JSONResponse:
