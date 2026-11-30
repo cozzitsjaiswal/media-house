@@ -1271,6 +1271,8 @@ webhook routers, settings, schemas, docs and tests.
   job with idempotency key `send-approved-outreach:{id}`. The worker handler
   re-verifies approval, permission, opt-out and destination before resolving
   the adapter; safety failures record `blocked` and never contact a network.
+  Adapter construction or send errors record `failed` and raise
+  `ValidationError` so the job can retry.
 - Signed outreach webhooks are idempotent by `event_id`: `opt_out` updates the
   prospect, cancels queued/failed sends and audits; `bounce` and `reply`
   update the delivery/prospect once. Signed payment webhooks verify the

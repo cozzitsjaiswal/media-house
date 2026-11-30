@@ -290,15 +290,33 @@ class DispatchHandlerTest(StoreFixture):
         self.assertEqual(smtp.send_message.call_count, 1)
 
     def test_live_mode_without_configuration_fails_without_sending(self):
-        output = send_approved_outreach(
-            {"draft_id": self.draft["id"]},
-            store=self.store,
-            company_id=self.company["id"],
-            settings=self.settings(outreach_mode="live"),
-        )
-        self.assertEqual(output["status"], "blocked")
-        self.assertFalse(output["send_performed"])
-        self.assertEqual(self.store.list_deliveries(draft_id=self.draft["id"])[-1]["status"], "blocked")
+        with self.assertRaisesRegex(ValidationError, "adapter is not configured"):
+            send_approved_outreach(
+                {"draft_id": self.draft["id"]},
+                store=self.store,
+                company_id=self.company["id"],
+                settings=self.settings(outreach_mode="live"),
+            )
+        delivery = self.store.list_deliveries(draft_id=self.draft["id"])[-1]
+        self.assertEqual(delivery["status"], "failed")
+        self.assertIn("adapter is not configured", delivery["error"])
+
+    def test_adapter_send_error_is_failed_and_retryable(self):
+        adapter = mock.MagicMock()
+        adapter.name = "broken"
+        adapter.send.side_effect = AdapterError("provider unavailable")
+        with self.assertRaisesRegex(ValidationError, "outreach delivery failed"):
+            send_approved_outreach(
+                {"draft_id": self.draft["id"]},
+                store=self.store,
+                company_id=self.company["id"],
+                settings=self.settings(),
+                adapter_factory=lambda **kwargs: adapter,
+            )
+        delivery = self.store.list_deliveries(draft_id=self.draft["id"])[-1]
+        self.assertEqual(delivery["status"], "failed")
+        self.assertEqual(delivery["provider"], "broken")
+        self.assertIn("provider unavailable", delivery["error"])
 
     def test_presend_recheck_blocks_withdrawn_permission(self):
         self.store.update_prospect(

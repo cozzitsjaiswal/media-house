@@ -290,8 +290,10 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
   `dry_run` (or unset), which records `dry_run` deliveries without network
   calls. `live` email uses `smtplib` with `MEDIA_HOUSE_SMTP_*`; WhatsApp/voice
   use a signed JSON POST to `MEDIA_HOUSE_OUTREACH_WEBHOOK_URL`. A partially or
-  fully handled draft is never sent twice, and blocked sends are recorded in
-  `GET /api/outreach-deliveries` with a reason and `send_performed: false`.
+  fully handled draft is never sent twice. Pre-send safety checks record a
+  `blocked` delivery and return `send_performed: false`; adapter
+  misconfiguration is recorded as `failed` and raised as a retryable job
+  error. Delivery attempts are stored in the `outreach_deliveries` table.
 - Inbound webhooks `POST /api/webhooks/outreach` and
   `POST /api/webhooks/payments` require an HMAC-SHA256 signature of the raw
   body in `X-Media-House-Signature` / `X-Media-House-Payment-Signature` using

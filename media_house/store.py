@@ -1989,7 +1989,6 @@ class MediaHouseStore:
         *,
         draft_id: int | None = None,
         company_id: int | None = None,
-        after: int | None = None,
         limit: int | None = None,
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
@@ -2000,9 +1999,6 @@ class MediaHouseStore:
         if company_id is not None:
             clauses.append("company_id = ?")
             params.append(company_id)
-        if after is not None:
-            clauses.append("id > ?")
-            params.append(after)
         query = f"SELECT * FROM outreach_deliveries{_where_clause(clauses)} ORDER BY id"
         if limit is not None:
             query += " LIMIT ?"

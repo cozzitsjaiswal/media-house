@@ -22,7 +22,6 @@ from ..deps import (
 from ..exceptions import bad_request, not_found
 from ..jobs import JobStore
 from ..models.schemas import DraftOut
-from ..pagination import paginate, page_params
 
 router = APIRouter()
 
@@ -114,23 +113,6 @@ def approve_draft(
     except crm_errors.ApprovalError as exc:
         raise bad_request("approval_blocked", str(exc))
     return _draft_payload(approved)
-
-
-@router.get("/outreach-deliveries")
-def list_deliveries(
-    draft_id: int | None = None,
-    current: dict = Depends(viewer_or_above()),
-    store: MediaHouseStore = Depends(get_store),
-    page=Depends(page_params),
-) -> dict:
-    """List delivery attempts in the caller's company scope."""
-    rows = store.list_deliveries(
-        draft_id=draft_id,
-        company_id=company_scope(current),
-        after=page.after,
-        limit=page.limit + 1,
-    )
-    return paginate(rows, limit=page.limit)
 
 
 @router.post("/outreach-drafts/{draft_id}/dispatch", status_code=202)

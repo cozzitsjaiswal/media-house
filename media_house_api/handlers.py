@@ -209,14 +209,11 @@ def send_approved_outreach(
             webhook_secret=getattr(settings, "outreach_webhook_secret", ""),
         )
     except AdapterError as exc:
-        store.update_delivery(delivery["id"], status="blocked", error=str(exc)[:500])
-        return {
-            "draft_id": draft_id,
-            "delivery_id": delivery["id"],
-            "status": "blocked",
-            "reason": f"outreach adapter is not configured: {exc}",
-            "send_performed": False,
-        }
+        message = f"outreach adapter is not configured: {exc}"
+        store.update_delivery(
+            delivery["id"], status="failed", error=message[:500]
+        )
+        raise ValidationError(message) from None
 
     store.update_delivery(delivery["id"], provider=adapter.name)
 
@@ -232,14 +229,9 @@ def send_approved_outreach(
     try:
         result = adapter.send(request)
     except AdapterError as exc:
-        store.update_delivery(delivery["id"], status="blocked", error=str(exc)[:500])
-        return {
-            "draft_id": draft_id,
-            "delivery_id": delivery["id"],
-            "status": "blocked",
-            "reason": f"outreach adapter is not configured: {exc}",
-            "send_performed": False,
-        }
+        message = f"outreach delivery failed: {exc}"
+        store.update_delivery(delivery["id"], status="failed", error=message[:500])
+        raise ValidationError(message) from None
 
     if result.status == "failed":
         store.update_delivery(
