@@ -89,6 +89,8 @@ def _to_parsed_lead(payload: ProspectCreate) -> ParsedLead:
         contact_name=payload.contact_name or "unknown",
         contact_role=payload.contact_role or "unknown",
         contact_channel=payload.contact_channel or "unknown",
+        contact_email=(payload.contact_email or "").strip(),
+        contact_phone=(payload.contact_phone or "").strip(),
         channel_permission_status=payload.channel_permission_status,
         fit_reason=payload.fit_reason,
         fit_confidence=payload.fit_confidence,
@@ -139,6 +141,10 @@ def update_prospect(
         updates["contact_role"] = payload.contact_role
     if payload.contact_channel is not None:
         updates["contact_channel"] = payload.contact_channel
+    if payload.contact_email is not None:
+        updates["contact_email"] = payload.contact_email.strip()
+    if payload.contact_phone is not None:
+        updates["contact_phone"] = payload.contact_phone.strip()
     if payload.channel_permission_status is not None:
         updates["channel_permission_status"] = payload.channel_permission_status
     if payload.opt_out is not None:

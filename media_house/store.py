@@ -68,6 +68,8 @@ CSV_COLUMNS = (
     "contact_name",
     "contact_role",
     "contact_channel",
+    "contact_email",
+    "contact_phone",
     "channel_permission_status",
     "fit_reason",
     "fit_confidence",
@@ -134,6 +136,10 @@ LEAD_STATUSES = frozenset(
 )
 
 _MACHINE_ACTOR_VALUES = frozenset({"", "unknown", "system", "automation", "automated", "ai", "agent", "bot"})
+
+DELIVERY_STATUSES = frozenset(
+    {"queued", "dry_run", "sent", "delivered", "bounced", "failed", "blocked"}
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS companies (
@@ -377,6 +383,41 @@ CREATE TABLE IF NOT EXISTS renewals (
 CREATE INDEX IF NOT EXISTS renewals_proposal_index ON renewals(proposal_id);
 CREATE INDEX IF NOT EXISTS renewals_invoice_index ON renewals(invoice_id);
 
+-- Phase 3: pluggable outreach delivery. One row per attempt to send an
+-- approved draft. A partial unique index makes a successful send final, so an
+-- approved draft can never be delivered twice.
+CREATE TABLE IF NOT EXISTS outreach_deliveries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    company_id INTEGER REFERENCES companies(id) ON DELETE SET NULL,
+    draft_id INTEGER NOT NULL REFERENCES outreach_drafts(id) ON DELETE CASCADE,
+    prospect_id INTEGER NOT NULL,
+    channel TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    provider_message_id TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL
+        CHECK (status IN ('queued', 'dry_run', 'sent', 'delivered', 'bounced', 'failed', 'blocked')),
+    error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    sent_at TEXT
+);
+CREATE INDEX IF NOT EXISTS outreach_deliveries_draft_index
+    ON outreach_deliveries(draft_id);
+CREATE INDEX IF NOT EXISTS outreach_deliveries_company_index
+    ON outreach_deliveries(company_id);
+CREATE UNIQUE INDEX IF NOT EXISTS outreach_deliveries_sent_once
+    ON outreach_deliveries(draft_id)
+    WHERE status IN ('sent', 'delivered');
+
+-- Phase 3: inbound webhook ledger. The unique event id is the idempotency key
+-- for outreach and payment events, so a provider retry is a no-op.
+CREATE TABLE IF NOT EXISTS webhook_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    received_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS audit_events_object_index
     ON audit_events(object_type, object_id);
 CREATE INDEX IF NOT EXISTS audit_events_action_index
@@ -408,6 +449,8 @@ class ParsedLead:
     next_action_due: str | None
     opt_out: int | None
     notes: str
+    contact_email: str = ""
+    contact_phone: str = ""
 
 
 @dataclass(frozen=True)
@@ -610,6 +653,8 @@ def _parse_row(row: Mapping[str, str | None], *, row_number: int) -> ParsedLead:
         contact_name=contact_name,
         contact_role=contact_role,
         contact_channel=contact_channel,
+        contact_email=canonical_text(row.get("contact_email")),
+        contact_phone=canonical_text(row.get("contact_phone")),
         channel_permission_status=channel_permission_status,
         fit_reason=fit_reason,
         fit_confidence=fit_confidence,
@@ -636,6 +681,7 @@ class MediaHouseStore:
         self.connection.executescript(SCHEMA)
         self._ensure_meetings_schema()
         self._ensure_support_tickets_schema()
+        self._ensure_prospect_contact_schema()
         self._seed_default_service_packages()
         self.connection.commit()
 
@@ -682,6 +728,27 @@ class MediaHouseStore:
         self.connection.execute(
             "CREATE INDEX IF NOT EXISTS support_tickets_company_index ON support_tickets(company_id)"
         )
+        self.connection.commit()
+
+    def _ensure_prospect_contact_schema(self) -> None:
+        """Add explicit delivery destinations without touching existing rows.
+
+        A prospect only carried a channel name, which is enough to decide
+        eligibility but not enough to address a message. Both columns default
+        to empty, so a prospect without a recorded address is not deliverable
+        rather than guessed.
+        """
+        columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(prospects)")}
+        if not columns:
+            return
+        if "contact_email" not in columns:
+            self.connection.execute(
+                "ALTER TABLE prospects ADD COLUMN contact_email TEXT NOT NULL DEFAULT ''"
+            )
+        if "contact_phone" not in columns:
+            self.connection.execute(
+                "ALTER TABLE prospects ADD COLUMN contact_phone TEXT NOT NULL DEFAULT ''"
+            )
         self.connection.commit()
 
     def close(self) -> None:
@@ -896,10 +963,11 @@ class MediaHouseStore:
                 INSERT INTO prospects
                     (company_id, verified_status, fit_reason, fit_confidence,
                      fit_score, score_reasons_json, contact_name, contact_role,
-                     contact_channel, channel_permission_status, opt_out,
+                     contact_channel, contact_email, contact_phone,
+                     channel_permission_status, opt_out,
                      lead_status, last_contact_at, next_action, next_action_due,
                      notes, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     company_id,
@@ -911,6 +979,8 @@ class MediaHouseStore:
                     lead.contact_name,
                     lead.contact_role,
                     lead.contact_channel,
+                    lead.contact_email,
+                    lead.contact_phone,
                     lead.channel_permission_status,
                     lead.opt_out,
                     lead.lead_status or "new",
@@ -1217,9 +1287,10 @@ class MediaHouseStore:
             """
             INSERT INTO prospects
                 (company_id, verified_status, fit_reason, fit_confidence, fit_score, score_reasons_json,
-                 contact_name, contact_role, contact_channel, channel_permission_status, opt_out,
+                 contact_name, contact_role, contact_channel, contact_email, contact_phone,
+                 channel_permission_status, opt_out,
                  lead_status, last_contact_at, next_action, next_action_due, notes, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 company_id,
@@ -1231,6 +1302,8 @@ class MediaHouseStore:
                 lead.contact_name,
                 lead.contact_role,
                 lead.contact_channel,
+                lead.contact_email,
+                lead.contact_phone,
                 lead.channel_permission_status,
                 lead.opt_out,
                 lead.lead_status or "new",
@@ -1255,7 +1328,8 @@ class MediaHouseStore:
     def update_prospect(self, prospect_id: int, updates: Mapping[str, Any]) -> dict[str, Any]:
         allowed = {
             "verified_status", "fit_reason", "fit_confidence", "contact_name",
-            "contact_role", "contact_channel", "channel_permission_status", "opt_out",
+            "contact_role", "contact_channel", "contact_email", "contact_phone",
+            "channel_permission_status", "opt_out",
             "lead_status", "last_contact_at", "next_action", "next_action_due", "notes",
         }
         sets, values = [], []
@@ -1768,7 +1842,8 @@ class MediaHouseStore:
     def get_draft(self, draft_id: int, *, company_id: int | None = None) -> dict[str, Any]:
         sql = """
             SELECT d.*, p.lead_status, p.opt_out, p.channel_permission_status,
-                   p.contact_channel, c.name AS company_name
+                   p.contact_channel, p.contact_email, p.contact_phone,
+                   p.company_id AS prospect_company_id, c.name AS company_name
             FROM outreach_drafts d
             JOIN prospects p ON p.id = d.prospect_id
             JOIN companies c ON c.id = p.company_id
@@ -1898,6 +1973,158 @@ class MediaHouseStore:
         if lead_status in {"blocked", "withdrawn", "suppressed", "opted_out", "unknown"}:
             problems.append(f"lead status is {lead_status}")
         return problems
+
+    # -- Phase 3: outreach deliveries -------------------------------------- #
+
+    def get_delivery(self, delivery_id: int) -> dict[str, Any]:
+        row = self.connection.execute(
+            "SELECT * FROM outreach_deliveries WHERE id = ?", (delivery_id,)
+        ).fetchone()
+        if row is None:
+            raise NotFoundError(f"outreach delivery {delivery_id} was not found")
+        return _row_dict(row)
+
+    def list_deliveries(
+        self,
+        *,
+        draft_id: int | None = None,
+        company_id: int | None = None,
+        after: int | None = None,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if draft_id is not None:
+            clauses.append("draft_id = ?")
+            params.append(draft_id)
+        if company_id is not None:
+            clauses.append("company_id = ?")
+            params.append(company_id)
+        if after is not None:
+            clauses.append("id > ?")
+            params.append(after)
+        query = f"SELECT * FROM outreach_deliveries{_where_clause(clauses)} ORDER BY id"
+        if limit is not None:
+            query += " LIMIT ?"
+            params.append(limit)
+        return [_row_dict(row) for row in self.connection.execute(query, params).fetchall()]
+
+    def open_delivery(
+        self,
+        *,
+        draft_id: int,
+        company_id: int | None,
+        prospect_id: int,
+        channel: str,
+        provider: str,
+    ) -> tuple[dict[str, Any], bool]:
+        """Start one send attempt for a draft, or return the existing one.
+
+        Returns ``(delivery, created)``. A draft that is already queued, sent,
+        delivered or dry-run has an existing delivery and is never enqueued a
+        second time, so a retried job cannot double-send.
+        """
+        with self._transaction():
+            existing = self.connection.execute(
+                """SELECT * FROM outreach_deliveries
+                   WHERE draft_id = ?
+                     AND status IN ('queued', 'dry_run', 'sent', 'delivered')
+                   ORDER BY id LIMIT 1""",
+                (draft_id,),
+            ).fetchone()
+            if existing is not None:
+                return _row_dict(existing), False
+            cursor = self.connection.execute(
+                """INSERT INTO outreach_deliveries
+                       (company_id, draft_id, prospect_id, channel, provider,
+                        provider_message_id, status, error, created_at, sent_at)
+                   VALUES (?, ?, ?, ?, ?, '', 'queued', '', ?, NULL)""",
+                (company_id, draft_id, prospect_id, channel, provider, utc_now()),
+            )
+        return self.get_delivery(int(cursor.lastrowid)), True
+
+    def update_delivery(
+        self,
+        delivery_id: int,
+        *,
+        status: str | None = None,
+        provider: str | None = None,
+        provider_message_id: str | None = None,
+        error: str | None = None,
+        sent_at: str | None = None,
+    ) -> dict[str, Any]:
+        if status is not None and status not in DELIVERY_STATUSES:
+            raise ValidationError(f"unsupported delivery status {status!r}")
+        sets: list[str] = []
+        values: list[Any] = []
+        if status is not None:
+            sets.append("status = ?")
+            values.append(status)
+        if provider is not None:
+            sets.append("provider = ?")
+            values.append(provider)
+        if provider_message_id is not None:
+            sets.append("provider_message_id = ?")
+            values.append(provider_message_id)
+        if error is not None:
+            sets.append("error = ?")
+            values.append(error)
+        if sent_at is not None:
+            sets.append("sent_at = ?")
+            values.append(sent_at)
+        if not sets:
+            raise ValidationError("No updatable fields supplied")
+        values.append(delivery_id)
+        self.connection.execute(
+            f"UPDATE outreach_deliveries SET {', '.join(sets)} WHERE id = ?", values
+        )
+        self.connection.commit()
+        return self.get_delivery(delivery_id)
+
+    # -- Phase 3: inbound webhook ledger ----------------------------------- #
+
+    def record_webhook_event(
+        self, *, event_id: str, kind: str, payload: Mapping[str, Any]
+    ) -> bool:
+        """Persist an inbound event; return False when it was already handled."""
+        try:
+            self.connection.execute(
+                """INSERT INTO webhook_events (event_id, kind, payload_json, received_at)
+                   VALUES (?, ?, ?, ?)""",
+                (event_id, kind, json.dumps(dict(payload), sort_keys=True), utc_now()),
+            )
+        except sqlite3.IntegrityError:
+            self.connection.rollback()
+            return False
+        self.connection.commit()
+        return True
+
+    def record_opt_out(
+        self, prospect_id: int, *, actor: str, metadata: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Withdraw permission and suppress the lead in one transaction."""
+        now = utc_now()
+        with self._transaction():
+            row = self.connection.execute(
+                "SELECT id FROM prospects WHERE id = ?", (prospect_id,)
+            ).fetchone()
+            if row is None:
+                raise NotFoundError(f"prospect {prospect_id} was not found")
+            self.connection.execute(
+                """UPDATE prospects
+                   SET opt_out = 1, channel_permission_status = 'withdrawn',
+                       lead_status = 'opted_out', updated_at = ?
+                   WHERE id = ?""",
+                (now, prospect_id),
+            )
+            self._record_audit(
+                actor=actor,
+                action="outreach_opt_out",
+                object_type="prospect",
+                object_id=prospect_id,
+                metadata=dict(metadata),
+            )
+        return self.get_prospect(prospect_id)
 
     def list_audit_events(
         self,

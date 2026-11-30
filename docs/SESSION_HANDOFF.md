@@ -1247,3 +1247,33 @@ is `.venv/bin/python -m media_house_api.cli worker [--once] [--max-jobs N]
 
 Not verified: multi-process worker contention beyond the SQLite claim
 transaction, and a real Overpass request (tests mock the HTTP opener).
+
+
+---
+
+## Phase 3 — pluggable outreach delivery and signed webhooks
+
+Branch `feat/phase3-live-adapters` from `feat/autonomous-job-engine`.
+**NOT PUSHED.** Phase 3 changes cover store schema, adapters, dispatch,
+webhook routers, settings, schemas, docs and tests.
+
+- `outreach_deliveries` records each attempt (status, provider, provider id,
+  error and timestamps) and has a partial unique index that permits only one
+  `sent`/`delivered` row per draft. `open_delivery()` also refuses to open a
+  second `queued`/`dry_run`/`sent`/`delivered` row for the same draft.
+- Prospect contact columns `contact_email`/`contact_phone` were added through
+  a non-destructive migration; an empty destination blocks delivery.
+- `DryRunOutreachAdapter` is the default for unset/`dry_run` mode and never
+  opens a network connection. `SmtpEmailAdapter` uses `smtplib.EmailMessage`
+  only in `live` mode with a host and from address. `WebhookChannelAdapter`
+  signs a JSON POST with HMAC-SHA256 and refuses to run when unconfigured.
+- `POST /api/outreach-drafts/{id}/dispatch` (operator/admin) only queues a
+  job with idempotency key `send-approved-outreach:{id}`. The worker handler
+  re-verifies approval, permission, opt-out and destination before resolving
+  the adapter; safety failures record `blocked` and never contact a network.
+- Signed outreach webhooks are idempotent by `event_id`: `opt_out` updates the
+  prospect, cancels queued/failed sends and audits; `bounce` and `reply`
+  update the delivery/prospect once. Signed payment webhooks verify the
+  invoice amount/currency and UTR before a single PAID transition and audit.
+  Both endpoints reject unsigned/badly signed requests (401) and fail closed
+  (503) when their secret is absent.

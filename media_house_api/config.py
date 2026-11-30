@@ -58,6 +58,33 @@ class Settings:
 
     max_csv_bytes: int = 1024 * 1024
 
+    outreach_mode: str = "dry_run"
+    """``dry_run`` (default) or ``live``. Anything except ``live`` never sends."""
+
+    smtp_host: str = ""
+    """SMTP relay host used by the live email adapter. Empty disables it."""
+
+    smtp_port: int = 587
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_from: str = ""
+    """Envelope From address for live email delivery."""
+
+    smtp_use_tls: bool = True
+    """Start TLS on the SMTP connection. Enabled unless explicitly disabled."""
+
+    outreach_webhook_url: str = ""
+    """Provider webhook URL for WhatsApp/voice delivery in live mode."""
+
+    outreach_webhook_secret: str = ""
+    """Shared secret used to sign outbound provider webhook payloads."""
+
+    webhook_secret: str = ""
+    """HMAC secret for ``POST /api/webhooks/outreach``. Empty fails closed."""
+
+    payment_webhook_secret: str = ""
+    """HMAC secret for ``POST /api/webhooks/payments``. Empty fails closed."""
+
 
 def validate_prod_settings(settings: Settings) -> None:
     """Fail-fast validation for production mode.
@@ -101,4 +128,16 @@ def load_settings() -> Settings:
         api_prefix=os.environ.get("MEDIA_HOUSE_API_PREFIX", "/api"),
         admin_password_env="MEDIA_HOUSE_ADMIN_PASSWORD",
         admin_password=os.environ.get("MEDIA_HOUSE_ADMIN_PASSWORD", ""),
+        outreach_mode=os.environ.get("MEDIA_HOUSE_OUTREACH_MODE", "dry_run"),
+        smtp_host=os.environ.get("MEDIA_HOUSE_SMTP_HOST", ""),
+        smtp_port=int(os.environ.get("MEDIA_HOUSE_SMTP_PORT", "587")),
+        smtp_username=os.environ.get("MEDIA_HOUSE_SMTP_USERNAME", ""),
+        smtp_password=os.environ.get("MEDIA_HOUSE_SMTP_PASSWORD", ""),
+        smtp_from=os.environ.get("MEDIA_HOUSE_SMTP_FROM", ""),
+        smtp_use_tls=os.environ.get("MEDIA_HOUSE_SMTP_USE_TLS", "true").strip().lower()
+        not in {"0", "false", "no", "off"},
+        outreach_webhook_url=os.environ.get("MEDIA_HOUSE_OUTREACH_WEBHOOK_URL", ""),
+        outreach_webhook_secret=os.environ.get("MEDIA_HOUSE_OUTREACH_WEBHOOK_SECRET", ""),
+        webhook_secret=os.environ.get("MEDIA_HOUSE_WEBHOOK_SECRET", ""),
+        payment_webhook_secret=os.environ.get("MEDIA_HOUSE_PAYMENT_WEBHOOK_SECRET", ""),
     )

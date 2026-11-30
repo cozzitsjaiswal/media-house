@@ -26,7 +26,12 @@ JOB_STATUSES = (
     "cancelled",
 )
 TERMINAL_JOB_STATUSES = ("succeeded", "dead_letter", "cancelled")
-JOB_TYPES = ("discover_leads", "prepare_outreach_drafts", "prune_audit_logs")
+JOB_TYPES = (
+    "discover_leads",
+    "prepare_outreach_drafts",
+    "prune_audit_logs",
+    "send_approved_outreach",
+)
 DEFAULT_MAX_ATTEMPTS = 3
 DEFAULT_STALE_SECONDS = 300
 
@@ -353,6 +358,48 @@ class JobStore:
             )
             updated = connection.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
         return self._row(updated)
+
+    def cancel_pending_sends(
+        self, *, draft_ids: tuple[int, ...] | list[int], company_id: int | None = None
+    ) -> int:
+        """Cancel queued/failed sends for these drafts and return how many stopped.
+
+        Used when a prospect opts out: any send that has not started yet must
+        never run. Running jobs are left to their worker, which re-checks
+        permission immediately before sending.
+        """
+        wanted = {int(draft_id) for draft_id in draft_ids}
+        if not wanted:
+            return 0
+        now = now_iso()
+        cancelled = 0
+        with self._transaction() as connection:
+            rows = connection.execute(
+                """SELECT id, company_id, payload_json FROM jobs
+                   WHERE job_type = 'send_approved_outreach'
+                     AND status IN ('queued', 'failed')"""
+            ).fetchall()
+            for row in rows:
+                if company_id is not None and row["company_id"] != company_id:
+                    continue
+                try:
+                    payload = json.loads(row["payload_json"])
+                except ValueError:
+                    continue
+                try:
+                    draft_id = int(payload.get("draft_id"))
+                except (TypeError, ValueError):
+                    continue
+                if draft_id not in wanted:
+                    continue
+                connection.execute(
+                    """UPDATE jobs SET status = 'cancelled', locked_by = NULL,
+                              locked_at = NULL, last_error = 'recipient opted out',
+                              updated_at = ? WHERE id = ?""",
+                    (now, row["id"]),
+                )
+                cancelled += 1
+        return cancelled
 
     def cancel(self, job_id: int, *, company_id: int | None = None) -> dict[str, Any] | None:
         """Cancel a queued or failed job; running work is left to its worker."""

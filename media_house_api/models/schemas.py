@@ -87,6 +87,8 @@ class ProspectCreate(BaseModel):
     contact_name: str = "unknown"
     contact_role: str = "unknown"
     contact_channel: str = "unknown"
+    contact_email: str = ""
+    contact_phone: str = ""
     channel_permission_status: str = "unknown"
     opt_out: str | None = None
     lead_status: str | None = None
@@ -103,6 +105,8 @@ class ProspectUpdate(BaseModel):
     contact_name: str | None = None
     contact_role: str | None = None
     contact_channel: str | None = None
+    contact_email: str | None = None
+    contact_phone: str | None = None
     channel_permission_status: str | None = None
     opt_out: bool | None = None
     lead_status: str | None = None
@@ -192,6 +196,8 @@ class ProspectOut(BaseModel):
     contact_name: str
     contact_role: str
     contact_channel: str
+    contact_email: str
+    contact_phone: str
     channel_permission_status: str
     opt_out: bool | None
     lead_status: str
@@ -233,6 +239,8 @@ class DraftOut(BaseModel):
     approved_by: str | None
     approved_at: str | None
     send_performed: bool
+    contact_email: str = ""
+    contact_phone: str = ""
     lead_status: str
     opt_out: bool | None
     channel_permission_status: str

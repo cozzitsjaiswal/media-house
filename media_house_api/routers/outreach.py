@@ -13,13 +13,16 @@ from ..deps import (
     company_scope,
     get_auth,
     get_current_user,
+    get_jobs,
     get_store,
     operator_only,
     scoped_get_or_404,
     viewer_or_above,
 )
 from ..exceptions import bad_request, not_found
+from ..jobs import JobStore
 from ..models.schemas import DraftOut
+from ..pagination import paginate, page_params
 
 router = APIRouter()
 
@@ -38,6 +41,8 @@ def _draft_payload(draft: dict) -> dict:
         "approved_by": draft["approved_by"],
         "approved_at": draft["approved_at"],
         "send_performed": bool(draft["send_performed"]),
+        "contact_email": draft.get("contact_email", ""),
+        "contact_phone": draft.get("contact_phone", ""),
         "lead_status": draft["lead_status"],
         "opt_out": None if draft["opt_out"] is None else bool(draft["opt_out"]),
         "channel_permission_status": draft["channel_permission_status"],
@@ -109,3 +114,49 @@ def approve_draft(
     except crm_errors.ApprovalError as exc:
         raise bad_request("approval_blocked", str(exc))
     return _draft_payload(approved)
+
+
+@router.get("/outreach-deliveries")
+def list_deliveries(
+    draft_id: int | None = None,
+    current: dict = Depends(viewer_or_above()),
+    store: MediaHouseStore = Depends(get_store),
+    page=Depends(page_params),
+) -> dict:
+    """List delivery attempts in the caller's company scope."""
+    rows = store.list_deliveries(
+        draft_id=draft_id,
+        company_id=company_scope(current),
+        after=page.after,
+        limit=page.limit + 1,
+    )
+    return paginate(rows, limit=page.limit)
+
+
+@router.post("/outreach-drafts/{draft_id}/dispatch", status_code=202)
+def dispatch_draft(
+    draft_id: int,
+    current: dict = Depends(operator_only()),
+    store: MediaHouseStore = Depends(get_store),
+    jobs: JobStore = Depends(get_jobs),
+) -> dict:
+    """Queue an approved draft for delivery and return the job.
+
+    Dispatch never sends inline. The worker re-checks approval, permission,
+    opt-out state and the destination immediately before any provider call.
+    """
+    draft = _draft_or_404(draft_id, current, store)
+    if draft["approved_at"] is None:
+        raise bad_request("draft_not_approved", "only approved drafts can be dispatched")
+    job = jobs.create_job(
+        company_id=company_scope(current),
+        job_type="send_approved_outreach",
+        payload={"draft_id": draft_id},
+        idempotency_key=f"send-approved-outreach:{draft_id}",
+    )
+    return {
+        "draft_id": draft_id,
+        "job": job,
+        "send_performed": False,
+        "note": "delivery runs in the job worker and re-checks permission before sending",
+    }

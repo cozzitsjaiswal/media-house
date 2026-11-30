@@ -282,6 +282,26 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
   verified/scored prospects without an existing draft, always
   `PENDING_APPROVAL` with no send; `prune_audit_logs` calls the existing retention
   helpers with a validated cutoff. No external queue service is required.
+- Approved drafts can be dispatched by operators/admins with
+  `POST /api/outreach-drafts/{id}/dispatch`. That endpoint only queues a
+  `send_approved_outreach` job; the worker resolves a pluggable delivery adapter
+  and re-checks approval, permission, opt-out state and a real destination
+  immediately before any send. `MEDIA_HOUSE_OUTREACH_MODE` defaults to
+  `dry_run` (or unset), which records `dry_run` deliveries without network
+  calls. `live` email uses `smtplib` with `MEDIA_HOUSE_SMTP_*`; WhatsApp/voice
+  use a signed JSON POST to `MEDIA_HOUSE_OUTREACH_WEBHOOK_URL`. A partially or
+  fully handled draft is never sent twice, and blocked sends are recorded in
+  `GET /api/outreach-deliveries` with a reason and `send_performed: false`.
+- Inbound webhooks `POST /api/webhooks/outreach` and
+  `POST /api/webhooks/payments` require an HMAC-SHA256 signature of the raw
+  body in `X-Media-House-Signature` / `X-Media-House-Payment-Signature` using
+  `MEDIA_HOUSE_WEBHOOK_SECRET` / `MEDIA_HOUSE_PAYMENT_WEBHOOK_SECRET`; both fail
+  closed with 503 when their secret is unset. `opt_out` marks the prospect,
+  cancels pending send jobs and records one audit event per `event_id`.
+  `bounce` and `reply` update the delivery and prospect once. Payments verify
+  the invoice's currency and amount before marking it PAID, and replayed
+  events or a second UTR cannot double-credit.
+
 - Every path that sets a password — registration, invitation acceptance, reset
   link redemption, the self-service change and the direct admin reset — requires
   8 to 128 characters and

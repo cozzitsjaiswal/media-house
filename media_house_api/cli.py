@@ -40,6 +40,7 @@ def main() -> None:
         auth=AuthStore(settings.auth_database_path),
         login_email_throttle=build_email_throttle(settings.auth_database_path),
         login_ip_throttle=build_ip_throttle(settings.auth_database_path),
+        settings=settings,
     )
     if args.once:
         run_once(context)

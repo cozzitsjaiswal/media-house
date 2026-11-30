@@ -18,7 +18,12 @@ from typing import Any
 from media_house.store import MediaHouseStore
 
 from .db import AuthStore
-from .handlers import discover_leads, prepare_outreach_drafts, prune_audit_logs
+from .handlers import (
+    discover_leads,
+    prepare_outreach_drafts,
+    prune_audit_logs,
+    send_approved_outreach,
+)
 from .jobs import JOB_TYPES, JobStore
 from .throttle import LoginThrottle
 
@@ -36,12 +41,14 @@ class JobContext:
         auth: AuthStore,
         login_email_throttle: LoginThrottle,
         login_ip_throttle: LoginThrottle,
+        settings: Any = None,
     ) -> None:
         self.jobs = jobs
         self.store = store
         self.auth = auth
         self.login_email_throttle = login_email_throttle
         self.login_ip_throttle = login_ip_throttle
+        self.settings = settings
 
     def execute(self, job: dict[str, Any]) -> Any:
         job_type = job["job_type"]
@@ -51,6 +58,13 @@ class JobContext:
         if job_type == "prepare_outreach_drafts":
             return prepare_outreach_drafts(
                 payload, store=self.store, company_id=job["company_id"]
+            )
+        if job_type == "send_approved_outreach":
+            return send_approved_outreach(
+                payload,
+                store=self.store,
+                company_id=job["company_id"],
+                settings=self.settings,
             )
         if job_type == "prune_audit_logs":
             return prune_audit_logs(

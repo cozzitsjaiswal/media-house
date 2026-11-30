@@ -48,6 +48,7 @@ from .routers import (
     support as support_router,
     renewals as renewals_router,
     jobs as jobs_router,
+    webhooks as webhooks_router,
     health as health_router,
     root as root_router,
 )
@@ -121,6 +122,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(support_router.router, prefix=settings.api_prefix, tags=["support"])
     app.include_router(renewals_router.router, prefix=settings.api_prefix, tags=["renewals"])
     app.include_router(jobs_router.router, prefix=settings.api_prefix, tags=["jobs"])
+    app.include_router(webhooks_router.router, prefix=settings.api_prefix, tags=["webhooks"])
 
     @app.exception_handler(ValidationError)
     async def _validation_exception_handler(request: Request, exc: ValidationError) -> JSONResponse:
