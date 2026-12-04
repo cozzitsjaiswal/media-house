@@ -84,11 +84,15 @@ function companyCell(name, row, reload, holder) {
 
 function usersSection(currentId) {
   const target = el("div", {}, [skeleton(3)]);
+  // A minted reset link is a credential shown once, so it gets its own box
+  // above the table instead of a toast that would fade with the token in it.
+  const resetTarget = el("div", { id: "reset-link-region" });
   const section = el("section", { class: "panel" }, [
     el("div", { class: "section-head" }, [
-      el("div", {}, [el("h2", { text: "Users" }), el("div", { class: "sub", text: "Roles, activation and login locks" })]),
+      el("div", {}, [el("h2", { text: "Users" }), el("div", { class: "sub", text: "Roles, activation, login locks and password resets" })]),
       actionButton("Refresh", load, "button ghost"),
     ]),
+    resetTarget,
     target,
     el("details", {}, [
       el("summary", { class: "link-button", text: "Invite user" }),
@@ -101,7 +105,7 @@ function usersSection(currentId) {
       const rows = await api("/api/auth/users");
       const list = Array.isArray(rows) ? rows : rows.items || [];
       clear(target).appendChild(list.length
-        ? table(["email", "role", "status", "actions"], list, (name, row) => userCell(name, row, load, currentId))
+        ? table(["email", "role", "status", "actions"], list, (name, row) => userCell(name, row, load, currentId, resetTarget))
         : empty("Invite your first teammate.", "No users"));
     } catch (error) { clear(target); showError(error); }
   }
@@ -109,7 +113,7 @@ function usersSection(currentId) {
   return section;
 }
 
-function userCell(name, row, reload, currentId) {
+function userCell(name, row, reload, currentId, resetTarget) {
   if (name === "email") return row.email;
   if (name === "role") return badge(row.role, "brand");
   // The users endpoint reports the boolean `active` flag.
@@ -152,6 +156,47 @@ function userCell(name, row, reload, currentId) {
       } catch (e) { showError(e); }
     }, row.active === false ? "button small" : "button small danger"),
     unlock,
+    actionButton("Reset password", () => resetPasswordLink(row, resetTarget, reload), "button small"),
+  ]);
+}
+
+// Ask for a reset, then mint the single-use link the operator hands over. The
+// two calls are the documented flow: the request id is not a credential, and
+// only an install-wide administrator can turn it into a link.
+async function resetPasswordLink(row, holder, reload) {
+  const ok = await confirmAction({
+    title: "Reset this user's password?",
+    message: "Their live sessions are revoked and a single-use link is minted for handover.",
+    detail: row.email, confirmLabel: "Create reset link",
+  });
+  if (!ok) return;
+  try {
+    const request = await api(`/api/auth/users/${row.id}/password-reset`, { method: "POST" });
+    const minted = await api(`/api/auth/password-resets/${request.reset_id}/link`, { method: "POST" });
+    const url = `${window.location.origin}/app?reset=${encodeURIComponent(minted.token)}`;
+    clear(holder).appendChild(resetLinkCard(row, url, minted.expires_at));
+    notify("Password reset link minted.", "success", "Users");
+    reload();
+  } catch (error) { showError(error); }
+}
+
+function resetLinkCard(row, url, expiresAt) {
+  const field = el("input", { class: "link-field", value: url, readonly: "readonly", "aria-label": "Password reset link" });
+  const copy = actionButton("Copy link", async () => {
+    try {
+      await navigator.clipboard.writeText(url);
+      notify("Reset link copied.", "success", "Users");
+    } catch {
+      field.focus(); field.select();
+      notify("Select the link and copy it.", "info", "Users");
+    }
+  }, "button small");
+  return el("div", { class: "reset-link", id: "reset-link" }, [
+    el("div", { class: "section-head" }, [el("div", {}, [
+      el("h3", { text: `Reset link for ${row.email}` }),
+      el("div", { class: "sub", text: `Single use, expires ${expiresAt}. Minting another link replaces this one.` }),
+    ])]),
+    el("div", { class: "row" }, [field, copy]),
   ]);
 }
 
@@ -188,7 +233,9 @@ function sessionsSection() {
       const rows = await api("/api/auth/sessions");
       const list = Array.isArray(rows) ? rows : rows.items || [];
       clear(target).appendChild(list.length
-        ? table(["id", "user_id", "created_at", "expires_at", "actions"], list, (name, row) => {
+        ? table(["id", "user", "created_at", "expires_at", "client", "actions"], list, (name, row) => {
+          if (name === "user") return row.user_email || `user ${row.user_id}`;
+          if (name === "client") return [row.ip, row.user_agent].filter(Boolean).join(" · ") || "—";
           if (name !== "actions") return row[name] ?? "—";
           return actionButton("Revoke", async () => {
             const ok = await confirmAction({

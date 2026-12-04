@@ -857,6 +857,19 @@ details[open] > summary { margin-bottom: var(--s-3); }
 .row-editor .form-grid { gap: var(--s-2) var(--s-3); }
 .row-editor label { font-size: var(--text-xs); }
 
+/* Import result counts, kept under the form that produced them. */
+.import-result { margin-top: var(--s-4); padding-top: var(--s-4); border-top: 1px solid var(--line); }
+.import-result .kpis { margin-top: var(--s-3); }
+.import-result .kpi { padding: var(--s-3); }
+
+/* A minted reset link is a credential: show it, let the admin copy it, and
+   keep it out of the toast stack. */
+.reset-link { margin-bottom: var(--s-3); padding: var(--s-3); border: 1px solid var(--warn-200); border-radius: var(--r-md); background: var(--warn-50); }
+.reset-link .section-head { margin-bottom: var(--s-2); }
+.reset-link h3 { margin: 0; font-size: var(--text-base); }
+.path-field,
+.link-field { flex: 1 1 320px; min-width: 0; font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: var(--text-xs); }
+
 /* ---------- Responsive ---------- */
 
 @media (max-width: 1080px) {

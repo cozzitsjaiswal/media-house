@@ -169,7 +169,10 @@ def test_admin_tab_matches_auth_contracts():
     assert "row.active" in source
     assert "is_active" not in source
     assert '["admin", "operator", "viewer"]' in source
-    assert '"client"' not in source
+    # "client" is a session's network client (ip/user_agent); there is no
+    # client field on the auth rows for a cell to read.
+    assert "row.client" not in source
+    assert "row.ip" in source and "row.user_agent" in source
     assert '["operator", "viewer"]' in source
 
 
@@ -244,7 +247,7 @@ def test_admin_tab_hides_self_role_and_activation_actions():
     assert "renderAdmin(panel, user)" in app
     admin = _js("tabs/admin.js")
     assert "export function renderAdmin(panel_, currentUser)" in admin
-    assert "userCell(name, row, load, currentId)" in admin
+    assert "userCell(name, row, load, currentId, resetTarget)" in admin
     start = admin.index("function userCell(")
     body = admin[start:admin.index("\nfunction ", start + 10)]
     # The self row returns only the unlock action; the full set follows it.
@@ -255,3 +258,91 @@ def test_admin_tab_hides_self_role_and_activation_actions():
     assert "deactivate" not in own_branch
     full = body[body.index("  // Roles are admin", own_row):]
     assert "deactivate" in full and "/role`" in full
+
+
+def test_csv_import_reports_counts_and_rerenders_the_list():
+    # POST /api/leads/import returns counts. Discarding them left the operator
+    # unable to tell what an import actually changed, so the panel now renders
+    # the summary and reloads the table.
+    source = _js("tabs/prospects.js")
+    assert 'id: "import-result"' in source
+    assert "importSummary(" in source and "importMessage(" in source
+    for field in (
+        "rows_read",
+        "companies_created",
+        "companies_updated",
+        "prospects_created",
+        "prospects_updated",
+        "source_evidence_added",
+    ):
+        assert field in source, field
+    start = source.index("function importForm(")
+    handler = source[start:source.index("function importSummary(", start)]
+    assert "clear(result).appendChild(importSummary(" in handler
+    assert "notify(importMessage(" in handler
+    assert "reload();" in handler
+    # The counts are shown as KPI cards, not only in a toast that fades.
+    assert "kpi(" in source[source.index("function importSummary("):]
+
+
+def test_admin_can_list_and_revoke_sessions_from_the_ui():
+    source = _js("tabs/admin.js")
+    assert "Live sessions" in source
+    # The table names the owner and the client rather than a bare user id.
+    assert '["id", "user", "created_at", "expires_at", "client", "actions"]' in source
+    assert "user_email" in source
+    assert "/api/auth/sessions/${row.id}/revoke" in source
+    start = source.index("function sessionsSection(")
+    body = source[start:source.index("\n// ---------- Audit", start)]
+    assert "confirmAction(" in body
+    assert "notify(" in body
+
+
+def test_admin_can_mint_a_password_reset_link_from_the_ui():
+    source = _js("tabs/admin.js")
+    assert "/password-reset`" in source
+    assert "/password-resets/${request.reset_id}/link`" in source
+    # The link points at the reset screen the app already serves.
+    assert "/app?reset=" in source
+    assert 'id: "reset-link"' in source
+    assert "navigator.clipboard.writeText" in source
+    start = source.index("async function resetPasswordLink(")
+    body = source[start:source.index("\nfunction resetLinkCard", start)]
+    assert "confirmAction(" in body
+    assert 'confirmLabel: "Create reset link"' in body
+
+
+def test_reset_links_open_the_reset_screen_with_the_token_filled():
+    # A minted link is a URL, so the app has to consume ?reset= itself.
+    auth = _js("auth.js")
+    start = auth.index("const resetToken =")
+    body = auth[start:auth.index("if (token())", start)]
+    assert 'get("reset")' in body
+    assert "#reset-form input[name=token]" in body
+    assert "showOnly(resetScreen)" in body
+
+
+def test_browser_audit_script_is_committed_and_self_contained():
+    root = Path(__file__).resolve().parent.parent
+    script = root / "scripts" / "browser_audit.py"
+    assert script.exists()
+    source = script.read_text(encoding="utf-8")
+    # It boots its own server against throwaway databases and fails the run.
+    assert "MEDIA_HOUSE_DB" in source and "MEDIA_HOUSE_AUTH_DB" in source
+    assert "tempfile.mkdtemp" in source
+    assert "sys.exit(main())" in source
+    assert "return 1" in source
+    # Every surface the audit claims to cover is actually driven.
+    for marker in ("set_input_files", "Import CSV", "reset-link", "Revoke"):
+        assert marker in source, marker
+
+
+def test_reset_link_action_reloads_through_its_caller():
+    # A caught ReferenceError here only shows up as a "reload is not defined"
+    # failure banner, which the browser audit now also checks for.
+    source = _js("tabs/admin.js")
+    assert "resetPasswordLink(row, resetTarget, reload)" in source
+    assert "async function resetPasswordLink(row, holder, reload)" in source
+    start = source.index("async function resetPasswordLink(")
+    body = source[start:source.index("\nfunction resetLinkCard", start)]
+    assert "reload();" in body

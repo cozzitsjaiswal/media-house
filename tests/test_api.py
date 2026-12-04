@@ -1052,6 +1052,66 @@ class APIHighLevelTest(unittest.TestCase):
             200,
         )
 
+    def test_admin_ui_flows_revoke_sessions_and_mint_reset_links(self):
+        """The two Admin-panel flows, exercised through the endpoints it calls."""
+        admin = self.admin_headers()
+        created = self.client.post(
+            "/api/auth/register",
+            json={
+                "email": "panel-flow@local",
+                "password": "correct-horse",
+                "name": "Panel Flow",
+                "role": "operator",
+            },
+            headers=admin,
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        user_id = created.json()["user"]["id"]
+        login = self.client.post(
+            "/api/auth/login", json={"email": "panel-flow@local", "password": "correct-horse"}
+        )
+        self.assertEqual(login.status_code, 200, login.text)
+        target_token = login.json()["token"]
+
+        # The sessions table reads user_email, so the listing must carry it.
+        rows = self.client.get("/api/auth/sessions", headers=admin).json()
+        mine = [row for row in rows if row["user_email"] == "panel-flow@local"]
+        self.assertEqual(len(mine), 1)
+        self.assertIn("created_at", mine[0])
+
+        revoked = self.client.post(f"/api/auth/sessions/{mine[0]['id']}/revoke", headers=admin)
+        self.assertEqual(revoked.status_code, 204, revoked.text)
+        rows = self.client.get("/api/auth/sessions", headers=admin).json()
+        self.assertEqual([row for row in rows if row["user_email"] == "panel-flow@local"], [])
+        self.assertEqual(
+            self.client.get(
+                "/api/auth/me", headers={"Authorization": f"Bearer {target_token}"}
+            ).status_code,
+            401,
+        )
+
+        # Request a reset, mint the link the panel shows, then redeem it.
+        requested = self.client.post(f"/api/auth/users/{user_id}/password-reset", headers=admin)
+        self.assertEqual(requested.status_code, 202, requested.text)
+        reset_id = requested.json()["reset_id"]
+        minted = self.client.post(f"/api/auth/password-resets/{reset_id}/link", headers=admin)
+        self.assertEqual(minted.status_code, 200, minted.text)
+        reset_token = minted.json()["token"]
+        self.assertTrue(minted.json()["expires_at"])
+
+        accepted = self.client.post(
+            "/api/auth/password-resets/accept",
+            json={"token": reset_token, "password": "fresh-correct-horse"},
+        )
+        self.assertEqual(accepted.status_code, 200, accepted.text)
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/login",
+                json={"email": "panel-flow@local", "password": "fresh-correct-horse"},
+            ).status_code,
+            200,
+        )
+
     def test_admin_password_reset_rolls_back_when_the_audit_write_fails(self):
         headers, _alice = self._two_tenant_fixture()
         user = self._register_user(headers, "audit-reset@local", company_id=1)

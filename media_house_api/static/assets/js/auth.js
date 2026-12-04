@@ -137,6 +137,18 @@ export async function setupSession({ surface, onSignedIn }) {
     });
   }
 
+  // A reset link minted from the admin panel opens this surface directly so
+  // the operator can hand over one clickable URL instead of a bare token.
+  const resetToken = new URLSearchParams(window.location.search).get("reset");
+  const resetTokenField = document.querySelector("#reset-form input[name=token]");
+  if (resetToken && resetTokenField) {
+    resetTokenField.value = resetToken;
+    status("");
+    showOnly(resetScreen);
+    document.querySelector("#reset-form input[name=password]")?.focus();
+    return;
+  }
+
   if (token()) {
     try { await activate(await refreshSession()); }
     catch { clearSession(); signedOut(); }

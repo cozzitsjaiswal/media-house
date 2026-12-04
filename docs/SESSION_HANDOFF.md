@@ -1432,3 +1432,102 @@ errors; the only console entries are Chromium logging the two deliberate 401s.
 coverage. CSV import stays covered at route level rather than through the OS
 file picker, and admin session/password-reset *link* management remains
 API-only.
+
+## 28. Phase 4 addendum — CSV import, admin operability, reproducible browser audit
+
+Branch `feat/phase4-web-ui`. **NOT PUSHED.**
+
+**CSV import end to end.** The Prospects panel posts a real `multipart/form-data`
+file to `POST /api/leads/import` from the page's own `<input type="file">`. The
+endpoint returns counts, and the previous UI threw them away: it showed
+"CSV import completed." and reloaded, so an operator could not tell what an
+import changed. The panel now renders the returned counts as KPI cards in an
+`#import-result` block under the form (`rows_read`, `companies_created`,
+`companies_updated`, `prospects_created`, `prospects_updated`,
+`source_evidence_added`), reports the row/prospect counts in the toast, and
+reloads the prospects table so the imported companies are listed. The section
+subtitle states the real constraint: import is limited to the install-wide
+administrator, because it upserts companies (tenants).
+
+**Admin operability.** Two flows that were API-only are now in the Admin tab,
+built from the same primitives as the rest of the panel (`confirmAction`,
+`api`, `notify`, `showError`, `busy` guarding via `el()`):
+
+- *Live sessions* lists `GET /api/auth/sessions` and revokes through
+  `POST /api/auth/sessions/{id}/revoke`. The table shows the owning account
+  (`user_email`), creation and expiry times, and the network client
+  (`ip · user_agent`). Revocation is confirmed and the table reloads from the
+  server after the call.
+- *Reset password* on a user row drives the documented two-step flow:
+  `POST /api/auth/users/{id}/password-reset` returns a request id (not a
+  credential), then `POST /api/auth/password-resets/{reset_id}/link` mints the
+  single-use token. The UI composes the full URL `/app?reset=<token>` and shows
+  it in a `#reset-link` box with a copy button and the expiry, rather than in a
+  toast that would fade with the credential in it. The app consumes `?reset=`
+  on load: it opens the reset screen with the token prefilled and the password
+  field focused, so the minted link is usable as handed over.
+
+Only an install-wide administrator can mint a link; a company-scoped admin gets
+the API's 403 rendered through `showError` instead of a half-completed flow.
+
+**Reproducible browser audit.** `scripts/browser_audit.py` is committed. One
+command boots uvicorn against throwaway SQLite databases in a temp directory,
+waits for `/api/health`, drives real Chromium through both surfaces, prints a
+PASS/FAIL line per assertion, and exits non-zero if any assertion fails.
+
+```
+.venv/bin/python scripts/browser_audit.py
+# or, with Playwright provided by uv and nothing installed into the venv:
+uv run --with playwright python scripts/browser_audit.py
+```
+
+Options: `--base-url` (audit a running server instead of booting one),
+`--chrome` / `MEDIA_HOUSE_CHROME` (override the binary; by default the newest
+`~/.cache/ms-playwright/chromium-*/chrome-linux*/chrome` is used),
+`--headful`, `--keep` (keep the throwaway databases and print the path).
+
+The audit covers 62 assertions: sign-in rejection and success, the six tabs,
+overview KPIs and health, **CSV import through the real file input with the
+returned counts and the imported rows checked in the table**, prospect search
+empty/filtered states, a status update whose banner survives its reload, draft
+approval exposing dispatch, meeting cancellation with the dialog dismissed then
+confirmed, invoice pay → verify → PAID, the jobs pager, the Admin self-row
+offering only Unlock, inline company editing, **revoking a live session from the
+Admin table**, **minting a reset link and redeeming it in a fresh browser
+context (including signing in with the new password)**, the audit CSV download,
+the banner clearing on tab switch, a forced 401 returning to sign-in with an
+explanation, the header resetting after re-sign-in, no horizontal overflow at
+390 px, and the portal's tabs, prospect list and support ticket — plus no
+unexpected console errors and no uncaught page errors.
+
+One bug was caught only by reading a screenshot of the minted-link panel: the
+reset action called `reload()` from a scope that does not define it, so the
+link appeared and then an "reload is not defined" failure banner replaced the
+toast. The callback is now passed in from the row renderer, and the audit
+asserts that revoking and minting leave no error banner on screen.
+
+Failure behaviour was verified, not assumed: with the import toast deliberately
+broken, the run reported `FAIL import toast reports created prospects` and
+exited 1 (`59/60 checks passed`).
+
+Note found while seeding: `/api/jobs` lists `company_id IS NULL` for an
+install-wide admin rather than every tenant's jobs, so the audit's job row is
+queued by the owner. That is existing API behaviour, unchanged here.
+
+**Verification (actual output).**
+
+| Command | Exit | Result |
+|---|---|---|
+| `.venv/bin/python -m pytest tests/test_web_ui.py -q` | 0 | 21 passed |
+| `.venv/bin/python -m pytest tests -q` | 0 | 319 passed, 51 skipped, 78 subtests passed |
+| `uv run --with playwright python scripts/browser_audit.py` | 0 | 62/62 checks passed |
+| same script with one assertion deliberately broken | 1 | `FAIL import toast reports created prospects`, exit 1 |
+| `git diff --check` | 0 | clean |
+
+New pytest coverage: `test_csv_import_reports_counts_and_rerenders_the_list`,
+`test_admin_can_list_and_revoke_sessions_from_the_ui`,
+`test_admin_can_mint_a_password_reset_link_from_the_ui`,
+`test_reset_links_open_the_reset_screen_with_the_token_filled`,
+`test_browser_audit_script_is_committed_and_self_contained`,
+`test_reset_link_action_reloads_through_its_caller`, and the API-level
+`test_admin_ui_flows_revoke_sessions_and_mint_reset_links`.

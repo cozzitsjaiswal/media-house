@@ -1,4 +1,4 @@
-import { api, actionButton, badge, clear, el, empty, formValues, notify, panel, showError, skeleton, table } from "../common.js";
+import { api, actionButton, badge, clear, el, empty, formValues, kpi, notify, panel, showError, skeleton, table } from "../common.js";
 
 const LEAD_STATUSES = ["new","researched","qualified","approved_to_contact","contacted","replied","meeting_booked","proposal_draft","proposal_sent","negotiation","won","lost","nurture","opted_out","suppressed","blocked","withdrawn","unknown","discovery_complete","draft_ready","outreach_draft"];
 
@@ -6,6 +6,9 @@ export function renderProspects(panel_) {
   clear(panel_);
   const state = { status: "", search: "" };
   const listTarget = el("div", {}, [skeleton(6)]);
+  // The import endpoint reports what it changed; keep it on screen so the
+  // operator can check the counts without reading a toast before it fades.
+  const importResult = el("div", { class: "import-result", id: "import-result", hidden: true });
 
   const filterForm = el("form", { class: "filters", onsubmit: (e) => {
     e.preventDefault();
@@ -22,7 +25,7 @@ export function renderProspects(panel_) {
   panel_.append(
     panel("Prospects", [filterForm, listTarget], [], "Filter by stage or search the loaded page"),
     panel("Create prospect", [createForm(load)], [], "Requires a company ID"),
-    panel("CSV import", [importForm(load)], [], "Validated and imported atomically"),
+    panel("CSV import", [importForm(load, importResult)], [], "Owner-level administrator; validated and imported atomically"),
     panel("Discovery & drafting jobs", [discoverForm(), actionButton("Enqueue prepare_outreach_drafts", onPrepareDrafts, "button")]),
   );
   load();
@@ -83,21 +86,47 @@ function createForm(reload) {
   ]);
 }
 
-function importForm(reload) {
+function importForm(reload, result) {
   return el("form", { class: "inline-form", onsubmit: async (e) => {
     e.preventDefault();
     const file = e.target.elements.file.files[0];
-    if (!file) return;
+    if (!file) { notify("Choose a CSV file to import.", "error", "Import"); return; }
     const body = new FormData();
     body.append("file", file);
     try {
-      await api("/api/leads/import", { method: "POST", body });
-      e.target.reset(); notify("CSV import completed.", "success", "Import"); reload();
+      const summary = await api("/api/leads/import", { method: "POST", body });
+      e.target.reset();
+      result.hidden = false;
+      clear(result).appendChild(importSummary(summary, file.name));
+      notify(importMessage(summary, file.name), "success", "Import");
+      reload();
     } catch (error) { showError(error); }
   } }, [
     el("label", {}, ["CSV file", el("input", { type: "file", name: "file", accept: ".csv,text/csv", required: true })]),
     el("div", { class: "row" }, [el("button", { class: "button", type: "submit", text: "Import CSV" })]),
+    result,
   ]);
+}
+
+// Counts reported by POST /api/leads/import.
+function importSummary(summary, filename) {
+  const cards = [
+    ["Rows read", summary.rows_read],
+    ["Companies created", summary.companies_created],
+    ["Companies updated", summary.companies_updated],
+    ["Prospects created", summary.prospects_created],
+    ["Prospects updated", summary.prospects_updated],
+    ["Evidence added", summary.source_evidence_added],
+  ];
+  return el("div", {}, [
+    el("p", { class: "muted small", text: `Last import: ${filename}` }),
+    el("div", { class: "kpis" }, cards.map(([label, value]) => kpi(label, value ?? 0))),
+  ]);
+}
+
+function importMessage(summary, filename) {
+  return `Imported ${summary.rows_read} rows from ${filename}: `
+    + `${summary.prospects_created} prospects created, ${summary.prospects_updated} updated.`;
 }
 
 function discoverForm() {
