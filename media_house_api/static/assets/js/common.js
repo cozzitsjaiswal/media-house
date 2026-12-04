@@ -149,7 +149,9 @@ export function showError(error) {
 }
 
 export function loading(message = "Loading…") {
-  clear(document.getElementById("global-status"));
+  // Do not touch #global-status here: a reload usually follows a status() call
+  // ("CSV import completed."), and clearing the shared line would wipe it
+  // before the user could read it.
   return el("div", { class: "loading", text: message });
 }
 

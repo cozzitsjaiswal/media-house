@@ -208,3 +208,16 @@ def test_pager_refreshes_in_place_and_no_form_submits_fields_in_the_url():
         assert forms, name
         for tag in forms:
             assert 'method="post"' in tag, f"{name}: {tag}"
+
+
+def test_loading_does_not_clear_the_shared_status_line():
+    common = _js("common.js")
+    # A reload follows most status() calls ("CSV import completed."). If
+    # loading() cleared #global-status, the message would vanish before the
+    # user could read it, which is what the browser file-picker check caught.
+    start = common.index("export function loading(")
+    body = common[start:common.index("}", common.index("return el(\"div\"", start))]
+    assert "clear(" not in body
+    assert 'clear(document.getElementById("global-status"))' not in common
+    # status() still owns the line.
+    assert 'const target = document.getElementById("global-status")' in common
