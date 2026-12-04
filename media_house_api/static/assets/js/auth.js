@@ -126,6 +126,9 @@ export function setupTabs(definitions) {
     });
     panel.hidden = index !== 0;
     button.addEventListener("click", () => {
+      // Status is no longer cleared by loading(), so clear it on navigation
+      // instead of letting another tab's message linger here.
+      status("");
       built.forEach((item) => { item.button.setAttribute("aria-selected", "false"); item.panel.hidden = true; });
       button.setAttribute("aria-selected", "true");
       panel.hidden = false;

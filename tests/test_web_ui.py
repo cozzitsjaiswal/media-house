@@ -221,3 +221,14 @@ def test_loading_does_not_clear_the_shared_status_line():
     assert 'clear(document.getElementById("global-status"))' not in common
     # status() still owns the line.
     assert 'const target = document.getElementById("global-status")' in common
+
+
+def test_tab_switch_clears_the_shared_status_line():
+    # loading() no longer clears #global-status, so navigation has to, or the
+    # previous tab's message would stay on screen under the new tab.
+    auth = _js("auth.js")
+    start = auth.index("export function setupTabs(")
+    body = auth[start:]
+    click = body.index('button.addEventListener("click"')
+    handler = body[click:body.index("});", click)]
+    assert 'status("");' in handler
