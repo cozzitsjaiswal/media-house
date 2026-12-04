@@ -56,6 +56,8 @@ uv run python -m media_house.cli discover import tests/fixtures/discovery_synthe
 
 ## Web UI (Phase 4)
 
+[![CI](https://github.com/cozzitsjaiswal/media-house/actions/workflows/ci.yml/badge.svg)](https://github.com/cozzitsjaiswal/media-house/actions/workflows/ci.yml)
+
 The API serves a zero-build-dependency Web UI directly from
 `media_house_api/static/` (semantic HTML, plain CSS, and vanilla ES modules).
 No Node/npm build step is required in production.
