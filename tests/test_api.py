@@ -3273,6 +3273,33 @@ class APIHighLevelTest(unittest.TestCase):
         bob = {"Authorization": f"Bearer {r.json()['token']}"}
         self.assertEqual(self.client.get(f"/api/meetings/{meeting_id}", headers=bob).status_code, 404)
 
+    def test_portal_requirements_expose_the_document_fields(self):
+        headers, alice = self._two_tenant_fixture()
+        created = self.client.post(
+            "/api/client-requirements",
+            json={
+                "prospect_id": 1,
+                "document_version": 1,
+                "business_problem": {"summary": "Needs a booking flow"},
+                "scope": {},
+                "data_handling": {
+                    "hosting_mode": "UNDECIDED",
+                    "data_categories": [],
+                    "external_processors": [],
+                    "retention": "12 months",
+                    "export_and_deletion": "on request",
+                },
+            },
+            headers=alice,
+        )
+        self.assertEqual(created.status_code, 201)
+        rows = self.client.get(
+            "/api/portal/requirements", params={"client_id": 1}, headers=headers
+        ).json()
+        self.assertEqual(rows[0]["business_problem"], {"summary": "Needs a booking flow"})
+        self.assertEqual(rows[0]["document_version"], 1)
+        self.assertEqual(rows[0]["status"], "DRAFT")
+
     def test_portal_rejects_company_less_non_admin(self):
         headers, alice = self._two_tenant_fixture()
         # A viewer with no company is not an owner: it must not name a client.

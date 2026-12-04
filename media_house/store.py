@@ -2583,7 +2583,25 @@ class MediaHouseStore:
             )
         else:
             cur = self.connection.execute("SELECT * FROM client_requirements ORDER BY document_version DESC")
-        return [self._requirement_row(r) for r in cur.fetchall()]
+        return [self._portal_requirement_row(r) for r in cur.fetchall()]
+
+    @staticmethod
+    def _portal_requirement_row(row: sqlite3.Row) -> dict[str, Any]:
+        """Flatten a requirements row into the client-facing document view.
+
+        The stored row keeps the whole document in ``body_json``; the portal
+        exposes only the fields its response model declares.
+        """
+        d = dict(row)
+        body = json.loads(d.get("body_json") or "{}")
+        return {
+            "id": d["id"],
+            "document_version": d["document_version"],
+            "status": d["status"],
+            "business_problem": body.get("business_problem") or {},
+            "created_by": d["created_by"],
+            "created_at": d["created_at"],
+        }
 
     def list_portal_outages(self, client_id: int | None = None) -> list[dict[str, Any]]:
         if client_id is not None:

@@ -1,6 +1,6 @@
 import { api, apiText, clearSession, clear, el, describeError, status, onUnauthorized, setToken, token, formValues, refreshSession, downloadText } from "./common.js";
 
-export function setupSession({ surface, onSignedIn }) {
+export async function setupSession({ surface, onSignedIn }) {
   const workspace = document.getElementById("workspace");
   const loginScreen = document.getElementById("login-screen");
   const changeScreen = document.getElementById("change-screen");

@@ -7,6 +7,7 @@ concerns stay separable and the CRM schema stays untouched.
 
 from __future__ import annotations
 
+import functools
 import json
 import sqlite3
 import threading
@@ -30,6 +31,23 @@ from .security import (
     now_iso,
     verify_password,
 )
+
+def _serialized(method):
+    """Run one store call under the shared-connection lock.
+
+    Every thread uses the same SQLite connection, and FastAPI runs sync
+    endpoints in a worker pool. Concurrent reads interleave cursors and fail
+    with ``InterfaceError`` or hand one request another's row, so reads take
+    the same re-entrant lock the writes already use.
+    """
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._write_lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
 
 _AUTH_SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -418,6 +436,7 @@ class AuthStore:
             ),
         )
 
+    @_serialized
     def list_audit(
         self,
         *,
@@ -524,6 +543,7 @@ class AuthStore:
             raise ValueError(f"user {email!r} already exists") from None
         return self.get_user(cursor.lastrowid)
 
+    @_serialized
     def get_user_by_email(self, email: str) -> dict | None:
         row = self.connection.execute(
             "SELECT * FROM users WHERE email = ? COLLATE NOCASE",
@@ -531,10 +551,12 @@ class AuthStore:
         ).fetchone()
         return dict(row) if row is not None else None
 
+    @_serialized
     def get_user(self, user_id: int) -> dict | None:
         row = self.connection.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
         return dict(row) if row is not None else None
 
+    @_serialized
     def list_users(
         self,
         company_id: int | None = None,
@@ -671,12 +693,14 @@ class AuthStore:
         session["token"] = token
         return session
 
+    @_serialized
     def get_session(self, session_id: int) -> dict | None:
         row = self.connection.execute(
             "SELECT * FROM sessions WHERE id = ?", (session_id,)
         ).fetchone()
         return dict(row) if row is not None else None
 
+    @_serialized
     def get_session_by_token(self, token: str) -> dict | None:
         row = self.connection.execute(
             "SELECT * FROM sessions WHERE token = ?", (hash_token(token),)
@@ -736,6 +760,7 @@ class AuthStore:
                 self._record_audit(audit)
         return cursor.rowcount
 
+    @_serialized
     def list_sessions(
         self,
         company_id: int | None = None,
@@ -920,18 +945,21 @@ class AuthStore:
         ).fetchone()
         return dict(row)
 
+    @_serialized
     def get_invitation(self, invitation_id: int) -> dict | None:
         row = self.connection.execute(
             "SELECT * FROM invitations WHERE id = ?", (invitation_id,)
         ).fetchone()
         return dict(row) if row is not None else None
 
+    @_serialized
     def get_invitation_by_token(self, token: str) -> dict | None:
         row = self.connection.execute(
             "SELECT * FROM invitations WHERE token_hash = ?", (hash_token(token),)
         ).fetchone()
         return dict(row) if row is not None else None
 
+    @_serialized
     def list_invitations(
         self,
         company_id: int | None = None,
@@ -1110,12 +1138,14 @@ class AuthStore:
         ).fetchone()
         return dict(row)
 
+    @_serialized
     def get_password_reset(self, reset_id: int) -> dict | None:
         row = self.connection.execute(
             "SELECT * FROM password_resets WHERE id = ?", (reset_id,)
         ).fetchone()
         return dict(row) if row is not None else None
 
+    @_serialized
     def get_password_reset_by_token(self, token: str) -> dict | None:
         row = self.connection.execute(
             "SELECT * FROM password_resets WHERE token_hash = ?", (hash_token(token),)
@@ -1183,6 +1213,7 @@ class AuthStore:
 
     # -- authentication ----------------------------------------------------
 
+    @_serialized
     def authenticate(
         self,
         email: str,

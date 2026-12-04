@@ -30,13 +30,16 @@ export function onUnauthorized(listener) {
 }
 
 function errorFrom(response, detail) {
-  const code = detail && typeof detail === "object" ? detail.code : "";
-  const message = detail && typeof detail === "object"
-    ? detail.message
-    : typeof detail === "string" ? detail : "";
+  // API errors are wrapped as {"detail": {code, message}}; plain-text bodies
+  // and already-unwrapped payloads are accepted too.
+  const payload = detail && typeof detail === "object" && "detail" in detail ? detail.detail : detail;
+  const code = payload && typeof payload === "object" ? payload.code : "";
+  const message = payload && typeof payload === "object"
+    ? payload.message
+    : typeof payload === "string" ? payload : "";
   const retryHeader = response.headers.get("Retry-After");
   const retryAfter = retryHeader && /^\d+$/.test(retryHeader.trim()) ? Number(retryHeader) : null;
-  return new ApiFailure(response.status, code, message, retryAfter, detail);
+  return new ApiFailure(response.status, code, message, retryAfter, payload);
 }
 
 export async function api(path, options = {}) {
