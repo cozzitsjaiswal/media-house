@@ -29,7 +29,10 @@ _CONTENT_TYPES = {
 }
 
 _SATELLITE_HEADERS = {
-    "Cache-Control": "public, max-age=3600",
+    # Asset URLs are not content-hashed, so a long max-age can pin a stale
+    # script after a fix ships. Revalidate instead; FileResponse supplies the
+    # ETag/Last-Modified that makes the recheck a 304.
+    "Cache-Control": "no-cache",
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
 }

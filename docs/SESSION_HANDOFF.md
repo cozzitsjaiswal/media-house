@@ -11,7 +11,8 @@
 - **Branch:** `feat/phase4-web-ui` (created from `feat/phase3-live-adapters`, no upstream configured)
 - **Push status: NOT PUSHED.** No remote, merge, or deploy operation was performed.
 - **Base commits present:** `1273779 fix: make outreach adapter failures retryable`, `9bce08b feat: add pluggable outreach delivery and signed webhooks`.
-- **Working tree:** Phase 4 UI work is on this branch and should be committed cleanly before handoff is considered complete.
+- **Working tree:** Phase 4 UI work is committed on this branch (see §26); the
+  tree is clean and the branch remains unpushed.
 - **Separate diverged clone:** `/home/nazarax/Media House` was not modified.
 
 ---
@@ -1289,7 +1290,10 @@ Branch `feat/phase4-web-ui` (from `feat/phase3-live-adapters`). **NOT PUSHED.**
 `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, and a restrictive CSP
 (`default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self';
 img-src 'self' data:; object-src 'none'; frame-ancestors 'none'`).
-Asset responses include `X-Content-Type-Options: nosniff`.
+Asset responses include `X-Content-Type-Options: nosniff` and
+`Cache-Control: no-cache`. Asset URLs are not content-hashed, so the browser
+revalidates against the `FileResponse` ETag/Last-Modified instead of pinning a
+stale script after a fix.
 
 **Auth model.** Browser auth is bearer-token only. The token is stored in
 `sessionStorage` only, never in cookies/localStorage/URL params, and is cleared
@@ -1319,11 +1323,26 @@ use `next_cursor`/`has_more`.
 
 | Command | Exit | Result |
 |---|---|---|
-| `.venv/bin/python -m pytest tests/test_web_ui.py -q` | 0 | 5 passed, 1 warning |
-| `.venv/bin/python -m pytest tests -q` | 0 | 300 passed, 51 skipped, 1 warning, 78 subtests passed |
+| `.venv/bin/python -m pytest tests/test_web_ui.py -q` | 0 | 11 passed, 1 warning |
+| `.venv/bin/python -m pytest tests -q` | 0 | 307 passed, 51 skipped, 1 warning, 78 subtests passed |
 | `git diff --check` | 0 | clean |
 
-**Known gaps.** The UI is intentionally thin over existing APIs; it does not add
-new backend behavior beyond static serving. Browser-level end-to-end/manual
-interaction was not executed in this session; behavior is covered by route and
-pytest verification.
+**Commits on this branch.** `aaa26d7` aligns the tabs with the API contracts;
+`08d23ba` fixes the company form fields and drops dead fallbacks; `0c57f9d`
+makes the UI load (async `setupSession`), serializes `AuthStore` reads, unwraps
+API error messages and fixes the portal requirements 500; `9c93bac` gates row
+actions and moves password change to the signed-in header.
+
+**Browser verification.** A local uvicorn server was driven with real browser
+sessions: login/logout, role-scoped tabs, prospect create/search/status, CSV
+import, discovery enqueue, outreach approve/dispatch, every pipeline create and
+transition (meeting, requirement approve, proposal approve, invoice pay →
+verify → PAID, support ticket, renewal), job cancel/retry, admin company/user
+invite/role/audit export, client portal tabs, portal support ticket, invitation
+acceptance, password reset redemption, and password change on both surfaces.
+
+**Known gaps.** The UI is intentionally thin over existing APIs. Browser
+interaction is manual only; automated coverage is route/pytest level. Paths not
+exercised in the browser: OS file-picker selection for CSV import (the form was
+driven with a generated `File`), and the admin session/password-reset *link*
+management screens, which remain API-only.

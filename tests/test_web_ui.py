@@ -54,6 +54,9 @@ def test_static_assets_load_with_expected_types_and_headers():
             response = client.get(path)
             assert response.status_code == 200, f"{path}: {response.text}"
             assert response.headers.get("x-content-type-options") == "nosniff"
+            # Unversioned asset URLs must revalidate so a shipped fix is not
+            # masked by a stale browser cache.
+            assert "no-cache" in response.headers.get("cache-control", "").lower()
             content_type = response.headers.get("content-type", "")
             if path.endswith(".css"):
                 assert "text/css" in content_type
