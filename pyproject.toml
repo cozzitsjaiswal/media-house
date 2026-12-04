@@ -24,5 +24,13 @@ api = ["fastapi>=0.110", "uvicorn[standard]>=0.29", "pydantic>=2.7"]
 [tool.setuptools.packages.find]
 include = ["media_house*"]
 
+[tool.setuptools.package-data]
+media_house_api = [
+    "static/*.html",
+    "static/assets/css/*.css",
+    "static/assets/js/*.js",
+    "static/assets/js/tabs/*.js",
+]
+
 [dependency-groups]
 dev = ["pytest", "httpx"]

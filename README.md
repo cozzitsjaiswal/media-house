@@ -54,6 +54,31 @@ uv run media-house --db .media_house/demo.sqlite3 package-list
 uv run python -m media_house.cli discover import tests/fixtures/discovery_synthetic.json
 ```
 
+## Web UI (Phase 4)
+
+The API serves a zero-build-dependency Web UI directly from
+`media_house_api/static/` (semantic HTML, plain CSS, and vanilla ES modules).
+No Node/npm build step is required in production.
+
+- **Operator Command Center:** `GET /app`
+- **Client Portal:** `GET /portal`
+- **Static assets:** `GET /assets/...`
+
+Authentication is bearer-token only. The browser keeps the token in
+`sessionStorage` (never cookies, localStorage, or URL query parameters) and
+clears it on logout or a `401` response. The UI uses `fetch` with
+`Authorization: Bearer ...` and renders dynamic data through DOM text APIs
+(no `innerHTML` sinks).
+
+The Operator Command Center includes overview KPIs, prospects/discovery,
+outreach queue approve/dispatch, pipeline operations, an autonomous jobs
+monitor (retry/cancel), and an admin-only area for companies, users, and auth
+audit CSV export. The Client Portal is company-scoped and reads/writes only the
+portal and support endpoints exposed to client users.
+
+These routes are additive: the existing `GET /` JSON response and all `/api/*`
+endpoints keep their previous behavior.
+
 The CLI defaults to `.media_house/media_house.sqlite3` and creates local state
 only when a database-backed command is run. Discovery planning, saved-result
 preview, and the synthetic finder path remain offline; network access still

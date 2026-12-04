@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Media House · Client Portal</title>
+  <link rel="stylesheet" href="/assets/css/app.css">
+</head>
+<body data-surface="portal">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">MH</span>
+      <div><strong>Media House</strong><small>Client Portal</small></div>
+    </div>
+    <nav class="topnav" aria-label="Primary">
+      <a href="/app">Command Center</a>
+      <a href="/portal">Client Portal</a>
+    </nav>
+    <div class="session" id="session-area">
+      <span id="session-name" class="muted">Signed out</span>
+      <button type="button" id="logout-button" class="button ghost" hidden>Log out</button>
+    </div>
+  </header>
+  <main id="app-main" class="shell">
+    <section class="panel auth-card" id="login-screen" aria-labelledby="portal-login-title">
+      <h1 id="portal-login-title">Client sign in</h1>
+      <p class="muted">Use your assigned Media House account. Access is limited to your company.</p>
+      <form id="login-form" class="stack">
+        <label>Email <input name="email" type="email" autocomplete="username" required></label>
+        <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+        <div class="row"><button class="button primary" type="submit">Sign in</button></div>
+      </form>
+      <div class="auth-links"><button type="button" class="link-button" id="show-change">Change your password</button></div>
+    </section>
+    <section class="panel auth-card" id="change-screen" aria-labelledby="portal-change-title" hidden>
+      <h1 id="portal-change-title">Change password</h1>
+      <form id="change-form" class="stack">
+        <label>Current password <input name="current_password" type="password" required autocomplete="current-password"></label>
+        <label>New password <input name="new_password" type="password" minlength="8" maxlength="128" required autocomplete="new-password"></label>
+        <div class="row"><button class="button primary" type="submit">Change password</button><button type="button" class="button ghost back-to-login">Back</button></div>
+      </form>
+    </section>
+    <div id="workspace" hidden>
+      <div class="workspace-head"><div><h1>Your account</h1><p class="muted" id="welcome-line"></p></div></div>
+      <div id="global-status" class="status" role="status" aria-live="polite" hidden></div>
+      <div id="tabs" class="tabs" role="tablist" aria-label="Client portal sections"></div>
+      <div id="tab-panels"></div>
+    </div>
+  </main>
+  <script type="module" src="/assets/js/portal.js"></script>
+</body>
+</html>

@@ -1,0 +1,170 @@
+"""Tests for the Phase 4 static web UI."""
+
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from test_api import _app  # noqa: E402
+
+
+STATIC_ASSETS = [
+    "/assets/css/app.css",
+    "/assets/js/app.js",
+    "/assets/js/portal.js",
+    "/assets/js/common.js",
+    "/assets/js/auth.js",
+    "/assets/js/tabs/overview.js",
+    "/assets/js/tabs/prospects.js",
+    "/assets/js/tabs/outreach.js",
+    "/assets/js/tabs/pipeline.js",
+    "/assets/js/tabs/jobs.js",
+    "/assets/js/tabs/admin.js",
+]
+
+
+def _client():
+    client, tmp = _app()
+    return client, tmp
+
+
+def test_app_and_portal_routes_serve_html_with_security_headers():
+    client, tmp = _client()
+    with tmp:
+        for path in ("/app", "/portal"):
+            response = client.get(path)
+            assert response.status_code == 200, response.text
+            assert "text/html" in response.headers["content-type"]
+            assert "no-store" in response.headers["cache-control"].lower()
+            assert response.headers.get("x-content-type-options") == "nosniff"
+            assert response.headers.get("x-frame-options") == "DENY"
+            csp = response.headers.get("content-security-policy", "")
+            assert "default-src 'self'" in csp
+            assert "script-src 'self'" in csp
+            assert "object-src 'none'" in csp
+
+
+def test_static_assets_load_with_expected_types_and_headers():
+    client, tmp = _client()
+    with tmp:
+        for path in STATIC_ASSETS:
+            response = client.get(path)
+            assert response.status_code == 200, f"{path}: {response.text}"
+            assert response.headers.get("x-content-type-options") == "nosniff"
+            content_type = response.headers.get("content-type", "")
+            if path.endswith(".css"):
+                assert "text/css" in content_type
+            if path.endswith(".js"):
+                assert "javascript" in content_type
+
+
+def test_existing_root_and_api_routes_are_untouched():
+    client, tmp = _client()
+    with tmp:
+        root = client.get("/")
+        assert root.status_code == 200
+        body = root.json()
+        assert body["service"] == "Media House API"
+        assert body["version"] == "0.1.0"
+        assert "docs" in body
+
+        health = client.get("/api/health")
+        assert health.status_code == 200
+        assert health.json()["status"] == "ok"
+
+
+def test_html_has_no_inline_script_or_unsafe_token_url_patterns():
+    client, tmp = _client()
+    with tmp:
+        for path in ("/app", "/portal"):
+            html = client.get(path).text
+            assert "<script>" not in html.lower()
+            assert "javascript:" not in html.lower()
+            assert "onerror=" not in html.lower()
+            assert "onload=" not in html.lower()
+            assert "localstorage" not in html.lower()
+            assert re.search(r"token=[^&\s\"']+", html, flags=re.I) is None
+            assert 'src="/assets/js/' in html
+
+
+def test_static_asset_path_traversal_is_rejected():
+    client, tmp = _client()
+    with tmp:
+        response = client.get("/assets/../app.html")
+        assert response.status_code in {404, 400}
+
+
+def _js(relative: str) -> str:
+    root = Path(__file__).resolve().parent.parent
+    return (root / "media_house_api" / "static" / "assets" / "js" / relative).read_text(encoding="utf-8")
+
+
+def test_prospects_tab_matches_prospect_contract():
+    source = _js("tabs/prospects.js")
+    assert "lead_status" in source
+    assert "body: JSON.stringify({ lead_status: select.value })" in source
+    assert "method: \"POST\"" in source
+    assert 'method: "PATCH"' not in source
+    # GET /api/prospects is a plain array, not a cursor page.
+    assert "withCursor" not in source
+    assert "applyPage" not in source
+    # Creating a prospect requires the numeric company_id.
+    assert 'labelInput("company_id", "Company ID", true, "number")' in source
+    assert "body.company_id = Number(body.company_id)" in source
+
+
+def test_jobs_tab_uses_attempts_field():
+    source = _js("tabs/jobs.js")
+    assert "row.attempts" in source
+    assert "attempt_count" not in source
+
+
+def test_pipeline_tab_matches_pipeline_contracts():
+    source = _js("tabs/pipeline.js")
+    # Meetings are addressed by prospect, not company, and require an offset-aware timestamp.
+    assert '["id", "prospect_id", "title", "status", "scheduled_at"]' in source
+    assert 'input("prospect_id", "Prospect ID", true, "number")' in source
+    assert "datetime-local" not in source
+    assert "+05:30" in source
+    # Requirements are stored as a full document, not a title/description pair.
+    assert "document_version" in source
+    assert "business_problem" in source
+    assert "data_handling" in source
+    assert "hosting_mode" in source
+    # Proposals/invoices/renewals use the real foreign keys and columns.
+    assert "total_amount" not in source
+    assert "invoice_number" not in source
+    assert "renewal_date" not in source
+    assert "renewal_due" in source
+    assert "expected_value" in source
+    # POST /invoices/{id}/pay requires a JSON object body.
+    assert '"Invoice marked paid.", {})' in source
+
+
+def test_admin_tab_matches_auth_contracts():
+    source = _js("tabs/admin.js")
+    assert 'table(["occurred_at", "action", "actor"]' in source
+    assert "actor_email" not in source
+    assert "outcome" not in source
+    assert "row.active" in source
+    assert "is_active" not in source
+    assert '["admin", "operator", "viewer"]' in source
+    assert '"client"' not in source
+    assert '["operator", "viewer"]' in source
+
+
+def test_portal_tab_uses_explicit_client_scope_and_portal_columns():
+    source = _js("portal.js")
+    # /api/auth/me has no client_id, so the portal must resolve the scope itself.
+    assert "user.client_id" not in source
+    assert 'CLIENT_PARAM = "client_id"' in source
+    assert "URLSearchParams" in source
+    assert '["id", "company_name", "lead_status", "region"]' in source
+    assert '"geography"' not in source
+    assert '["id", "document_version", "status"]' in source
+    assert '"invoice_number"' not in source
+    assert '"total_amount"' not in source
+    assert '["id", "subject", "status", "created_at"]' in source

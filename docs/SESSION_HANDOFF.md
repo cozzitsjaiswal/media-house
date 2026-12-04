@@ -1,22 +1,18 @@
 # Session Handoff — Media House
 
-**Purpose:** Resume checkpoint after **Phase 10B (meeting lifecycle hardening)**.
-Phase 10 is committed; Phase 10B is uncommitted in the working tree.
+**Purpose:** Resume checkpoint after **Phase 4 (static Web UI)** on
+`feat/phase4-web-ui`.
 
 ---
 
 ## 1. Exact repository, branch and commit
 
 - **Canonical repository:** `/home/nazarax/media-house`
-- **Branch:** `fix/p8-workflow-increment` (no upstream configured)
+- **Branch:** `feat/phase4-web-ui` (created from `feat/phase3-live-adapters`, no upstream configured)
 - **Push status: NOT PUSHED.** No remote, merge, or deploy operation was performed.
-- **HEAD (verified):** `79a5467` — "P10: customer meetings - tenant-scoped
-  records with a validated lifecycle"
-- **Working tree:** Phase 10B uncommitted — `media_house/store.py`,
-  `media_house_api/routers/meetings.py`, `tests/test_api.py`, `README.md`,
-  and this file.
+- **Base commits present:** `1273779 fix: make outreach adapter failures retryable`, `9bce08b feat: add pluggable outreach delivery and signed webhooks`.
+- **Working tree:** Phase 4 UI work is on this branch and should be committed cleanly before handoff is considered complete.
 - **Separate diverged clone:** `/home/nazarax/Media House` was not modified.
-- No stash entries, no commits, no push, no branch switch, no reset/clean.
 
 ---
 
@@ -1279,3 +1275,55 @@ webhook routers, settings, schemas, docs and tests.
   invoice amount/currency and UTR before a single PAID transition and audit.
   Both endpoints reject unsigned/badly signed requests (401) and fail closed
   (503) when their secret is absent.
+
+---
+
+## 26. Phase 4 — static Web UI
+
+Branch `feat/phase4-web-ui` (from `feat/phase3-live-adapters`). **NOT PUSHED.**
+
+**Routes.** FastAPI serves a zero-build-dependency UI from
+`media_house_api/static/`: `GET /app` (Operator Command Center), `GET /portal`
+(Client Portal), and `GET /assets/{path}` for static CSS/JS. HTML responses use
+`Cache-Control: no-store`, `X-Content-Type-Options: nosniff`,
+`Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, and a restrictive CSP
+(`default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self';
+img-src 'self' data:; object-src 'none'; frame-ancestors 'none'`).
+Asset responses include `X-Content-Type-Options: nosniff`.
+
+**Auth model.** Browser auth is bearer-token only. The token is stored in
+`sessionStorage` only, never in cookies/localStorage/URL params, and is cleared
+on logout or a `401` response. UI requests use `Authorization: Bearer ...`.
+The UI displays clean handling for `401/403/404/429`, including `Retry-After`.
+
+**Operator Command Center.** Login, password change, invite acceptance, and
+password-reset acceptance are POST JSON flows. Tabs cover overview KPIs/health,
+prospects/discovery (list/filter/create, CSV import, status update,
+`discover_leads` and `prepare_outreach_drafts` enqueue), outreach queue
+(approve/dispatch), pipeline ops (meetings, requirements approve, proposals
+approve, invoices pay/verify, support tickets, renewals), autonomous jobs
+monitor with pagination/retry/cancel, and admin-only companies/users/auth audit
+with CSV export.
+
+**Client Portal.** Company-scoped client view backed by `/api/portal/prospects`,
+`/api/portal/proposals`, `/api/portal/invoices`, `/api/portal/requirements`,
+`/api/portal/outages`, and support ticket submission through
+`POST /api/support-tickets`.
+
+**Safety/UX.** Dynamic data is rendered with DOM text APIs and `textContent`;
+no `innerHTML`/`outerHTML`/`document.write` sinks are used in static sources.
+The layout is responsive and has loading/empty/error states. Paginated views
+use `next_cursor`/`has_more`.
+
+**Verification (actual output).**
+
+| Command | Exit | Result |
+|---|---|---|
+| `.venv/bin/python -m pytest tests/test_web_ui.py -q` | 0 | 5 passed, 1 warning |
+| `.venv/bin/python -m pytest tests -q` | 0 | 300 passed, 51 skipped, 1 warning, 78 subtests passed |
+| `git diff --check` | 0 | clean |
+
+**Known gaps.** The UI is intentionally thin over existing APIs; it does not add
+new backend behavior beyond static serving. Browser-level end-to-end/manual
+interaction was not executed in this session; behavior is covered by route and
+pytest verification.
