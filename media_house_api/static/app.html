@@ -41,7 +41,7 @@
 
     <section class="panel auth-card" id="invite-screen" aria-labelledby="invite-title" hidden>
       <h1 id="invite-title">Accept invitation</h1>
-      <form id="invite-form" class="stack">
+      <form id="invite-form" class="stack" method="post">
         <label>Invitation token <input name="token" required autocomplete="off"></label>
         <label>New password <input name="password" type="password" minlength="8" maxlength="128" required autocomplete="new-password"></label>
         <div class="row"><button class="button primary" type="submit">Create account</button><button type="button" class="button ghost back-to-login">Back</button></div>
@@ -50,7 +50,7 @@
 
     <section class="panel auth-card" id="reset-screen" aria-labelledby="reset-title" hidden>
       <h1 id="reset-title">Set a new password</h1>
-      <form id="reset-form" class="stack">
+      <form id="reset-form" class="stack" method="post">
         <label>Reset token <input name="token" required autocomplete="off"></label>
         <label>New password <input name="password" type="password" minlength="8" maxlength="128" required autocomplete="new-password"></label>
         <div class="row"><button class="button primary" type="submit">Set password</button><button type="button" class="button ghost back-to-login">Back</button></div>
@@ -59,7 +59,7 @@
 
     <section class="panel auth-card" id="change-screen" aria-labelledby="change-title" hidden>
       <h1 id="change-title">Change password</h1>
-      <form id="change-form" class="stack">
+      <form id="change-form" class="stack" method="post">
         <label>Current password <input name="current_password" type="password" required autocomplete="current-password"></label>
         <label>New password <input name="new_password" type="password" minlength="8" maxlength="128" required autocomplete="new-password"></label>
         <div class="row"><button class="button primary" type="submit">Change password</button><button type="button" class="button ghost back-to-login">Back</button></div>

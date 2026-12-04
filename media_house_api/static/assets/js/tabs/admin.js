@@ -95,7 +95,7 @@ function auditSection() {
       const rows = applyPage(state, data);
       // Audit rows carry the event time, action and actor.
       clear(target).appendChild(rows.length ? table(["occurred_at", "action", "actor"], rows, (name, row) => row[name] ?? "—") : empty("No audit events."));
-      page.replaceWith(pager(state, load));
+      page.refresh();
     } catch (error) { clear(target); showError(error); }
   }
   async function exportCsv() {

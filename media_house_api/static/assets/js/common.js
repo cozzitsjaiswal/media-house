@@ -187,27 +187,35 @@ export function pager(state, load) {
   const previous = el("button", { type: "button", class: "button ghost", text: "Previous" });
   const next = el("button", { type: "button", class: "button ghost", text: "Next" });
   const label = el("span", { class: "muted" });
-  const history = state.history || (state.history = [null]);
-  function render(hasMore) {
-    clear(wrap);
-    previous.disabled = history.length <= 1;
-    next.disabled = !hasMore;
-    label.textContent = `Page ${history.length}`;
-    wrap.append(previous, label, next);
+  // Read the trail from state on every use: callers reset state.history when
+  // they restart from the first page, so a captured array would go stale.
+  function trail() {
+    return Array.isArray(state.history) && state.history.length ? state.history : [null];
+  }
+  // Build the controls once and update them in place. Replacing the node from
+  // a load callback would leave the displayed pager detached and frozen.
+  function render() {
+    previous.disabled = trail().length <= 1;
+    next.disabled = !state.hasMore;
+    label.textContent = `Page ${trail().length}`;
   }
   previous.addEventListener("click", () => {
-    if (history.length <= 1) return;
-    history.pop();
-    state.cursor = history[history.length - 1];
+    const pages = trail();
+    if (pages.length <= 1) return;
+    pages.pop();
+    state.cursor = pages[pages.length - 1];
     load();
   });
   next.addEventListener("click", () => {
     if (!state.nextCursor) return;
+    const pages = trail();
     state.cursor = state.nextCursor;
-    history.push(state.cursor);
+    pages.push(state.cursor);
     load();
   });
-  render(Boolean(state.hasMore));
+  wrap.append(previous, label, next);
+  wrap.refresh = render;
+  render();
   return wrap;
 }
 

@@ -20,7 +20,7 @@ export function renderJobs(panel) {
       listTarget.appendChild(state.items.length
         ? table(["ID", "Type", "Status", "Attempts", "Last error", "Actions"], state.items, (name, row) => cell(name, row, load))
         : empty("No jobs queued."));
-      page.replaceWith(pager(state, load));
+      page.refresh();
     } catch (error) { clear(listTarget); showError(error); }
   }
 }

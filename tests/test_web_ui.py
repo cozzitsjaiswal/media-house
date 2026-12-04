@@ -185,3 +185,26 @@ def test_portal_tab_uses_explicit_client_scope_and_portal_columns():
     assert '"invoice_number"' not in source
     assert '"total_amount"' not in source
     assert '["id", "subject", "status", "created_at"]' in source
+
+
+def test_pager_refreshes_in_place_and_no_form_submits_fields_in_the_url():
+    common = _js("common.js")
+    # One stable pager node that recomputes its controls, instead of a new node
+    # per load that leaves the attached pager frozen on page 1.
+    assert "wrap.refresh = render" in common
+    assert "function render()" in common
+    assert "wrap.append(previous, label, next)" in common
+    for relative in ("tabs/admin.js", "tabs/jobs.js"):
+        source = _js(relative)
+        assert "page.refresh();" in source, relative
+        assert "replaceWith(pager(" not in source, relative
+
+    # A failure to load the page script must not turn a form submit into a GET
+    # that puts passwords or invitation tokens in the query string.
+    root = Path(__file__).resolve().parent.parent / "media_house_api" / "static"
+    for name in ("app.html", "portal.html"):
+        html = (root / name).read_text(encoding="utf-8")
+        forms = re.findall(r"<form\b[^>]*>", html, flags=re.I)
+        assert forms, name
+        for tag in forms:
+            assert 'method="post"' in tag, f"{name}: {tag}"

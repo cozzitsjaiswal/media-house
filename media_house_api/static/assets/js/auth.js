@@ -58,9 +58,6 @@ export async function setupSession({ surface, onSignedIn }) {
     status("Signing in…");
     try {
       const body = formValues(event.target);
-      if (surface === "operator" && !/^(operator|admin)$/i.test(body.email || "")) {
-        // Email role is not inferred here; the API enforces permissions.
-      }
       const result = await api("/api/auth/login", { method: "POST", body: JSON.stringify(body) });
       setToken(result.token);
       await activate(result.user);
