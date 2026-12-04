@@ -16,7 +16,9 @@ setupSession({
       { title: "Pipeline Ops", render: renderPipeline },
       { title: "Autonomous Jobs", render: renderJobs },
     ];
-    if (user.role === "admin") definitions.push({ title: "Admin", render: renderAdmin });
+    // The admin tab needs the signed-in user so it can hide actions the API
+    // refuses on your own account (self role/activation changes).
+    if (user.role === "admin") definitions.push({ title: "Admin", render: (panel) => renderAdmin(panel, user) });
     setupTabs(definitions);
   },
 });
