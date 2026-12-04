@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import re
 import sys
 from pathlib import Path
@@ -335,6 +336,24 @@ def test_browser_audit_script_is_committed_and_self_contained():
     # Every surface the audit claims to cover is actually driven.
     for marker in ("set_input_files", "Import CSV", "reset-link", "Revoke"):
         assert marker in source, marker
+
+
+def test_audit_resolves_chromium_from_playwright_browsers_path(tmp_path, monkeypatch):
+    """CI installs the browser into PLAYWRIGHT_BROWSERS_PATH, not ~/.cache."""
+    root = Path(__file__).resolve().parent.parent
+    spec = importlib.util.spec_from_file_location(
+        "browser_audit_under_test", root / "scripts" / "browser_audit.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    chrome = tmp_path / "chromium-9999" / "chrome-linux64" / "chrome"
+    chrome.parent.mkdir(parents=True)
+    chrome.write_text("", encoding="utf-8")
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp_path))
+    monkeypatch.delenv("MEDIA_HOUSE_CHROME", raising=False)
+
+    assert module.resolve_chrome(None) == str(chrome)
 
 
 def test_reset_link_action_reloads_through_its_caller():

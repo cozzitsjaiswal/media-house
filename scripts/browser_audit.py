@@ -129,9 +129,19 @@ def resolve_chrome(explicit: str | None) -> str | None:
         return explicit
     if os.environ.get("MEDIA_HOUSE_CHROME"):
         return os.environ["MEDIA_HOUSE_CHROME"]
-    pattern = os.path.expanduser("~/.cache/ms-playwright/chromium-*/chrome-linux*/chrome")
-    candidates = sorted(glob.glob(pattern), reverse=True)
-    return candidates[0] if candidates else None
+    # Follow PLAYWRIGHT_BROWSERS_PATH when it is set (CI caches the browsers
+    # there); otherwise use Playwright's own Linux default. Newer builds ship
+    # as chrome-linux64/chrome, older ones as chrome-linux/chrome.
+    roots = []
+    if os.environ.get("PLAYWRIGHT_BROWSERS_PATH"):
+        roots.append(os.environ["PLAYWRIGHT_BROWSERS_PATH"])
+    roots.append(os.path.expanduser("~/.cache/ms-playwright"))
+    for root in roots:
+        pattern = os.path.join(root, "chromium-*", "chrome-linux*", "chrome")
+        candidates = sorted(glob.glob(pattern), reverse=True)
+        if candidates:
+            return candidates[0]
+    return None
 
 
 def free_port() -> int:
