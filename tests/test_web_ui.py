@@ -120,6 +120,18 @@ def test_jobs_tab_uses_attempts_field():
     source = _js("tabs/jobs.js")
     assert "row.attempts" in source
     assert "attempt_count" not in source
+    # Actions are only offered where the API accepts them.
+    assert 'state === "failed" || state === "dead_letter"' in source
+    assert 'state === "queued" || state === "running"' in source
+
+
+def test_outreach_tab_shows_recorded_approval():
+    source = _js("tabs/outreach.js")
+    # Draft rows keep status=PENDING_APPROVAL; approval lives in approved_at.
+    assert "row.approved_at" in source
+    assert '"Approved"' in source
+    # Approved drafts offer dispatch; unapproved ones offer approval.
+    assert "const approved = Boolean(row.approved_at)" in source
 
 
 def test_pipeline_tab_matches_pipeline_contracts():
@@ -142,6 +154,8 @@ def test_pipeline_tab_matches_pipeline_contracts():
     assert "expected_value" in source
     # POST /invoices/{id}/pay requires a JSON object body.
     assert '"Invoice marked paid.", {})' in source
+    # A settled invoice no longer offers pay/verify.
+    assert 'row.status === "PENDING"' in source
 
 
 def test_admin_tab_matches_auth_contracts():

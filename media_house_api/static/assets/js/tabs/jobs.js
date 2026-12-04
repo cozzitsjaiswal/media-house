@@ -31,14 +31,21 @@ function cell(name, row, reload) {
   if (name === "Status") return badge(row.status);
   if (name === "Attempts") return `${row.attempts ?? 0}/${row.max_attempts ?? "—"}`;
   if (name === "Last error") return row.last_error ? String(row.last_error).slice(0, 120) : "—";
-  return el("div", { class: "row" }, [
-    actionButton("Retry", async () => {
+  // Retry only applies to failed/dead-lettered jobs; cancel only to jobs that
+  // can still run, so the row never offers an action the API will refuse.
+  const state = String(row.status || "").toLowerCase();
+  const actions = [];
+  if (state === "failed" || state === "dead_letter") {
+    actions.push(actionButton("Retry", async () => {
       try { await api(`/api/jobs/${row.id}/retry`, { method: "POST" }); status("Job retried.", "success"); reload(); }
       catch (error) { showError(error); }
-    }),
-    actionButton("Cancel", async () => {
+    }));
+  }
+  if (state === "queued" || state === "running") {
+    actions.push(actionButton("Cancel", async () => {
       try { await api(`/api/jobs/${row.id}/cancel`, { method: "POST" }); status("Job cancelled.", "success"); reload(); }
       catch (error) { showError(error); }
-    }, "button small danger"),
-  ]);
+    }, "button small danger"));
+  }
+  return actions.length ? el("div", { class: "row" }, actions) : "—";
 }

@@ -4,12 +4,12 @@ export function renderPipeline(panel) {
   clear(panel);
   const sections = [
     ["Meetings", "/api/meetings", ["id", "prospect_id", "title", "status", "scheduled_at"], meetingCreate],
-    ["Client requirements", "/api/client-requirements", ["id", "prospect_id", "document_version", "status"], requirementCreate, (row, reload) => actionButton("Approve", () => postAction(`/api/client-requirements/${row.id}/approve`, reload, "Requirement approved."))],
-    ["Proposals", "/api/proposals", ["id", "prospect_id", "title", "status"], proposalCreate, (row, reload) => actionButton("Approve", () => postAction(`/api/proposals/${row.id}/approve`, reload, "Proposal approved."))],
-    ["Invoices", "/api/invoices", ["id", "proposal_id", "amount", "currency", "status"], invoiceCreate, (row, reload) => el("div", { class: "row" }, [
+    ["Client requirements", "/api/client-requirements", ["id", "prospect_id", "document_version", "status"], requirementCreate, (row, reload) => (row.status === "APPROVED" || row.status === "SUPERSEDED" ? "—" : actionButton("Approve", () => postAction(`/api/client-requirements/${row.id}/approve`, reload, "Requirement approved.")))],
+    ["Proposals", "/api/proposals", ["id", "prospect_id", "title", "status"], proposalCreate, (row, reload) => (row.status === "APPROVED" ? "—" : actionButton("Approve", () => postAction(`/api/proposals/${row.id}/approve`, reload, "Proposal approved.")))],
+    ["Invoices", "/api/invoices", ["id", "proposal_id", "amount", "currency", "status"], invoiceCreate, (row, reload) => row.status === "PENDING" ? el("div", { class: "row" }, [
       actionButton("Pay", () => postAction(`/api/invoices/${row.id}/pay`, reload, "Invoice marked paid.", {})),
       actionButton("Verify", () => postAction(`/api/invoices/${row.id}/verify`, reload, "Invoice verified.")),
-    ])],
+    ]) : "—"],
     ["Support tickets", "/api/support-tickets", ["id", "subject", "priority", "status"], supportCreate],
     ["Renewals", "/api/renewals", ["id", "invoice_id", "proposal_id", "company_name", "expected_value", "currency", "status", "renewal_due"], renewalCreate],
   ];

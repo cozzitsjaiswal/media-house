@@ -3,7 +3,8 @@ import { api, clear, el, empty, loading, showError, status, table, badge } from 
 export function renderOverview(panel) {
   clear(panel);
   const kpis = el("div", { class: "kpis" });
-  const health = el("div", { class: "health", id: "health-status", text: "Checking health…" });
+  // The header already owns #health-status; this panel shows its own copy.
+  const health = el("div", { class: "health", text: "Checking health…" });
   const healthBox = el("div", { class: "panel" }, [el("div", { class: "section-head" }, [el("h2", { text: "Live health" })]), health]);
   const pipelineBox = el("div", { class: "panel" }, [el("h2", { text: "Pipeline stages" }), loading()]);
   const revenueBox = el("div", { class: "panel" }, [el("h2", { text: "Revenue" }), loading()]);
@@ -23,6 +24,11 @@ export function renderOverview(panel) {
       clear(health);
       health.textContent = `${healthResult.status} · ${healthResult.time}`;
       health.dataset.state = healthResult.status === "ok" ? "ok" : "bad";
+      const headerHealth = document.getElementById("health-status");
+      if (headerHealth) {
+        headerHealth.textContent = health.textContent;
+        headerHealth.dataset.state = health.dataset.state;
+      }
       clear(pipelineBox).appendChild(el("h2", { text: "Pipeline stages" }));
       pipelineBox.appendChild(pipeline.stages?.length
         ? table(["Stage", "Count", "Value"], pipeline.stages, (name, row) =>

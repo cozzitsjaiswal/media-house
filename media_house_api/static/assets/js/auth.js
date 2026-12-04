@@ -5,6 +5,7 @@ export async function setupSession({ surface, onSignedIn }) {
   const loginScreen = document.getElementById("login-screen");
   const changeScreen = document.getElementById("change-screen");
   const logout = document.getElementById("logout-button");
+  const changeLink = document.getElementById("show-change");
   const name = document.getElementById("session-name");
   const welcome = document.getElementById("welcome-line");
   const inviteScreen = document.getElementById("invite-screen");
@@ -21,6 +22,9 @@ export async function setupSession({ surface, onSignedIn }) {
       workspace.hidden = true;
       logout.hidden = true;
     }
+    // Changing a password needs the caller's bearer token, so the entry point
+    // only exists while signed in.
+    if (changeLink) changeLink.hidden = Boolean(screen);
   }
 
   async function activate(user) {
@@ -69,14 +73,16 @@ export async function setupSession({ surface, onSignedIn }) {
     try {
       await api("/api/auth/password-change", { method: "POST", body: JSON.stringify(formValues(event.target)) });
       event.target.reset();
+      showOnly(null);
       status("Password changed. Other sessions were signed out.", "success");
     } catch (error) { status(describeError(error), "error"); }
   });
 
   document.querySelectorAll(".back-to-login").forEach((button) => {
-    button.addEventListener("click", () => showOnly(loginScreen));
+    // Signed-in flows (password change) return to the workspace.
+    button.addEventListener("click", () => showOnly(token() ? null : loginScreen));
   });
-  document.getElementById("show-change")?.addEventListener("click", () => showOnly(changeScreen));
+  changeLink?.addEventListener("click", () => showOnly(changeScreen));
 
   if (surface === "operator") {
     const invite = document.getElementById("invite-form");
