@@ -1257,6 +1257,7 @@ class MediaHouseStore:
         if sets:
             sets.append("updated_at = ?")
             args.append(utc_now())
+            args.append(company_id)
             self.connection.execute(
                 f"UPDATE companies SET {', '.join(sets)} WHERE id = ?", args
             )
@@ -2604,13 +2605,20 @@ class MediaHouseStore:
         }
 
     def list_portal_outages(self, client_id: int | None = None) -> list[dict[str, Any]]:
+        # The row mapper reports the owning company, so the company name has to
+        # be joined in rather than read off the draft table.
+        sql = """
+            SELECT d.*, c.name AS company_name
+            FROM outreach_drafts d
+            JOIN prospects p ON p.id = d.prospect_id
+            JOIN companies c ON c.id = p.company_id
+        """
+        params: list[Any] = []
         if client_id is not None:
-            cur = self.connection.execute(
-                "SELECT * FROM outreach_drafts WHERE prospect_id IN (SELECT id FROM prospects WHERE company_id = ?) ORDER BY id DESC",
-                (client_id,),
-            )
-        else:
-            cur = self.connection.execute("SELECT * FROM outreach_drafts ORDER BY id DESC")
+            sql += " WHERE p.company_id = ?"
+            params.append(client_id)
+        sql += " ORDER BY d.id DESC"
+        cur = self.connection.execute(sql, params)
         return [self._outage_row(r) for r in cur.fetchall()]
 
     # ---------------------------------------------------------------- #

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sqlite3
+
 from fastapi import APIRouter, Depends
 
 from media_house.errors import NotFoundError
@@ -10,7 +12,7 @@ from media_house.normalization import normalize_domain
 
 from ..config import Settings
 from ..deps import company_scope, get_auth, get_current_user, get_store, operator_only, viewer_or_above
-from ..exceptions import bad_request, forbidden, not_found
+from ..exceptions import bad_request, conflict, forbidden, not_found
 from ..models.schemas import CompanyCreate, CompanyOut, CompanyUpdate
 
 router = APIRouter()
@@ -77,13 +79,16 @@ def create_company(
             normalize_domain(payload.normalized_domain)
         except Exception as exc:  # noqa: E722 - invalid public input
             raise bad_request("invalid_domain", "normalized_domain must be a valid hostname") from exc
-    company = store.create_company(
-        name=payload.name,
-        region=payload.region,
-        industry=payload.industry,
-        website=payload.website,
-        normalized_domain=payload.normalized_domain,
-    )
+    try:
+        company = store.create_company(
+            name=payload.name,
+            region=payload.region,
+            industry=payload.industry,
+            website=payload.website,
+            normalized_domain=payload.normalized_domain,
+        )
+    except sqlite3.IntegrityError:
+        raise conflict("company_exists", "a company with this name already exists in that region") from None
     return _company_payload(company)
 
 
@@ -100,4 +105,8 @@ def update_company(
             normalize_domain(payload.normalized_domain)
         except Exception as exc:  # noqa: E722 - invalid public input
             raise bad_request("invalid_domain", "normalized_domain must be a valid hostname") from exc
-    return _company_payload(store.update_company(company_id, **payload.model_dump()))
+    try:
+        updated = store.update_company(company_id, **payload.model_dump())
+    except sqlite3.IntegrityError:
+        raise conflict("company_exists", "a company with this name already exists in that region") from None
+    return _company_payload(updated)

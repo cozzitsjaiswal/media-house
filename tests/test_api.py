@@ -1789,6 +1789,43 @@ class APIHighLevelTest(unittest.TestCase):
         )
         self.assertEqual(r.status_code, 400)
 
+    def test_update_company_persists_and_rejects_duplicate_name(self):
+        headers = self.admin_headers()
+        r = self.client.post(
+            "/api/companies",
+            json={"name": "Acme", "region": "Maharashtra", "industry": "retail"},
+            headers=headers,
+        )
+        self.assertEqual(r.status_code, 201)
+        company_id = r.json()["id"]
+        self.client.post(
+            "/api/companies",
+            json={"name": "Globex", "region": "Maharashtra", "industry": "retail"},
+            headers=headers,
+        )
+
+        # The inline company editor in the admin tab depends on this write
+        # actually reaching the row it names.
+        r = self.client.put(
+            f"/api/companies/{company_id}",
+            json={"name": "Acme Media", "industry": "media"},
+            headers=headers,
+        )
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["name"], "Acme Media")
+        self.assertEqual(r.json()["industry"], "media")
+        self.assertEqual(self.client.get(f"/api/companies/{company_id}", headers=headers).json()["name"], "Acme Media")
+
+        # A rename onto an existing (name, region) is a conflict the UI can
+        # explain, not a 500 from the raw uniqueness constraint.
+        r = self.client.put(
+            f"/api/companies/{company_id}",
+            json={"name": "Globex", "region": "Maharashtra"},
+            headers=headers,
+        )
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(r.json()["detail"]["code"], "company_exists")
+
     # -- prospects ---------------------------------------------------------- #
 
     def test_create_and_list_prospects(self):
