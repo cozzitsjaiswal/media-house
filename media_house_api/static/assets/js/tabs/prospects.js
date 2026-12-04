@@ -4,7 +4,7 @@ const LEAD_STATUSES = ["new","researched","qualified","approved_to_contact","con
 
 export function renderProspects(panel) {
   clear(panel);
-  const state = { status: "", search: "", items: [] };
+  const state = { status: "", search: "" };
   const listTarget = el("div");
 
   const filterForm = el("form", { class: "filters", onsubmit: (e) => {
@@ -33,10 +33,8 @@ export function renderProspects(panel) {
       // GET /api/prospects returns a plain array (no cursor paging); the search
       // box filters client-side over the loaded page.
       const path = state.status ? `/api/prospects?status=${encodeURIComponent(state.status)}` : "/api/prospects";
-      const data = await api(path);
-      const rows = Array.isArray(data) ? data : (data.items || []);
+      const rows = await api(path);
       const items = state.search ? rows.filter(matchesSearch) : rows;
-      state.items = items;
       clear(listTarget);
       listTarget.appendChild(items.length
         ? table(["Company", "Status", "Contact", "Geography", "Actions"], items, (name, row) => renderCell(name, row, load))

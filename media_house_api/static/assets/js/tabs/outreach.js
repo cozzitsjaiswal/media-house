@@ -23,7 +23,7 @@ function cell(name, row, panel) {
   if (name === "Prospect") return row.prospect_id;
   if (name === "Channel") return row.channel || "—";
   if (name === "Status") return badge(row.status);
-  if (name === "Subject") return row.subject || row.content?.slice(0, 60) || "—";
+  if (name === "Subject") return row.subject;
   return el("div", { class: "row" }, [
     actionButton("Approve", async () => {
       try { await api(`/api/outreach-drafts/${row.id}/approve`, { method: "POST" }); status("Draft approved.", "success"); load(panel); }

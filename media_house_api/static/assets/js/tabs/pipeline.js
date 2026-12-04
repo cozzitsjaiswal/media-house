@@ -26,14 +26,13 @@ function resourceSection(title, path, cols, createFn, actionFn) {
   async function load() {
     clear(target).appendChild(loading());
     try {
-      const rows = await api(path);
-      const list = Array.isArray(rows) ? rows : rows.items || [];
+      const list = await api(path);
       clear(target);
-      const displayCols = [...cols.map((c) => c.replace(/_/g, " ")), ...(actionFn ? ["actions"] : [])];
+      const headers = [...cols.map((c) => c.replace(/_/g, " ")), ...(actionFn ? ["actions"] : [])];
       target.appendChild(list.length
-        ? table(displayCols, list, (name, row) => {
-          if (name === "actions") return actionFn(row, load);
-          const key = cols.find((c) => c.replace(/_/g, " ") === name) || name;
+        ? table(headers, list, (name, row, index) => {
+          if (actionFn && name === "actions") return actionFn(row, load);
+          const key = cols[index];
           const value = row[key];
           return /status/.test(key) ? badge(value) : (value ?? "—");
         })

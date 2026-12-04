@@ -14,7 +14,7 @@ export function renderJobs(panel) {
   async function load() {
     clear(listTarget).appendChild(loading());
     try {
-      const data = await api(withCursor("/api/jobs", state, { paginated: "true" }));
+      const data = await api(withCursor("/api/jobs", state));
       applyPage(state, data);
       clear(listTarget);
       listTarget.appendChild(state.items.length
@@ -27,7 +27,7 @@ export function renderJobs(panel) {
 
 function cell(name, row, reload) {
   if (name === "ID") return row.id;
-  if (name === "Type") return row.job_type || row.type || "—";
+  if (name === "Type") return row.job_type;
   if (name === "Status") return badge(row.status);
   if (name === "Attempts") return `${row.attempts ?? 0}/${row.max_attempts ?? "—"}`;
   if (name === "Last error") return row.last_error ? String(row.last_error).slice(0, 120) : "—";

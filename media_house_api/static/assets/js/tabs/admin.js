@@ -14,14 +14,14 @@ function companiesSection() {
       e.preventDefault();
       try { await api("/api/companies", { method: "POST", body: JSON.stringify(formValues(e.target)) }); e.target.reset(); status("Company created.", "success"); load(); }
       catch (error) { showError(error); }
-    } }, [label("name", "Name", true), label("domain", "Domain"), el("div", { class: "row" }, [el("button", { class: "button primary", type: "submit", text: "Create company" })])]),
+    } }, [label("name", "Name", true), label("region", "Region", true), label("industry", "Industry", true), label("website", "Website"), label("normalized_domain", "Normalized domain"), el("div", { class: "row" }, [el("button", { class: "button primary", type: "submit", text: "Create company" })])]),
   ]);
   async function load() {
     clear(target).appendChild(loading());
     try {
       const rows = await api("/api/companies");
       const list = Array.isArray(rows) ? rows : rows.items || [];
-      clear(target).appendChild(list.length ? table(["id", "name", "domain"], list, (name, row) => row[name] ?? "—") : empty("No companies."));
+      clear(target).appendChild(list.length ? table(["id", "name", "region", "industry"], list, (name, row) => row[name] ?? "—") : empty("No companies."));
     } catch (error) { clear(target); showError(error); }
   }
   load();
@@ -72,7 +72,7 @@ function inviteForm(reload) {
     catch (error) { showError(error); }
   } }, [
     label("email", "Invite email", true),
-    label("name", "Name"),
+    label("name", "Name", true),
     // Invitations accept operator or viewer only.
     el("label", {}, ["Role", el("select", { name: "role" }, ["operator", "viewer"].map((r) => el("option", { value: r, text: r })))]),
     label("company_id", "Company ID"),
@@ -91,7 +91,7 @@ function auditSection() {
   async function load() {
     clear(target).appendChild(loading());
     try {
-      const data = await api(withCursor("/api/auth/audit", state, { paginated: "true" }));
+      const data = await api(withCursor("/api/auth/audit", state));
       const rows = applyPage(state, data);
       // Audit rows carry the event time, action and actor.
       clear(target).appendChild(rows.length ? table(["occurred_at", "action", "actor"], rows, (name, row) => row[name] ?? "—") : empty("No audit events."));

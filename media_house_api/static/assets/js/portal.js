@@ -62,8 +62,7 @@ function resourceTab(title, path, cols) {
     title,
     render(panel) {
       clear(panel).appendChild(loading());
-      api(path).then((rows) => {
-        const list = Array.isArray(rows) ? rows : rows.items || [];
+      api(path).then((list) => {
         clear(panel);
         panel.appendChild(el("section", { class: "panel" }, [
           el("div", { class: "section-head" }, [el("h2", { text: title })]),
