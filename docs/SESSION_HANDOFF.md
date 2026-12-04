@@ -1536,3 +1536,65 @@ New pytest coverage: `test_csv_import_reports_counts_and_rerenders_the_list`,
 `test_browser_audit_script_is_committed_and_self_contained`,
 `test_reset_link_action_reloads_through_its_caller`, and the API-level
 `test_admin_ui_flows_revoke_sessions_and_mint_reset_links`.
+
+## 29. CI gate — the browser audit runs on every push
+
+Branch `feat/phase4-web-ui`, pushed to `origin` (no pull request opened). HEAD
+contains the Phase 4 UI work, the committed browser audit, and the CI gate.
+
+**What CI runs.** `.github/workflows/ci.yml` fires on every push, on any branch
+(it used to fire only for `main`), plus pull requests targeting `main`. On
+`ubuntu-latest` with Python 3.12 and `uv` pinned to 0.13.0 it runs, in order:
+
+1. `uv sync --frozen --group dev` — the locked environment including the dev
+   group, which is where `pytest` and `playwright` are declared.
+2. `uv run --group dev playwright install --with-deps chromium` — the browser
+   plus the shared libraries headless Chromium needs.
+3. `python -m compileall -q media_house media_house_api tests scripts`.
+4. `python -m pytest tests -q` — the full suite.
+5. `media-house discover import tests/fixtures/discovery_synthetic.json` — the
+   offline discovery path.
+6. `python scripts/browser_audit.py` — boots its own API against throwaway
+   databases, drives Chromium through `/app` and `/portal`, and exits non-zero
+   if any assertion fails.
+
+Steps 4 and 6 are the gate: neither uses `continue-on-error`, so their exit
+status fails the job.
+
+**Playwright is declared, not assumed.** It lives in `[dependency-groups] dev`
+with `uv.lock` regenerated, so `uv sync --locked --group dev` installs it on a
+bare runner. `scripts/browser_audit.py` resolves the browser from
+`PLAYWRIGHT_BROWSERS_PATH` when set, then from Playwright's Linux default
+(`~/.cache/ms-playwright`), and accepts both the `chrome-linux/chrome` and the
+newer `chrome-linux64/chrome` layouts. When no browser exists it prints the
+install command instead of a Playwright traceback.
+`test_audit_resolves_chromium_from_playwright_browsers_path` covers the
+resolution.
+
+**Node runtime.** The first run passed but annotated `actions/checkout@v4`,
+`actions/setup-python@v5` and `astral-sh/setup-uv@v3` for forcing Node 20 onto
+Node 24. They are now `checkout@v5`, `setup-python@v6` and `setup-uv@v7`, all
+of which declare `using: node24` and keep the inputs the workflow passes.
+
+**Verification.**
+
+| Check | Result |
+| --- | --- |
+| Actions run 47427654570 (`d3fb169`) | success, 2m48s, Node 20 annotations |
+| Actions run 47428835556 (`928dc57`) | success, no annotations |
+| `Full pytest suite` in CI | 320 passed, 51 skipped, 78 subtests |
+| `Browser audit` in CI | 62/62 checks, `chromium-1255` from the runner cache |
+| audit against a freshly downloaded `chromium-1255`, empty `HOME` | 62/62, exit 0 |
+| `git diff --check` | clean |
+
+Reproduce the job locally:
+
+```bash
+uv sync --locked --group dev
+uv run --group dev playwright install chromium   # once per machine
+uv run --group dev python -m pytest tests -q
+uv run --group dev python scripts/browser_audit.py
+```
+
+`uv run --group dev` is how the workflow invokes everything; plain
+`.venv/bin/python` gives the same result once the sync has run.
