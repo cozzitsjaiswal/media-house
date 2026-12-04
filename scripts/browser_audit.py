@@ -598,7 +598,18 @@ def main() -> int:
             launch_kwargs = {"headless": not args.headful, "args": ["--no-sandbox"]}
             if chrome:
                 launch_kwargs["executable_path"] = chrome
-            browser = playwright.chromium.launch(**launch_kwargs)
+            try:
+                browser = playwright.chromium.launch(**launch_kwargs)
+            except Exception as error:  # noqa: BLE001 - reported, not swallowed
+                if "Executable doesn't exist" in str(error):
+                    print(
+                        "No Chromium binary was found for Playwright.\n"
+                        "Install one with:\n  .venv/bin/playwright install chromium\n"
+                        "or point the audit at a browser with --chrome / MEDIA_HOUSE_CHROME.",
+                        file=sys.stderr,
+                    )
+                    return 2
+                raise
             context = browser.new_context(viewport={"width": 1440, "height": 960})
             page = context.new_page()
             console_errors: list[str] = []

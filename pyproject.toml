@@ -33,4 +33,6 @@ media_house_api = [
 ]
 
 [dependency-groups]
-dev = ["pytest", "httpx"]
+# playwright drives scripts/browser_audit.py; it is dev-only, the app never
+# imports it.
+dev = ["pytest", "httpx", "playwright"]

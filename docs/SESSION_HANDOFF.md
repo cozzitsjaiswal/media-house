@@ -1475,11 +1475,16 @@ command boots uvicorn against throwaway SQLite databases in a temp directory,
 waits for `/api/health`, drives real Chromium through both surfaces, prints a
 PASS/FAIL line per assertion, and exits non-zero if any assertion fails.
 
+```bash
+uv sync --group dev          # dev group; playwright is declared there
+uv run --group dev playwright install chromium   # once per machine
+uv run --group dev python scripts/browser_audit.py
 ```
-.venv/bin/python scripts/browser_audit.py
-# or, with Playwright provided by uv and nothing installed into the venv:
-uv run --with playwright python scripts/browser_audit.py
-```
+
+Playwright is a declared dev dependency, so nothing has to be assumed
+preinstalled. The script prints `No Chromium binary was found` with the install
+command (or the `--chrome` / `MEDIA_HOUSE_CHROME` override) instead of a raw
+Playwright traceback when no browser is available.
 
 Options: `--base-url` (audit a running server instead of booting one),
 `--chrome` / `MEDIA_HOUSE_CHROME` (override the binary; by default the newest

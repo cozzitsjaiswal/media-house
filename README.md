@@ -423,6 +423,15 @@ uv run python -m unittest discover -s tests -v
 uv run python -m compileall -q media_house tests
 # An entirely synthetic saved-result preview, with no database/network access:
 uv run python -m media_house.cli discover import tests/fixtures/discovery_synthetic.json
+
+# Full pytest suite (install the dev group first: uv sync --group dev)
+uv run --group dev python -m pytest tests -q
+
+# End-to-end browser audit. It boots its own API against throwaway databases,
+# drives Chromium through /app and /portal, prints one PASS/FAIL per assertion
+# and exits non-zero on failure. Needs a browser once:
+#   uv run --group dev playwright install chromium
+uv run --group dev python scripts/browser_audit.py
 ```
 
 The discovery tests use synthetic JSON and injected HTTP openers. An explicit
