@@ -1346,3 +1346,89 @@ interaction is manual only; automated coverage is route/pytest level. Paths not
 exercised in the browser: OS file-picker selection for CSV import (the form was
 driven with a generated `File`), and the admin session/password-reset *link*
 management screens, which remain API-only.
+
+## 27. Phase 4 addendum — premium UI pass and two backend bugs it exposed
+
+Branch `feat/phase4-web-ui`. **NOT PUSHED.**
+
+**Layout.** The top-bar chrome was replaced with an app shell: a fixed sidebar
+(`#tabs` is the nav list, so tab logic is unchanged), a sticky header
+(`#page-title`, the surface switch, session chip, change-password, log out), and
+a content column holding `#workspace`. Both surfaces share the shell. `[hidden]`
+is enforced with `display: none !important`, because authored `display` rules
+otherwise beat the UA sheet and "hidden" panels stayed on screen.
+
+**Design system.** `app.css` owns the tokens (colour, spacing, type, radius,
+shadow) plus panels, buttons, forms, tables, badges, KPI cards, health chip,
+empty/skeleton states, pagination, toasts, dialogs and auth cards, with
+breakpoints at 1080/860/640 and a reduced-motion block. Still zero CDN/build
+dependencies: the pages are plain HTML plus ES modules.
+
+**Feedback and safety.**
+- `status()` writes to whichever banner is on screen: `#global-status` in the
+  workspace or `#auth-status` on the sign-in/invite/reset screens. Sign-in
+  errors previously rendered into a hidden node and were never seen.
+- `notify()` = inline banner + toast, so a mutation's outcome survives the
+  reload that follows it and stays visible after scrolling.
+- `showError()` sends 401s to the sign-in screen only (the auth handler owns
+  that message) and reports everything else with its HTTP status, adding a
+  "Try again in N seconds" line when `Retry-After` is present.
+- A rejected sign-in no longer claims the session expired: the client only
+  broadcasts 401 when it actually sent a bearer token.
+- `confirmAction()` replaces `window.confirm()` with a focus-trapped modal
+  (backdrop, Escape, Cancel).
+- `el()` wraps submit buttons and clicked actions in `busy()`, so a double
+  click cannot fire a second request.
+- Tab switches clear the banner; `loading()` never touches it.
+
+**Tabs.** Overview (KPIs, health, pipeline stages, revenue), Prospects
+(filter/search/create/CSV/discovery), Outreach (approve → dispatch, confirm
+before dispatch), Pipeline (meetings, requirements, proposals, invoices,
+tickets, renewals), Jobs (cursor pager; retry only for failed/dead_letter,
+cancel only queued/running), Admin (companies inline editor, users, live
+sessions with revoke, audit with CSV export). Rows offer only the actions the
+API accepts for that row's state; the signed-in account's own row offers just
+Unlock. Tabs are rebuilt on every sign-in, and the header title resets with
+them so a previous session's title cannot linger.
+
+**Backend bugs found by the browser pass (both pre-existing, both uncovered).**
+- `MediaHouseStore.update_company` built `... WHERE id = ?` without binding the
+  id, so *every* company update raised `sqlite3.ProgrammingError`. The new
+  inline editor surfaced it. Fixed; `PUT /api/companies/{id}` now answers
+  `409 company_exists` rather than a 500 when a rename collides on
+  `(normalized_name, normalized_region)`.
+- `MediaHouseStore.list_portal_outages` selected `outreach_drafts.*` while
+  `_outage_row` reads `company_name`, so `/api/portal/outages` raised
+  `IndexError` for any non-empty result. It now joins `prospects`/`companies`
+  and filters on `p.company_id`.
+
+New regression test: `test_update_company_persists_and_rejects_duplicate_name`
+in `tests/test_api.py` (write reaches the named row, and a colliding rename is a
+409). `tests/test_web_ui.py` was updated to the new markup and message routing.
+
+**Verification (actual output).**
+
+| Command | Exit | Result |
+|---|---|---|
+| `bun build .../app.js` | 0 | 9 modules, 57.10 KB |
+| `bun build .../portal.js` | 0 | 3 modules, 21.73 KB |
+| `.venv/bin/python -m pytest tests/test_web_ui.py -q` | 0 | 15 passed |
+| `.venv/bin/python -m pytest tests -q` | 0 | 312 passed, 51 skipped, 78 subtests passed |
+| `git diff --check` | 0 | clean |
+
+**Browser verification.** Real Chromium (Playwright) against a local uvicorn
+server on a clean database, 43 assertions, all passing: sign-in rejected then
+accepted, session chip, six sidebar tabs, KPI/health, prospect search
+(empty state, then filtered), status update with toast and a banner that
+survives the reload, draft approve exposing dispatch, meeting cancel (dismissed
+dialog changes nothing; confirmed cancels), invoice pay → verify → PAID, jobs
+pager, Admin self-row limited to Unlock with no role select, company inline
+edit, audit CSV download, banner cleared on tab switch, forced 401 returning to
+sign-in with an explanation, re-sign-in resetting the header, no horizontal
+overflow at 390 px, and the portal's tabs/prospect/support ticket. Zero uncaught
+errors; the only console entries are Chromium logging the two deliberate 401s.
+
+**Known gaps.** The browser pass is a scripted local audit, not committed CI
+coverage. CSV import stays covered at route level rather than through the OS
+file picker, and admin session/password-reset *link* management remains
+API-only.

@@ -1,11 +1,11 @@
-import { api, actionButton, badge, clear, el, empty, formValues, loading, showError, status, table } from "../common.js";
+import { api, actionButton, badge, clear, el, empty, formValues, notify, panel, showError, skeleton, table } from "../common.js";
 
 const LEAD_STATUSES = ["new","researched","qualified","approved_to_contact","contacted","replied","meeting_booked","proposal_draft","proposal_sent","negotiation","won","lost","nurture","opted_out","suppressed","blocked","withdrawn","unknown","discovery_complete","draft_ready","outreach_draft"];
 
-export function renderProspects(panel) {
-  clear(panel);
+export function renderProspects(panel_) {
+  clear(panel_);
   const state = { status: "", search: "" };
-  const listTarget = el("div");
+  const listTarget = el("div", {}, [skeleton(6)]);
 
   const filterForm = el("form", { class: "filters", onsubmit: (e) => {
     e.preventDefault();
@@ -14,21 +14,21 @@ export function renderProspects(panel) {
     state.search = String(data.get("search") || "").trim().toLowerCase();
     load();
   } }, [
-    el("label", {}, ["Status", el("select", { name: "status" }, [el("option", { value: "", text: "All statuses" }), ...LEAD_STATUSES.map((s) => el("option", { value: s, text: s }))])]),
-    el("label", {}, ["Search", el("input", { name: "search", placeholder: "Company or contact" })]),
+    el("label", {}, ["Status", el("select", { name: "status" }, [el("option", { value: "", text: "All statuses" }), ...LEAD_STATUSES.map((s) => el("option", { value: s, text: s.replace(/_/g, " ") }))])]),
+    el("label", {}, ["Search", el("input", { name: "search", placeholder: "Company or contact", value: state.search })]),
     el("button", { class: "button", type: "submit", text: "Filter" }),
   ]);
 
-  panel.append(
-    section("Prospects", [filterForm, listTarget]),
-    section("Create prospect", [createForm(load)]),
-    section("CSV import", [importForm(load), el("p", { class: "muted", text: "Uses POST /api/leads/import. Admin-only on unscoped imports." })]),
-    section("Discovery & drafting jobs", [discoverForm(), actionButton("Enqueue prepare_outreach_drafts", onPrepareDrafts, "button")]),
+  panel_.append(
+    panel("Prospects", [filterForm, listTarget], [], "Filter by stage or search the loaded page"),
+    panel("Create prospect", [createForm(load)], [], "Requires a company ID"),
+    panel("CSV import", [importForm(load)], [], "Validated and imported atomically"),
+    panel("Discovery & drafting jobs", [discoverForm(), actionButton("Enqueue prepare_outreach_drafts", onPrepareDrafts, "button")]),
   );
   load();
 
   async function load() {
-    clear(listTarget).appendChild(loading());
+    clear(listTarget).appendChild(skeleton(6));
     try {
       // GET /api/prospects returns a plain array (no cursor paging); the search
       // box filters client-side over the loaded page.
@@ -38,7 +38,7 @@ export function renderProspects(panel) {
       clear(listTarget);
       listTarget.appendChild(items.length
         ? table(["Company", "Status", "Contact", "Geography", "Actions"], items, (name, row) => renderCell(name, row, load))
-        : empty("No prospects found."));
+        : empty(state.search || state.status ? "No prospects match this filter." : "Create a prospect or import a CSV to get started.", "No prospects"));
     } catch (error) { clear(listTarget); showError(error); }
   }
 
@@ -51,26 +51,27 @@ export function renderProspects(panel) {
 function renderCell(name, row, reload) {
   if (name === "Company") return row.company_name || row.name || "—";
   if (name === "Status") return badge(row.lead_status);
-  if (name === "Contact") return [row.contact_name, row.contact_channel, row.contact_email, row.contact_phone].filter((v) => v && v !== "unknown").join(": ") || "—";
+  if (name === "Contact") return [row.contact_name, row.contact_channel, row.contact_email, row.contact_phone].filter((v) => v && v !== "unknown").join(" · ") || "—";
   if (name === "Geography") return row.region || "—";
-  const select = el("select", {}, LEAD_STATUSES.map((s) => el("option", { value: s, text: s, selected: s === row.lead_status })));
+  const select = el("select", {}, LEAD_STATUSES.map((s) => el("option", { value: s, text: s.replace(/_/g, " "), selected: s === row.lead_status })));
   const btn = actionButton("Update", async () => {
     try {
       await api(`/api/prospects/${row.id}/status`, { method: "POST", body: JSON.stringify({ lead_status: select.value }) });
-      status("Prospect status updated.", "success"); reload();
+      notify("Prospect status updated.", "success", "Prospect");
+      reload();
     } catch (error) { showError(error); }
   });
   return el("div", { class: "row" }, [select, btn]);
 }
 
 function createForm(reload) {
-  return el("form", { class: "form-grid", onsubmit: async (e) => {
+  return el("form", { class: "form-grid wide", onsubmit: async (e) => {
     e.preventDefault();
     const body = formValues(e.target);
     if (body.company_id !== undefined) body.company_id = Number(body.company_id);
     try {
       await api("/api/prospects", { method: "POST", body: JSON.stringify(body) });
-      e.target.reset(); status("Prospect created.", "success"); reload();
+      e.target.reset(); notify("Prospect created.", "success", "Prospect"); reload();
     } catch (error) { showError(error); }
   } }, [
     labelInput("company_id", "Company ID", true, "number"),
@@ -78,7 +79,7 @@ function createForm(reload) {
     labelInput("industry", "Industry"), labelInput("region", "Region"),
     labelInput("contact_name", "Contact name"), labelInput("contact_channel", "Contact channel"),
     labelInput("contact_email", "Contact email"), labelInput("contact_phone", "Contact phone"),
-    el("div", { class: "row" }, [el("button", { class: "button primary", type: "submit", text: "Create prospect" })]),
+    el("div", { class: "row span-2" }, [el("button", { class: "button primary", type: "submit", text: "Create prospect" })]),
   ]);
 }
 
@@ -91,7 +92,7 @@ function importForm(reload) {
     body.append("file", file);
     try {
       await api("/api/leads/import", { method: "POST", body });
-      e.target.reset(); status("CSV import completed.", "success"); reload();
+      e.target.reset(); notify("CSV import completed.", "success", "Import"); reload();
     } catch (error) { showError(error); }
   } }, [
     el("label", {}, ["CSV file", el("input", { type: "file", name: "file", accept: ".csv,text/csv", required: true })]),
@@ -108,25 +109,22 @@ function discoverForm() {
     }).filter((f) => f.key && f.value);
     try {
       await api("/api/jobs", { method: "POST", body: JSON.stringify({ job_type: "discover_leads", payload: { geography: data.geography, bbox: data.bbox, filters, max_results: Number(data.max_results || 25) } }) });
-      status("discover_leads job enqueued.", "success"); e.target.reset();
+      notify("discover_leads job enqueued.", "success", "Job queued"); e.target.reset();
     } catch (error) { showError(error); }
   } }, [
     labelInput("geography", "Geography", true), labelInput("bbox", "BBox south,west,north,east", true),
-    labelInput("filters", "Filters key=value,key=value", true), labelInput("max_results", "Max results"),
-    el("div", { class: "row" }, [el("button", { class: "button", type: "submit", text: "Enqueue discover_leads" })]),
+    labelInput("filters", "Filters key=value,key=value", true), labelInput("max_results", "Max results", false, "number"),
+    el("div", { class: "row span-2" }, [el("button", { class: "button", type: "submit", text: "Enqueue discover_leads" })]),
   ]);
 }
 
 async function onPrepareDrafts() {
   try {
     await api("/api/jobs", { method: "POST", body: JSON.stringify({ job_type: "prepare_outreach_drafts", payload: { limit: 25 } }) });
-    status("prepare_outreach_drafts job enqueued.", "success");
+    notify("prepare_outreach_drafts job enqueued.", "success", "Job queued");
   } catch (error) { showError(error); }
 }
 
 function labelInput(name, label, required = false, type = "text") {
   return el("label", {}, [label, el("input", { name, type, required: required || undefined })]);
-}
-function section(title, children) {
-  return el("section", { class: "panel" }, [el("div", { class: "section-head" }, [el("h2", { text: title })]), ...children]);
 }

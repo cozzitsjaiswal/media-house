@@ -1,24 +1,24 @@
-import { api, actionButton, badge, clear, el, empty, loading, showError, status, table } from "../common.js";
+import { api, actionButton, badge, clear, confirmAction, el, empty, notify, panel, showError, skeleton, table } from "../common.js";
 
-export function renderOutreach(panel) {
-  clear(panel).appendChild(loading());
-  load(panel);
+export function renderOutreach(panel_) {
+  clear(panel_).appendChild(skeleton(5));
+  load(panel_);
 }
 
-async function load(panel) {
-  clear(panel).appendChild(loading());
+async function load(panel_) {
+  clear(panel_).appendChild(skeleton(5));
   try {
     const drafts = await api("/api/outreach-drafts");
-    clear(panel);
-    panel.appendChild(el("section", { class: "panel" }, [
-      el("div", { class: "section-head" }, [el("h2", { text: "Outreach queue" }), actionButton("Refresh", () => load(panel), "button ghost")]),
-      drafts.length ? table(["ID", "Prospect", "Channel", "Status", "Subject", "Approved", "Actions"], drafts, (name, row) => cell(name, row, panel))
-        : empty("No outreach drafts."),
-    ]));
-  } catch (error) { clear(panel); showError(error); }
+    clear(panel_);
+    panel_.appendChild(panel("Outreach queue", [
+      drafts.length
+        ? table(["ID", "Prospect", "Channel", "Status", "Subject", "Approved", "Actions"], drafts, (name, row) => cell(name, row, panel_))
+        : empty("Approve a prospect to generate a draft.", "No outreach drafts"),
+    ], [actionButton("Refresh", () => load(panel_), "button ghost")], "Approve, then dispatch"));
+  } catch (error) { clear(panel_); showError(error); }
 }
 
-function cell(name, row, panel) {
+function cell(name, row, panel_) {
   if (name === "ID") return row.id;
   if (name === "Prospect") return row.prospect_id;
   if (name === "Channel") return row.channel || "—";
@@ -30,15 +30,25 @@ function cell(name, row, panel) {
   // Approval is one-way and dispatch requires it, so each row offers only the
   // action that is currently valid.
   const approved = Boolean(row.approved_at);
-  return el("div", { class: "row" }, approved ? [
-    actionButton("Dispatch", async () => {
-      try { await api(`/api/outreach-drafts/${row.id}/dispatch`, { method: "POST" }); status("Dispatch requested.", "success"); load(panel); }
-      catch (error) { showError(error); }
-    }),
-  ] : [
-    actionButton("Approve", async () => {
-      try { await api(`/api/outreach-drafts/${row.id}/approve`, { method: "POST" }); status("Draft approved.", "success"); load(panel); }
-      catch (error) { showError(error); }
-    }),
-  ]);
+  if (approved) {
+    return actionButton("Dispatch", async () => {
+      const ok = await confirmAction({
+        title: "Dispatch this draft?",
+        message: "The draft will be sent through the configured outreach channel.",
+        detail: `Draft #${row.id} · prospect ${row.prospect_id}`,
+        confirmLabel: "Dispatch",
+      });
+      if (!ok) return;
+      try {
+        await api(`/api/outreach-drafts/${row.id}/dispatch`, { method: "POST" });
+        notify("Dispatch requested.", "success", "Outreach"); load(panel_);
+      } catch (error) { showError(error); }
+    }, "button small primary");
+  }
+  return actionButton("Approve", async () => {
+    try {
+      await api(`/api/outreach-drafts/${row.id}/approve`, { method: "POST" });
+      notify("Draft approved.", "success", "Outreach"); load(panel_);
+    } catch (error) { showError(error); }
+  });
 }

@@ -57,7 +57,9 @@ export async function api(path, options = {}) {
     }
   }
   if (!response.ok) {
-    if (response.status === 401) {
+    // A 401 only means the session ended if we actually presented a token;
+    // a rejected sign-in must not report "your session expired".
+    if (response.status === 401 && headers.has("Authorization")) {
       clearSession();
       unauthorizedListeners.forEach((listener) => listener());
     }
@@ -106,7 +108,17 @@ export function el(tag, attributes = {}, children = []) {
     else if (key === "text") node.textContent = String(value);
     else if (key === "hidden") node.hidden = Boolean(value);
     else if (key === "dataset") Object.assign(node.dataset, value);
-    else if (key.startsWith("on") && typeof value === "function") {
+    else if (key === "onsubmit" && typeof value === "function") {
+      // Every form goes through here, so guard all of them at once: a double
+      // click must not post the same mutation twice.
+      node.addEventListener("submit", (event) => {
+        event.preventDefault();
+        const submit = node.querySelector('button[type="submit"]');
+        busy(submit, () => value(event));
+      });
+    } else if (key === "onclick" && typeof value === "function") {
+      node.addEventListener("click", () => busy(node, () => value()));
+    } else if (key.startsWith("on") && typeof value === "function") {
       node.addEventListener(key.slice(2).toLowerCase(), value);
     } else node.setAttribute(key, value === true ? "" : String(value));
   }
@@ -123,29 +135,184 @@ export function clear(node) {
   return node;
 }
 
+// The workspace banner and the sign-in banner live in different branches of
+// the layout (one of them is always hidden), so write to the visible one.
+function statusTarget() {
+  const candidates = [
+    document.getElementById("global-status"),
+    document.getElementById("auth-status"),
+  ].filter(Boolean);
+  // Both banners start hidden themselves, so test their *ancestors*: whichever
+  // banner is not inside a hidden branch of the layout is the one on screen.
+  return candidates.find((node) => !node.parentElement?.closest("[hidden]")) || candidates[0] || null;
+}
+
 export function status(message, kind = "info") {
-  const target = document.getElementById("global-status");
+  const target = statusTarget();
   if (!target) return;
   clear(target);
-  if (!message) { target.hidden = true; return; }
+  if (!message) {
+    ["global-status", "auth-status"].forEach((id) => {
+      const node = document.getElementById(id);
+      if (node) { node.hidden = true; clear(node); }
+    });
+    return;
+  }
   target.hidden = false;
   target.dataset.kind = kind;
   target.appendChild(document.createTextNode(message));
 }
 
 export function describeError(error) {
+  // A dropped connection rejects fetch with a TypeError, not an ApiFailure.
+  if (!(error instanceof ApiFailure) && error && error.name === "TypeError") {
+    return "Could not reach the server. Check your connection and try again.";
+  }
   const parts = [error.message || "Request failed"];
   if (error.retryAfter !== null && error.retryAfter !== undefined) {
-    parts.push(`Retry after ${error.retryAfter} seconds.`);
+    const unit = error.retryAfter === 1 ? "second" : "seconds";
+    parts.push(`Try again in ${error.retryAfter} ${unit}.`);
   }
-  if ([401, 403, 404, 429].includes(error.status)) {
+  // 4xx responses carry an actionable code; 5xx are already explained by the
+  // server message, so only tag the client-error range.
+  if (error.status >= 400 && error.status < 500) {
     parts.push(`(HTTP ${error.status}${error.code ? ` ${error.code}` : ""})`);
   }
   return parts.join(" ");
 }
 
 export function showError(error) {
-  status(describeError(error), "error");
+  const text = describeError(error);
+  // A 401 has already sent the user to the sign-in screen with an explanation
+  // there; re-reporting it as a failed action would bury that message.
+  if (error instanceof ApiFailure && error.status === 401) {
+    toast(text, "error", "Signed out");
+    return;
+  }
+  status(text, "error");
+  notify(text, "error", "Action failed");
+}
+
+// ---------- Toasts ----------
+
+function toastRegion() {
+  let region = document.getElementById("toast-region");
+  if (!region) {
+    region = el("div", {
+      id: "toast-region",
+      class: "toast-region",
+      role: "status",
+      "aria-live": "polite",
+      "aria-atomic": "false",
+    });
+    document.body.appendChild(region);
+  }
+  return region;
+}
+
+export function dismissToast(node) {
+  if (!node || node.dataset.leaving) return;
+  node.dataset.leaving = "true";
+  node.classList.add("toast-leaving");
+  setTimeout(() => node.remove(), 180);
+}
+
+export function toast(message, kind = "info", title = "") {
+  const region = toastRegion();
+  const body = el("div", { class: "toast-body" }, [
+    title ? el("strong", { text: title }) : null,
+    el("span", { text: message }),
+  ]);
+  const close = el("button", {
+    type: "button", class: "toast-close", "aria-label": "Dismiss notification",
+    text: "\u00d7",
+  });
+  const node = el("div", { class: "toast", dataset: { kind } }, [body, close]);
+  close.addEventListener("click", () => dismissToast(node));
+  region.appendChild(node);
+  // Keep the region short; older messages fall off the top.
+  while (region.children.length > 3) dismissToast(region.firstElementChild);
+  const timer = setTimeout(() => dismissToast(node), kind === "error" ? 9000 : 5000);
+  node.addEventListener("mouseenter", () => clearTimeout(timer));
+  return node;
+}
+
+// Announce the outcome of a mutation: inline banner plus a toast, so the
+// message is visible both next to the data and after a scroll.
+export function notify(message, kind = "success", title = "") {
+  status(message, kind);
+  toast(message, kind, title);
+}
+
+// ---------- Confirm dialog ----------
+
+export function confirmAction({ title, message, detail = "", confirmLabel = "Confirm", danger = false }) {
+  return new Promise((resolve) => {
+    const previouslyFocused = document.activeElement;
+    let settled = false;
+
+    const cancel = el("button", { type: "button", class: "button", text: "Cancel" });
+    const confirm = el("button", {
+      type: "button",
+      class: danger ? "button danger solid" : "button primary",
+      text: confirmLabel,
+    });
+    const dialog = el("div", {
+      class: "dialog", role: "dialog", "aria-modal": "true",
+      "aria-labelledby": "dialog-title", "aria-describedby": "dialog-body",
+    }, [
+      el("h2", { id: "dialog-title", text: title }),
+      el("p", { id: "dialog-body", text: message }),
+      detail ? el("div", { class: "dialog-detail", text: detail }) : null,
+      el("div", { class: "dialog-actions" }, [cancel, confirm]),
+    ]);
+    const backdrop = el("div", { class: "dialog-backdrop" }, [dialog]);
+
+    function close(result) {
+      if (settled) return;
+      settled = true;
+      document.removeEventListener("keydown", onKey);
+      backdrop.remove();
+      if (previouslyFocused && previouslyFocused.focus) previouslyFocused.focus();
+      resolve(result);
+    }
+    function onKey(event) {
+      if (event.key === "Escape") { event.preventDefault(); close(false); }
+      // Simple focus trap: keep Tab inside the dialog.
+      if (event.key === "Tab") {
+        const focusable = [cancel, confirm];
+        const index = focusable.indexOf(document.activeElement);
+        event.preventDefault();
+        const next = event.shiftKey ? (index <= 0 ? focusable[1] : focusable[0]) : (index === 1 ? focusable[0] : focusable[1]);
+        next.focus();
+      }
+    }
+
+    cancel.addEventListener("click", () => close(false));
+    confirm.addEventListener("click", () => close(true));
+    backdrop.addEventListener("mousedown", (event) => { if (event.target === backdrop) close(false); });
+    document.addEventListener("keydown", onKey);
+    document.body.appendChild(backdrop);
+    (danger ? cancel : confirm).focus();
+  });
+}
+
+// ---------- In-flight guard ----------
+
+// Disable the control while its request runs so a double click cannot send two
+// mutations, then restore it. The handler's error is reported by the caller.
+export async function busy(button, handler) {
+  if (!button || button.dataset.busy === "true") return undefined;
+  button.dataset.busy = "true";
+  button.disabled = true;
+  button.setAttribute("aria-busy", "true");
+  try {
+    return await handler();
+  } finally {
+    button.dataset.busy = "";
+    button.disabled = false;
+    button.removeAttribute("aria-busy");
+  }
 }
 
 export function loading(message = "Loading…") {
@@ -155,18 +322,47 @@ export function loading(message = "Loading…") {
   return el("div", { class: "loading", text: message });
 }
 
-export function empty(message = "No records yet.") {
-  return el("div", { class: "empty", text: message });
+// A table-shaped placeholder, so a slow load does not flash raw text where a
+// table will appear.
+export function skeleton(rows = 4) {
+  return el("div", { class: "skeleton", "aria-hidden": "true" },
+    Array.from({ length: rows }, () => el("div", { class: "skeleton-row" })));
+}
+
+export function empty(message = "No records yet.", title = "") {
+  return el("div", { class: "empty" }, [
+    title ? el("strong", { text: title }) : null,
+    el("span", { text: message }),
+  ]);
+}
+
+export function panel(title, children, actions = [], subtitle = "") {
+  const head = el("div", { class: "section-head" }, [
+    el("div", {}, [
+      el("h2", { text: title }),
+      subtitle ? el("div", { class: "sub", text: subtitle }) : null,
+    ]),
+    el("div", { class: "row" }, actions),
+  ]);
+  return el("section", { class: "panel" }, [head, ...[].concat(children)]);
+}
+
+export function kpi(label, value, note = "", tone = "") {
+  return el("div", { class: "kpi", dataset: tone ? { tone } : {} }, [
+    el("span", { class: "kpi-label", text: label }),
+    el("strong", { text: value === null || value === undefined ? "—" : String(value) }),
+    note ? el("span", { class: "kpi-note", text: note }) : null,
+  ]);
 }
 
 const GOOD = new Set(["active", "ok", "succeeded", "sent", "delivered", "paid", "approved", "accepted", "resolved", "completed", "verified", "granted"]);
 const BAD = new Set(["failed", "dead_letter", "bounced", "blocked", "cancelled", "rejected", "opted_out", "suppressed", "invalid", "closed"]);
 const WARN = new Set(["queued", "running", "retry", "dry_run", "pending", "draft", "pending_approval", "scheduled", "assigned", "expired", "revoked", "deactivated"]);
 
-export function badge(value) {
-  const text = value === null || value === undefined || value === "" ? "unknown" : String(value);
-  const normalized = text.toLowerCase().replace(/[\s-]+/g, "_");
-  const tone = GOOD.has(normalized) ? "good" : BAD.has(normalized) ? "bad" : WARN.has(normalized) ? "warn" : "";
+export function badge(value, forceTone = "") {
+  const text = value === null || value === undefined || value === "" ? "unknown" : String(value.replace(/_/g, " "));
+  const normalized = String(value ?? "").toLowerCase().replace(/[\s-]+/g, "_");
+  const tone = forceTone || (GOOD.has(normalized) ? "good" : BAD.has(normalized) ? "bad" : WARN.has(normalized) ? "warn" : "");
   return el("span", { class: "badge", dataset: { tone }, text });
 }
 

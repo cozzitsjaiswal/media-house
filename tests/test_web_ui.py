@@ -219,8 +219,11 @@ def test_loading_does_not_clear_the_shared_status_line():
     body = common[start:common.index("}", common.index("return el(\"div\"", start))]
     assert "clear(" not in body
     assert 'clear(document.getElementById("global-status"))' not in common
-    # status() still owns the line.
-    assert 'const target = document.getElementById("global-status")' in common
+    # status() still owns the line, and writes to whichever banner is on screen
+    # (the workspace banner and the sign-in banner live in different branches).
+    assert 'function statusTarget()' in common
+    assert 'document.getElementById("global-status")' in common
+    assert 'document.getElementById("auth-status")' in common
 
 
 def test_tab_switch_clears_the_shared_status_line():
@@ -240,15 +243,15 @@ def test_admin_tab_hides_self_role_and_activation_actions():
     app = _js("app.js")
     assert "renderAdmin(panel, user)" in app
     admin = _js("tabs/admin.js")
-    assert "export function renderAdmin(panel, currentUser)" in admin
+    assert "export function renderAdmin(panel_, currentUser)" in admin
     assert "userCell(name, row, load, currentId)" in admin
     start = admin.index("function userCell(")
     body = admin[start:admin.index("\nfunction ", start + 10)]
-    own_row = body.index("row.id === currentId")
     # The self row returns only the unlock action; the full set follows it.
-    own_branch = body[own_row:body.index("    role,\n", own_row)]
-    assert "unlock-login" in own_branch
+    own_row = body.index("if (self) return")
+    own_branch = body[own_row:body.index("  // Roles are admin", own_row)]
+    assert "unlock" in own_branch
     assert "/role`" not in own_branch
     assert "deactivate" not in own_branch
-    full = body[body.index("    role,\n", own_row):]
+    full = body[body.index("  // Roles are admin", own_row):]
     assert "deactivate" in full and "/role`" in full
