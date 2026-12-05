@@ -257,7 +257,7 @@ class RequirementsStoreAdversarialTests(unittest.TestCase):
         self.store = MediaHouseStore(self.database)
         self.addCleanup(self.store.close)
         self.store.import_csv(write_csv(self.directory, [lead_row()]), researcher="researcher")
-        self.meeting = self.store.record_meeting(
+        self.meeting = self.store.record_requirements_meeting(
             self.store.list_prospects()[0]["id"], meeting_at="2026-10-20T12:00:00Z",
             notes="Synthetic only", notes_permission="permission_granted", recording_policy="not_recorded",
             actor="founder",

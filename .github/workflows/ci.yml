@@ -1,54 +1,61 @@
 name: CI
 
 on:
+  # Every push, on any branch: the browser audit is the gate that catches UI
+  # regressions, so it must not wait for a pull request against main.
+  push:
   pull_request:
     branches: [main]
-    types: [opened, synchronize, reopened, ready_for_review]
-  push:
-    branches: [main, "publish/finder-hardening"]
 
-permissions:
-  contents: read
-
-concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
 
 jobs:
   test:
-    name: Python 3.11 checks
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12"]
+
     steps:
-      - name: Check out source
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
+      - uses: actions/checkout@v5
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v6
         with:
-          python-version-file: .python-version
-          check-latest: false
+          python-version: ${{ matrix.python-version }}
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v5
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
         with:
           version: "0.13.0"
           enable-cache: true
-          cache-dependency-glob: uv.lock
 
-      - name: Verify lockfile
-        run: uv lock --check
+      - name: Install dev dependencies
+        run: uv sync --frozen --group dev
 
-      - name: Install locked environment
-        run: uv sync --locked
+      - name: Install Chromium for the browser audit
+        # --with-deps pulls the shared libraries headless Chromium needs.
+        run: uv run --group dev playwright install --with-deps chromium
 
-      - name: Run full test suite
-        run: uv run --locked python -m unittest discover -s tests -v
+      - name: Compile check
+        run: uv run --group dev python -m compileall -q media_house media_house_api tests scripts
 
-      - name: Compile Python sources
-        run: uv run --locked python -m compileall -q media_house tests
+      - name: Full pytest suite
+        run: uv run --group dev python -m pytest tests -q
 
-      - name: Smoke-test CLI
-        run: uv run --locked media-house --help
+      - name: Backup/restore drill
+        # Snapshot -> restore into a temp dir -> integrity_check -> boot the API
+        # on the restored file, so the recovery path cannot rot unnoticed.
+        run: uv run --group dev python scripts/restore_drill.py
+
+      - name: Offline discovery workflow
+        run: uv run --group dev media-house discover import tests/fixtures/discovery_synthetic.json
+
+      - name: Browser audit
+        # Boots its own API against throwaway databases and exits non-zero if
+        # any assertion fails, so a broken PASS/FAIL already fails the job.
+        run: uv run --group dev python scripts/browser_audit.py

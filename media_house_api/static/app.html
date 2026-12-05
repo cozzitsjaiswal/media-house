@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Media House · Operator Command Center</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Cpath d='M8 22V10l5 7 5-7v12' stroke='%23fff' stroke-width='2.5' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/assets/css/app.css">
+</head>
+<body data-surface="operator">
+  <div id="toast-region" class="toast-region" role="status" aria-live="polite" aria-atomic="false"></div>
+
+  <div id="auth-area" class="auth-shell">
+    <div id="auth-status" class="status" role="status" aria-live="polite" hidden></div>
+    <section class="auth-card" id="login-screen" aria-labelledby="login-title">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">MH</span>
+        <div><strong>Media House</strong><small>Operator Command Center</small></div>
+      </div>
+      <h1 id="login-title">Sign in</h1>
+      <p class="muted">Use an operator or administrator account. Your bearer token is kept only in this browser tab.</p>
+      <form id="login-form" class="stack" method="post">
+        <label>Email <input name="email" type="email" autocomplete="username" required></label>
+        <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+        <button class="button primary" type="submit">Sign in</button>
+      </form>
+      <div class="auth-links">
+        <button type="button" class="link-button" id="show-invite">Accept an invitation</button>
+        <button type="button" class="link-button" id="show-reset">Redeem a password reset</button>
+      </div>
+    </section>
+
+    <section class="auth-card" id="invite-screen" aria-labelledby="invite-title" hidden>
+      <h1 id="invite-title">Accept invitation</h1>
+      <p class="muted">Use the invitation token your administrator sent you.</p>
+      <form id="invite-form" class="stack" method="post">
+        <label>Invitation token <input name="token" required autocomplete="off"></label>
+        <label>New password <input name="password" type="password" minlength="8" maxlength="128" required autocomplete="new-password"></label>
+        <div class="row"><button class="button primary" type="submit">Create account</button><button type="button" class="button ghost back-to-login">Back</button></div>
+      </form>
+    </section>
+
+    <section class="auth-card" id="reset-screen" aria-labelledby="reset-title" hidden>
+      <h1 id="reset-title">Set a new password</h1>
+      <p class="muted">Redeem the single-use reset token you were given.</p>
+      <form id="reset-form" class="stack" method="post">
+        <label>Reset token <input name="token" required autocomplete="off"></label>
+        <label>New password <input name="password" type="password" minlength="8" maxlength="128" required autocomplete="new-password"></label>
+        <div class="row"><button class="button primary" type="submit">Set password</button><button type="button" class="button ghost back-to-login">Back</button></div>
+      </form>
+    </section>
+
+    <section class="auth-card" id="change-screen" aria-labelledby="change-title" hidden>
+      <h1 id="change-title">Change password</h1>
+      <p class="muted">Changing your password signs out your other sessions.</p>
+      <form id="change-form" class="stack" method="post">
+        <label>Current password <input name="current_password" type="password" required autocomplete="current-password"></label>
+        <label>New password <input name="new_password" type="password" minlength="8" maxlength="128" required autocomplete="new-password"></label>
+        <div class="row"><button class="button primary" type="submit">Change password</button><button type="button" class="button ghost back-to-login">Back</button></div>
+      </form>
+    </section>
+  </div>
+
+  <div class="shell" id="app-shell" hidden>
+    <aside class="sidebar" aria-label="Sections">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">MH</span>
+        <div><strong>Media House</strong><small>Command Center</small></div>
+      </div>
+      <nav class="nav-group" aria-label="Workspace">
+        <span class="nav-label">Workspace</span>
+        <div id="tabs" class="tabs" role="tablist" aria-label="Command center sections"></div>
+      </nav>
+      <div class="sidebar-foot">
+        <a class="tab" href="/portal">Client Portal</a>
+      </div>
+    </aside>
+
+    <div class="main">
+      <header class="topbar">
+        <div class="crumb">
+          <h1 id="page-title">Overview</h1>
+          <small id="page-subtitle">Operator Command Center</small>
+        </div>
+        <nav class="topnav" aria-label="Primary">
+          <a href="/app" aria-current="page">Command Center</a>
+          <a href="/portal">Client Portal</a>
+        </nav>
+        <div class="session" id="session-area">
+          <span class="session-chip" id="session-chip" hidden>
+            <span class="avatar" id="session-avatar" aria-hidden="true">MH</span>
+            <span class="who"><strong id="session-name">Signed out</strong><span id="session-role"></span></span>
+          </span>
+          <button type="button" id="show-change" class="button ghost small" hidden>Change password</button>
+          <button type="button" id="logout-button" class="button ghost small" hidden>Log out</button>
+        </div>
+      </header>
+
+      <div class="content" id="content">
+        <div id="workspace" hidden>
+          <div class="page-head">
+            <div>
+              <h1 id="workspace-title">Operations</h1>
+              <p id="welcome-line"></p>
+            </div>
+            <div class="page-actions">
+              <div class="health" id="health-status" aria-live="polite">Checking health…</div>
+            </div>
+          </div>
+          <div id="global-status" class="status" role="status" aria-live="polite" hidden></div>
+          <div id="tab-panels"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/assets/js/app.js"></script>
+</body>
+</html>

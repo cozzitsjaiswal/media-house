@@ -13,6 +13,13 @@ class ValidationError(MediaHouseError):
         self.errors = errors or [message]
 
 
+class SelfBackupError(MediaHouseError):
+    """The backup destination is the same database that is being copied."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+
+
 class NotFoundError(MediaHouseError):
     """A requested local record does not exist."""
 

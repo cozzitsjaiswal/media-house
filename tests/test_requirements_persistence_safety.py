@@ -22,7 +22,7 @@ from tests.test_requirements import lead_row, requirements_document, write_csv
 
 def seed_requirements(store, directory, *, ready=False):
     store.import_csv(write_csv(directory, [lead_row()]), researcher="researcher")
-    meeting = store.record_meeting(
+    meeting = store.record_requirements_meeting(
         store.list_prospects()[0]["id"], meeting_at="2026-10-20T12:00:00Z",
         notes="Synthetic persistence fixture", notes_permission="permission_granted",
         recording_policy="not_recorded", actor="founder",
@@ -48,7 +48,7 @@ store = MediaHouseStore(database)
 assert store.connection.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
 store.connection.execute("PRAGMA wal_autocheckpoint=0")
 record = seed_requirements(store, database.parent)
-tables = ("prospects", "meetings", "requirements_documents")
+tables = ("prospects", "requirements_meetings", "requirements_documents")
 before = [store.connection.execute("SELECT COUNT(*) FROM " + table).fetchone()[0] for table in tables]
 filename = next(row["file"] for row in store.connection.execute("PRAGMA database_list") if row["name"] == "main")
 wal = Path(filename + "-wal")
@@ -192,7 +192,7 @@ class RequirementsPersistenceSafetyTests(unittest.TestCase):
                 self.assertTrue(Path(report["wal"]).is_file())
                 with closing(sqlite3.connect(opened)) as reader:
                     recovered = [reader.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-                                 for table in ("prospects", "meetings", "requirements_documents")]
+                                 for table in ("prospects", "requirements_meetings", "requirements_documents")]
                     self.assertEqual(
                         [1, 1, 1], recovered,
                         "committed synthetic rows were lost after WAL export and abrupt exit",

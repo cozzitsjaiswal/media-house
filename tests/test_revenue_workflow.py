@@ -144,7 +144,7 @@ class RevenueWorkflowTests(unittest.TestCase):
 
     def test_completed_meeting_is_audited_and_advances_only_early_lead_states(self) -> None:
         prospect = self.import_lead()
-        meeting = self.store.record_meeting(
+        meeting = self.store.record_requirements_meeting(
             prospect["id"],
             meeting_at="2026-10-20T10:00:00+05:30",
             notes="Synthetic customer described a manual enquiry follow-up workflow.",
@@ -159,7 +159,7 @@ class RevenueWorkflowTests(unittest.TestCase):
         self.assertEqual("not_recorded", meeting["recording_policy"])
         self.assertEqual("founder", meeting["created_by"])
         self.assertEqual("discovery_complete", self.store.get_prospect(prospect["id"])["lead_status"])
-        self.assertEqual([meeting["id"]], [item["id"] for item in self.store.list_meetings(prospect_id=prospect["id"])])
+        self.assertEqual([meeting["id"]], [item["id"] for item in self.store.list_requirements_meetings(prospect_id=prospect["id"])])
 
         events = self.store.list_audit_events(action="meeting_recorded")
         self.assertEqual(1, len(events))
@@ -172,7 +172,7 @@ class RevenueWorkflowTests(unittest.TestCase):
             "UPDATE prospects SET lead_status = 'proposal_sent' WHERE id = ?", (prospect["id"],)
         )
         self.store.connection.commit()
-        self.store.record_meeting(
+        self.store.record_requirements_meeting(
             prospect["id"],
             meeting_at="2026-10-21",
             notes="Synthetic follow-up meeting; later proposal state must remain unchanged.",
@@ -213,12 +213,12 @@ class RevenueWorkflowTests(unittest.TestCase):
         for changes in cases:
             with self.subTest(changes=changes):
                 with self.assertRaises(ValidationError):
-                    self.store.record_meeting(
+                    self.store.record_requirements_meeting(
                         prospect["id"],
                         meeting_at="2026-10-20",
                         **changes,
                     )
-        self.assertEqual([], self.store.list_meetings())
+        self.assertEqual([], self.store.list_requirements_meetings())
         self.assertEqual([], self.store.list_audit_events(action="meeting_recorded"))
 
     def test_meeting_cli_records_and_lists_a_synthetic_meeting(self) -> None:

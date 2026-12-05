@@ -89,7 +89,7 @@ class RequirementsInputTests(unittest.TestCase):
         database = self.directory / "synthetic.sqlite3"
         with MediaHouseStore(database) as store:
             store.import_csv(write_csv(self.directory, [lead_row()]), researcher="human-researcher")
-            meeting = store.record_meeting(
+            meeting = store.record_requirements_meeting(
                 store.list_prospects()[0]["id"],
                 meeting_at="2026-10-20T10:00:00Z",
                 notes="Synthetic requirements input test",

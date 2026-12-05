@@ -23,7 +23,7 @@ class RequirementsRetentionTests(unittest.TestCase):
     def _seed_prospect_and_meeting(self, store: MediaHouseStore) -> tuple[int, int]:
         store.import_csv(write_csv(self.directory, [lead_row()]), researcher="researcher")
         prospect_id = int(store.list_prospects()[0]["id"])
-        meeting = store.record_meeting(
+        meeting = store.record_requirements_meeting(
             prospect_id,
             meeting_at="2026-10-20T12:00:00Z",
             notes="Synthetic retention fixture",
@@ -65,7 +65,7 @@ class RequirementsRetentionTests(unittest.TestCase):
 
     @staticmethod
     def _counts(store: MediaHouseStore) -> dict[str, int]:
-        tables = ("companies", "prospects", "source_evidence", "meetings", "requirements_documents", "audit_events")
+        tables = ("companies", "prospects", "source_evidence", "requirements_meetings", "requirements_documents", "audit_events")
         return {
             table: int(store.connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
             for table in tables
@@ -108,7 +108,7 @@ class RequirementsRetentionTests(unittest.TestCase):
             store.connection.commit()
 
             self.assertIsNone(store.connection.execute("SELECT 1 FROM prospects WHERE id = ?", (prospect_id,)).fetchone())
-            self.assertIsNone(store.connection.execute("SELECT 1 FROM meetings WHERE id = ?", (meeting_id,)).fetchone())
+            self.assertIsNone(store.connection.execute("SELECT 1 FROM requirements_meetings WHERE id = ?", (meeting_id,)).fetchone())
             self.assertEqual(0, store.connection.execute("SELECT COUNT(*) FROM requirements_documents").fetchone()[0])
             self.assertEqual(1, store.connection.execute("PRAGMA foreign_keys").fetchone()[0])
 
@@ -152,7 +152,7 @@ class RequirementsRetentionTests(unittest.TestCase):
             before_counts = self._counts(store)
 
             with self.assertRaises(sqlite3.IntegrityError):
-                store.connection.execute("DELETE FROM meetings WHERE id = ?", (meeting_id,))
+                store.connection.execute("DELETE FROM requirements_meetings WHERE id = ?", (meeting_id,))
             store.connection.rollback()
 
             self.assertEqual(before_counts, self._counts(store))
@@ -171,7 +171,7 @@ class RequirementsRetentionTests(unittest.TestCase):
                 CREATE TABLE requirements_documents (
                     id INTEGER PRIMARY KEY,
                     prospect_id INTEGER NOT NULL REFERENCES prospects(id) ON DELETE CASCADE,
-                    meeting_id INTEGER NOT NULL REFERENCES meetings(id) ON DELETE RESTRICT,
+                    meeting_id INTEGER NOT NULL REFERENCES requirements_meetings(id) ON DELETE RESTRICT,
                     document_version INTEGER NOT NULL,
                     status TEXT NOT NULL CHECK (
                         status IN ('DRAFT', 'NEEDS_CLARIFICATION', 'READY_FOR_REVIEW', 'APPROVED', 'SUPERSEDED')

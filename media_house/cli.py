@@ -186,6 +186,20 @@ def _parser() -> argparse.ArgumentParser:
     payment_list.add_argument("--db", dest="db", default=argparse.SUPPRESS, help="SQLite database path")
     payment_list.add_argument("--order-id", type=int)
 
+    backup_parser = subparsers.add_parser(
+        "backup", help="write a consistent point-in-time snapshot of the database"
+    )
+    backup_parser.add_argument("--db", dest="db", default=argparse.SUPPRESS, help="SQLite database path")
+    backup_parser.add_argument("output", type=Path, help="destination file for the snapshot")
+
+    restore_parser = subparsers.add_parser(
+        "restore", help="restore a snapshot into a NEW database file and verify it"
+    )
+    restore_parser.add_argument("source", type=Path, help="snapshot file to restore from")
+    restore_parser.add_argument(
+        "destination", type=Path, help="new database file to create"
+    )
+
     discovery_parser = subparsers.add_parser("discover", help="plan, fetch for review, or import public OSM business records")
     discovery_commands = discovery_parser.add_subparsers(dest="discovery_command", required=True)
     plan_parser = discovery_commands.add_parser("plan", help="show the bounded query without network or database access")
@@ -305,6 +319,16 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if arguments.command == "finder":
             return _finder_command(arguments)
+        if arguments.command == "restore":
+            # A restore writes a NEW database and never reads ``--db``, so it
+            # runs on an in-memory store rather than creating an empty file at
+            # the default path.
+            with MediaHouseStore(":memory:") as scratch:
+                result = scratch.restore(
+                    arguments.source, destination=arguments.destination
+                )
+            print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+            return 0
         with MediaHouseStore(arguments.db) as store:
             if arguments.command == "import-csv":
                 result = store.import_csv(arguments.csv_path, researcher=arguments.researcher)
@@ -324,7 +348,7 @@ def main(argv: list[str] | None = None) -> int:
                 result = store.approve_draft(arguments.draft_id, human_actor=arguments.actor)
                 print(json.dumps(result, ensure_ascii=False, sort_keys=True))
             elif arguments.command == "meeting-record":
-                result = store.record_meeting(
+                result = store.record_requirements_meeting(
                     arguments.prospect_id,
                     meeting_at=arguments.meeting_at,
                     notes=arguments.notes,
@@ -336,7 +360,7 @@ def main(argv: list[str] | None = None) -> int:
             elif arguments.command == "meeting-list":
                 print(
                     json.dumps(
-                        store.list_meetings(prospect_id=arguments.prospect_id),
+                        store.list_requirements_meetings(prospect_id=arguments.prospect_id),
                         ensure_ascii=False,
                         indent=2,
                     )
@@ -436,6 +460,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(result, ensure_ascii=False, sort_keys=True))
             elif arguments.command == "payment-request-list":
                 print(json.dumps(store.list_payment_requests(order_id=arguments.order_id), ensure_ascii=False, indent=2))
+            elif arguments.command == "backup":
+                print(json.dumps(store.backup(arguments.output), ensure_ascii=False, indent=2, sort_keys=True))
             else:  # pragma: no cover - argparse enforces the command set.
                 parser.error(f"unknown command {arguments.command}")
     except (MediaHouseError, OSError, sqlite3.Error, OverflowError, UnicodeError) as exc:

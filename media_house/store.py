@@ -13,7 +13,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Mapping, TextIO
 
-from .errors import ApprovalError, NotFoundError, ValidationError
+from .errors import (
+    ApprovalError,
+    NotFoundError,
+    SelfBackupError,
+    ValidationError,
+)
 from .normalization import (
     canonical_text,
     is_unknown,
@@ -27,6 +32,33 @@ from . import requirements as requirements_contract
 from .scoring import SCORING_DISCLAIMER, calculate_fit_score
 from .timeutil import parse_optional_utc_timestamp, parse_utc_timestamp, utc_now
 
+# A company owns a prospect directly; every other tenant-scoped record is
+# reached by composing this predicate along its ownership chain, so each chain
+# is written once and cannot drift between callers.
+PROSPECT_COMPANY_PREDICATE = (
+    "prospect_id IN (SELECT id FROM prospects WHERE company_id = ?)"
+)
+PROPOSAL_COMPANY_PREDICATE = (
+    f"proposal_id IN (SELECT id FROM proposals WHERE {PROSPECT_COMPANY_PREDICATE})"
+)
+ORDER_COMPANY_PREDICATE = (
+    f"order_id IN (SELECT id FROM order_requests WHERE {PROSPECT_COMPANY_PREDICATE})"
+)
+
+
+def _where_clause(clauses: list[str]) -> str:
+    """Render a WHERE clause from the collected predicates, or nothing."""
+    return f" WHERE {' AND '.join(clauses)}" if clauses else ""
+
+
+# Renewals reach their tenant through proposal -> prospect -> company.
+RENEWAL_SELECT = (
+    "SELECT r.*, c.name AS company_name FROM renewals r "
+    "JOIN proposals p ON p.id = r.proposal_id "
+    "LEFT JOIN prospects pr ON pr.id = p.prospect_id "
+    "LEFT JOIN companies c ON c.id = pr.company_id"
+)
+
 CSV_COLUMNS = (
     "company_name",
     "website",
@@ -38,6 +70,8 @@ CSV_COLUMNS = (
     "contact_name",
     "contact_role",
     "contact_channel",
+    "contact_email",
+    "contact_phone",
     "channel_permission_status",
     "fit_reason",
     "fit_confidence",
@@ -123,6 +157,10 @@ _MEETING_ADVANCEABLE_LEAD_STATUSES = frozenset(
     }
 )
 
+DELIVERY_STATUSES = frozenset(
+    {"queued", "dry_run", "sent", "delivered", "bounced", "failed", "blocked"}
+)
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS companies (
     id INTEGER PRIMARY KEY,
@@ -182,7 +220,7 @@ CREATE TABLE IF NOT EXISTS source_evidence (
 );
 CREATE INDEX IF NOT EXISTS source_evidence_prospect_index ON source_evidence(prospect_id);
 
-CREATE TABLE IF NOT EXISTS meetings (
+CREATE TABLE IF NOT EXISTS requirements_meetings (
     id INTEGER PRIMARY KEY,
     prospect_id INTEGER NOT NULL REFERENCES prospects(id) ON DELETE CASCADE,
     meeting_at TEXT NOT NULL,
@@ -196,12 +234,12 @@ CREATE TABLE IF NOT EXISTS meetings (
     created_by TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS meetings_prospect_index ON meetings(prospect_id);
+CREATE INDEX IF NOT EXISTS requirements_meetings_prospect_index ON requirements_meetings(prospect_id);
 
 CREATE TABLE IF NOT EXISTS requirements_documents (
     id INTEGER PRIMARY KEY,
     prospect_id INTEGER NOT NULL REFERENCES prospects(id) ON DELETE RESTRICT,
-    meeting_id INTEGER NOT NULL REFERENCES meetings(id) ON DELETE RESTRICT,
+    meeting_id INTEGER NOT NULL REFERENCES requirements_meetings(id) ON DELETE RESTRICT,
     document_version INTEGER NOT NULL,
     status TEXT NOT NULL CHECK (
         status IN ('DRAFT', 'NEEDS_CLARIFICATION', 'READY_FOR_REVIEW', 'APPROVED', 'SUPERSEDED')
@@ -290,6 +328,80 @@ CREATE TABLE IF NOT EXISTS payment_requests (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS payment_requests_order_index ON payment_requests(order_id);
+CREATE TABLE IF NOT EXISTS client_requirements (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    prospect_id INTEGER REFERENCES prospects(id) ON DELETE SET NULL,
+    client_json TEXT NOT NULL DEFAULT '',
+    document_version INTEGER NOT NULL,
+    status TEXT NOT NULL
+        CHECK (status IN ('DRAFT', 'NEEDS_CLARIFICATION', 'READY_FOR_REVIEW', 'APPROVED', 'SUPERSEDED')),
+    approval_json TEXT NOT NULL DEFAULT '',
+    body_json TEXT NOT NULL DEFAULT '',
+    created_by TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    send_performed INTEGER NOT NULL DEFAULT 0
+        CHECK (send_performed = 0)
+);
+CREATE INDEX IF NOT EXISTS client_requirements_prospect_index ON client_requirements(prospect_id);
+CREATE INDEX IF NOT EXISTS client_requirements_status_index ON client_requirements(status);
+CREATE INDEX IF NOT EXISTS client_requirements_created_index ON client_requirements(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS meetings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    company_id INTEGER REFERENCES companies(id) ON DELETE SET NULL,
+    prospect_id INTEGER REFERENCES prospects(id) ON DELETE SET NULL,
+    title TEXT NOT NULL,
+    scheduled_at TEXT NOT NULL,
+    timezone TEXT NOT NULL DEFAULT 'UTC',
+    status TEXT NOT NULL
+        CHECK (status IN ('SCHEDULED', 'COMPLETED', 'CANCELLED', 'NO_SHOW')),
+    agenda TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    created_by TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    send_performed INTEGER NOT NULL DEFAULT 0
+        CHECK (send_performed = 0)
+);
+
+CREATE TABLE IF NOT EXISTS proposals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    prospect_id INTEGER REFERENCES prospects(id) ON DELETE SET NULL,
+    title TEXT NOT NULL,
+    client_json TEXT NOT NULL DEFAULT '',
+    scope_json TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL
+        CHECK (status IN ('DRAFT', 'READY_FOR_REVIEW', 'APPROVED', 'SENT', 'ACCEPTED', 'REJECTED', 'EXPIRED', 'WITHOUT_PREORDER', 'SUPERSEDED')),
+    approval_json TEXT NOT NULL DEFAULT '',
+    body_json TEXT NOT NULL DEFAULT '',
+    content_hash TEXT,
+    created_by TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    send_performed INTEGER NOT NULL DEFAULT 0
+        CHECK (send_performed = 0)
+);
+CREATE INDEX IF NOT EXISTS proposals_prospect_index ON proposals(prospect_id);
+CREATE INDEX IF NOT EXISTS proposals_status_index ON proposals(status);
+
+CREATE TABLE IF NOT EXISTS invoices (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    proposal_id INTEGER NOT NULL REFERENCES proposals(id) ON DELETE CASCADE,
+    amount INTEGER NOT NULL,
+    currency TEXT NOT NULL DEFAULT 'INR',
+    status TEXT NOT NULL
+        CHECK (status IN ('PENDING', 'PAID', 'FAILED')),
+    payment_reference TEXT NOT NULL DEFAULT '',
+    provider_call_performed INTEGER NOT NULL DEFAULT 0
+       CHECK (provider_call_performed IN (0, 1)),
+    created_by TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    send_performed INTEGER NOT NULL DEFAULT 0
+        CHECK (send_performed = 0)
+);
+CREATE INDEX IF NOT EXISTS invoices_proposal_index ON invoices(proposal_id);
 
 CREATE TABLE IF NOT EXISTS audit_events (
     id INTEGER PRIMARY KEY,
@@ -303,6 +415,80 @@ CREATE TABLE IF NOT EXISTS audit_events (
 );
 CREATE INDEX IF NOT EXISTS audit_events_object_index
     ON audit_events(object_type, object_id);
+CREATE INDEX IF NOT EXISTS audit_events_action_index
+    ON audit_events(action, id);
+
+CREATE TABLE IF NOT EXISTS support_tickets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    subject TEXT NOT NULL,
+    body TEXT NOT NULL,
+    priority TEXT NOT NULL CHECK (priority IN ('low', 'medium', 'high', 'urgent')),
+    channel TEXT NOT NULL DEFAULT 'email',
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'assigned', 'resolved', 'closed')),
+    owner TEXT,
+    created_by TEXT,
+    company_id INTEGER REFERENCES companies(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    resolved_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS renewals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    proposal_id INTEGER NOT NULL REFERENCES proposals(id) ON DELETE CASCADE,
+    invoice_id INTEGER NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+    expected_value INTEGER NOT NULL,
+    currency TEXT NOT NULL DEFAULT 'INR',
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'expired', 'canceled', 'fulfilled')),
+    renewal_due TEXT,
+    support_scope TEXT,
+    created_by TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS renewals_proposal_index ON renewals(proposal_id);
+CREATE INDEX IF NOT EXISTS renewals_invoice_index ON renewals(invoice_id);
+
+-- Phase 3: pluggable outreach delivery. One row per attempt to send an
+-- approved draft. A partial unique index makes a successful send final, so an
+-- approved draft can never be delivered twice.
+CREATE TABLE IF NOT EXISTS outreach_deliveries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    company_id INTEGER REFERENCES companies(id) ON DELETE SET NULL,
+    draft_id INTEGER NOT NULL REFERENCES outreach_drafts(id) ON DELETE CASCADE,
+    prospect_id INTEGER NOT NULL,
+    channel TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    provider_message_id TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL
+        CHECK (status IN ('queued', 'dry_run', 'sent', 'delivered', 'bounced', 'failed', 'blocked')),
+    error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    sent_at TEXT
+);
+CREATE INDEX IF NOT EXISTS outreach_deliveries_draft_index
+    ON outreach_deliveries(draft_id);
+CREATE INDEX IF NOT EXISTS outreach_deliveries_company_index
+    ON outreach_deliveries(company_id);
+CREATE UNIQUE INDEX IF NOT EXISTS outreach_deliveries_sent_once
+    ON outreach_deliveries(draft_id)
+    WHERE status IN ('sent', 'delivered');
+
+-- Phase 3: inbound webhook ledger. The unique event id is the idempotency key
+-- for outreach and payment events, so a provider retry is a no-op.
+CREATE TABLE IF NOT EXISTS webhook_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    received_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS audit_events_object_index
+    ON audit_events(object_type, object_id);
+CREATE INDEX IF NOT EXISTS audit_events_action_index
+    ON audit_events(action, id);
 """
 
 
@@ -330,6 +516,8 @@ class ParsedLead:
     next_action_due: str | None
     opt_out: int | None
     notes: str
+    contact_email: str = ""
+    contact_phone: str = ""
 
 
 @dataclass(frozen=True)
@@ -532,6 +720,8 @@ def _parse_row(row: Mapping[str, str | None], *, row_number: int) -> ParsedLead:
         contact_name=contact_name,
         contact_role=contact_role,
         contact_channel=contact_channel,
+        contact_email=canonical_text(row.get("contact_email")),
+        contact_phone=canonical_text(row.get("contact_phone")),
         channel_permission_status=channel_permission_status,
         fit_reason=fit_reason,
         fit_confidence=fit_confidence,
@@ -551,11 +741,81 @@ class MediaHouseStore:
         self.database = str(database)
         if self.database not in {":memory:", ""}:
             Path(self.database).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
-        self.connection = sqlite3.connect(self.database)
+        self.connection = sqlite3.connect(self.database, check_same_thread=False)
         self.connection.row_factory = sqlite3.Row
+        self.connection.isolation_level = None
         self.connection.execute("PRAGMA foreign_keys = ON")
         self.connection.executescript(SCHEMA)
+        self._ensure_meetings_schema()
+        self._ensure_support_tickets_schema()
+        self._ensure_prospect_contact_schema()
         self._seed_default_service_packages()
+        self.connection.commit()
+
+    def _ensure_meetings_schema(self) -> None:
+        """Attribute meetings to a company so history survives a prospect delete.
+
+        Non-destructive: a database created before Phase 10B gets the nullable
+        ``company_id`` column added, then backfilled from the meeting's prospect.
+        A meeting whose prospect was already removed keeps a NULL company; it is
+        never guessed into a tenant, so it stays out of every company listing and
+        is not exposed through the API until an operator reconciles it.
+        """
+        columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(meetings)")}
+        if not columns:
+            return
+        if "company_id" not in columns:
+            self.connection.execute(
+                "ALTER TABLE meetings ADD COLUMN company_id INTEGER REFERENCES companies(id) ON DELETE SET NULL"
+            )
+        self.connection.execute("CREATE INDEX IF NOT EXISTS meetings_company_index ON meetings(company_id)")
+        self.connection.execute("CREATE INDEX IF NOT EXISTS meetings_prospect_index ON meetings(prospect_id)")
+        self.connection.execute(
+            "UPDATE meetings SET company_id = "
+            "(SELECT p.company_id FROM prospects p WHERE p.id = meetings.prospect_id) "
+            "WHERE company_id IS NULL AND prospect_id IS NOT NULL"
+        )
+        self.connection.commit()
+
+    def _ensure_support_tickets_schema(self) -> None:
+        """Attribute support tickets to a company so tenants cannot read each other's.
+
+        Non-destructive: an older database gets the nullable ``company_id``
+        column added. Tickets carry no prospect link, so they cannot be
+        backfilled; a legacy ticket keeps a NULL company, stays out of every
+        company listing and is visible only to the unscoped owner.
+        """
+        columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(support_tickets)")}
+        if not columns:
+            return
+        if "company_id" not in columns:
+            self.connection.execute(
+                "ALTER TABLE support_tickets ADD COLUMN company_id INTEGER REFERENCES companies(id) ON DELETE SET NULL"
+            )
+        self.connection.execute(
+            "CREATE INDEX IF NOT EXISTS support_tickets_company_index ON support_tickets(company_id)"
+        )
+        self.connection.commit()
+
+    def _ensure_prospect_contact_schema(self) -> None:
+        """Add explicit delivery destinations without touching existing rows.
+
+        A prospect only carried a channel name, which is enough to decide
+        eligibility but not enough to address a message. Both columns default
+        to empty, so a prospect without a recorded address is not deliverable
+        rather than guessed.
+        """
+        columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(prospects)")}
+        if not columns:
+            return
+        if "contact_email" not in columns:
+            self.connection.execute(
+                "ALTER TABLE prospects ADD COLUMN contact_email TEXT NOT NULL DEFAULT ''"
+            )
+        if "contact_phone" not in columns:
+            self.connection.execute(
+                "ALTER TABLE prospects ADD COLUMN contact_phone TEXT NOT NULL DEFAULT ''"
+            )
         self.connection.commit()
 
     def close(self) -> None:
@@ -769,10 +1029,11 @@ class MediaHouseStore:
                 INSERT INTO prospects
                     (company_id, verified_status, fit_reason, fit_confidence,
                      fit_score, score_reasons_json, contact_name, contact_role,
-                     contact_channel, channel_permission_status, opt_out,
+                     contact_channel, contact_email, contact_phone,
+                     channel_permission_status, opt_out,
                      lead_status, last_contact_at, next_action, next_action_due,
                      notes, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     company_id,
@@ -784,6 +1045,8 @@ class MediaHouseStore:
                     lead.contact_name,
                     lead.contact_role,
                     lead.contact_channel,
+                    lead.contact_email,
+                    lead.contact_phone,
                     lead.channel_permission_status,
                     lead.opt_out,
                     lead.lead_status or "new",
@@ -963,18 +1226,256 @@ class MediaHouseStore:
             (score.score, json.dumps(list(score.reasons), ensure_ascii=False), row["id"]),
         )
 
-    def get_prospect(self, prospect_id: int) -> dict[str, Any]:
-        row = self.connection.execute(
+    def find_company(self, lead: ParsedLead) -> sqlite3.Row | None:
+        return self._find_company(lead)
+
+    def upsert_company(self, lead: ParsedLead) -> tuple[int, bool]:
+        return self._upsert_company(lead)
+
+    def list_companies(
+        self, *, include_inactive: bool = False, company_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if company_id is not None:
+            # Tenant-scoped callers only ever see their own company record.
+            clauses.append("id = ?")
+            params.append(company_id)
+        elif not include_inactive:
+            clauses.append("(normalized_domain IS NOT NULL OR name IS NOT NULL)")
+        where = _where_clause(clauses)
+        rows = self.connection.execute(
+            f"SELECT * FROM companies{where} ORDER BY id", params
+        ).fetchall()
+        return [_row_dict(row) for row in rows]
+
+    def get_company(self, company_id: int) -> dict[str, Any]:
+        row = self.connection.execute("SELECT * FROM companies WHERE id = ?", (company_id,)).fetchone()
+        if row is None:
+            raise NotFoundError(f"company {company_id} was not found")
+        return _row_dict(row)
+
+    def create_company(
+        self,
+        *,
+        name: str,
+        region: str,
+        industry: str,
+        website: str | None = None,
+        normalized_domain: str | None = None,
+    ) -> dict[str, Any]:
+        now = utc_now()
+        cursor = self.connection.execute(
             """
+            INSERT INTO companies
+                (name, normalized_name, website, normalized_domain, region, normalized_region, industry, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                name,
+                normalize_name(name),
+                website,
+                normalized_domain,
+                region,
+                normalize_region(region),
+                industry,
+                now,
+                now,
+            ),
+        )
+        company_id = int(cursor.lastrowid)
+        self._record_audit(
+            actor="system",
+            action="company_created",
+            object_type="company",
+            object_id=company_id,
+            metadata={"company_id": company_id},
+        )
+        return self.get_company(company_id)
+
+    def update_company(
+        self,
+        company_id: int,
+        *,
+        name: str | None = None,
+        region: str | None = None,
+        industry: str | None = None,
+        website: str | None = None,
+        normalized_domain: str | None = None,
+    ) -> dict[str, Any]:
+        sets = []
+        args: list[Any] = []
+        if name is not None:
+            sets += ["name = ?", "normalized_name = ?"]
+            args += [name, normalize_name(name)]
+        if region is not None:
+            sets += ["region = ?", "normalized_region = ?"]
+            args += [region, normalize_region(region)]
+        if industry is not None:
+            sets.append("industry = ?")
+            args.append(industry)
+        if website is not None:
+            sets.append("website = ?")
+            args.append(website)
+        if normalized_domain is not None:
+            sets.append("normalized_domain = ?")
+            args.append(normalized_domain)
+        if sets:
+            sets.append("updated_at = ?")
+            args.append(utc_now())
+            args.append(company_id)
+            self.connection.execute(
+                f"UPDATE companies SET {', '.join(sets)} WHERE id = ?", args
+            )
+        self._record_audit(
+            actor="system",
+            action="company_updated",
+            object_type="company",
+            object_id=company_id,
+            metadata={"company_id": company_id},
+        )
+        return self.get_company(company_id)
+
+    def delete_company(self, company_id: int) -> None:
+        # Hard deletion is reserved for Phase 2 (tenant archive). Fail closed now.
+        raise NotImplementedError("delete_company is not implemented; use Phase 2")
+
+    def create_prospect(self, lead: ParsedLead, company_id: int) -> dict[str, Any]:
+        evidence_count = 0
+        score = calculate_fit_score(
+            region=lead.region,
+            industry=lead.industry,
+            verified_status=lead.verified_status,
+            fit_reason=lead.fit_reason,
+            source_evidence_count=evidence_count,
+            confidence=lead.fit_confidence,
+        )
+        cursor = self.connection.execute(
+            """
+            INSERT INTO prospects
+                (company_id, verified_status, fit_reason, fit_confidence, fit_score, score_reasons_json,
+                 contact_name, contact_role, contact_channel, contact_email, contact_phone,
+                 channel_permission_status, opt_out,
+                 lead_status, last_contact_at, next_action, next_action_due, notes, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                company_id,
+                lead.verified_status,
+                lead.fit_reason,
+                lead.fit_confidence,
+                score.score,
+                json.dumps(list(score.reasons), ensure_ascii=False),
+                lead.contact_name,
+                lead.contact_role,
+                lead.contact_channel,
+                lead.contact_email,
+                lead.contact_phone,
+                lead.channel_permission_status,
+                lead.opt_out,
+                lead.lead_status or "new",
+                lead.last_contact_at,
+                lead.next_action,
+                lead.next_action_due,
+                lead.notes,
+                utc_now(),
+                utc_now(),
+            ),
+        )
+        prospect_id = int(cursor.lastrowid)
+        self._record_audit(
+            actor="system",
+            action="prospect_created",
+            object_type="prospect",
+            object_id=prospect_id,
+            metadata={"prospect_id": prospect_id},
+        )
+        return self.get_prospect(prospect_id)
+
+    def update_prospect(self, prospect_id: int, updates: Mapping[str, Any]) -> dict[str, Any]:
+        allowed = {
+            "verified_status", "fit_reason", "fit_confidence", "contact_name",
+            "contact_role", "contact_channel", "contact_email", "contact_phone",
+            "channel_permission_status", "opt_out",
+            "lead_status", "last_contact_at", "next_action", "next_action_due", "notes",
+        }
+        sets, values = [], []
+        for field, value in updates.items():
+            if field not in allowed:
+                raise ValidationError(f"update_prospect does not support field {field!r}")
+            sets.append(f"{field} = ?")
+            if field == "opt_out":
+                values.append(1 if value else 0)
+            elif field == "fit_confidence":
+                values.append(float(value) if value is not None else None)
+            else:
+                values.append(value)
+        if sets:
+            sets.append("updated_at = ?")
+            values.extend([utc_now(), prospect_id])
+            self.connection.execute(
+                f"UPDATE prospects SET {', '.join(sets)} WHERE id = ?", values
+            )
+        self._record_audit(
+            actor="system",
+            action="prospect_updated",
+            object_type="prospect",
+            object_id=prospect_id,
+            metadata={"prospect_id": prospect_id},
+        )
+        return self.get_prospect(prospect_id)
+
+    def update_lead_status(self, prospect_id: int, lead_status: str) -> dict[str, Any]:
+        if lead_status not in LEAD_STATUSES:
+            raise ValidationError(f"unsupported lead_status {lead_status!r}")
+        now = utc_now()
+        self.connection.execute(
+            "UPDATE prospects SET lead_status = ?, updated_at = ? WHERE id = ?",
+            (lead_status, now, prospect_id),
+        )
+        self._record_audit(
+            actor="system",
+            action="lead_status_updated",
+            object_type="prospect",
+            object_id=prospect_id,
+            metadata={"prospect_id": prospect_id, "lead_status": lead_status},
+        )
+        return self.get_prospect(prospect_id)
+
+    def add_source_evidence(
+        self, prospect_id: int, *, source_url: str, observed_at: str, researcher: str,
+        verified_status: str, fit_reason: str, notes: str,
+    ) -> list[dict[str, Any]]:
+        if self.get_prospect(prospect_id) is None:
+            raise NotFoundError(f"prospect {prospect_id} was not found")
+        now = utc_now()
+        self.connection.execute(
+            """
+            INSERT INTO source_evidence
+                (prospect_id, source_url, observed_at, researcher, verified_status, fit_reason, notes, recorded_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (prospect_id, source_url, observed_at, researcher, verified_status, fit_reason, notes, now),
+        )
+        self._refresh_score(prospect_id)
+        return self.list_source_evidence(prospect_id)
+
+    def get_prospect(
+        self, prospect_id: int, *, company_id: int | None = None
+    ) -> dict[str, Any]:
+        sql = """
             SELECT p.*, c.name AS company_name, c.website, c.normalized_domain,
                    c.region, c.industry,
                    (SELECT COUNT(*) FROM source_evidence s WHERE s.prospect_id = p.id)
                        AS source_evidence_count
             FROM prospects p JOIN companies c ON c.id = p.company_id
             WHERE p.id = ?
-            """,
-            (prospect_id,),
-        ).fetchone()
+        """
+        params: list[Any] = [prospect_id]
+        if company_id is not None:
+            sql += " AND p.company_id = ?"
+            params.append(company_id)
+        row = self.connection.execute(sql, params).fetchone()
         if row is None:
             raise NotFoundError(f"prospect {prospect_id} was not found")
         result = _row_dict(row)
@@ -986,13 +1487,21 @@ class MediaHouseStore:
         result["score_disclaimer"] = SCORING_DISCLAIMER
         return result
 
-    def list_prospects(self, *, lead_status: str | None = None) -> list[dict[str, Any]]:
+    def list_prospects(
+        self, *, lead_status: str | None = None, company_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
         if lead_status:
-            rows = self.connection.execute(
-                "SELECT id FROM prospects WHERE lead_status = ? ORDER BY id", (normalize_token(lead_status),)
-            ).fetchall()
-        else:
-            rows = self.connection.execute("SELECT id FROM prospects ORDER BY id").fetchall()
+            clauses.append("lead_status = ?")
+            params.append(normalize_token(lead_status))
+        if company_id is not None:
+            clauses.append("company_id = ?")
+            params.append(company_id)
+        where = _where_clause(clauses)
+        rows = self.connection.execute(
+            f"SELECT id FROM prospects{where} ORDER BY id", params
+        ).fetchall()
         return [self.get_prospect(int(row["id"])) for row in rows]
 
     def list_source_evidence(self, prospect_id: int) -> list[dict[str, Any]]:
@@ -1011,7 +1520,7 @@ class MediaHouseStore:
         ).fetchall()
         return [_row_dict(row) for row in rows]
 
-    def record_meeting(
+    def record_requirements_meeting(
         self,
         prospect_id: int,
         *,
@@ -1055,7 +1564,7 @@ class MediaHouseStore:
         with self._transaction():
             cursor = self.connection.execute(
                 """
-                INSERT INTO meetings
+                INSERT INTO requirements_meetings
                     (prospect_id, meeting_at, notes, notes_permission, recording_policy, created_by, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
@@ -1100,7 +1609,7 @@ class MediaHouseStore:
                     "notes_recorded": True,
                 },
             )
-        return self.get_meeting(meeting_id)
+        return self.get_requirements_meeting(meeting_id)
 
     @staticmethod
     def _lead_status_after_meeting(current_status: str | None) -> str:
@@ -1109,11 +1618,11 @@ class MediaHouseStore:
             return "discovery_complete"
         return normalized or "discovery_complete"
 
-    def get_meeting(self, meeting_id: int) -> dict[str, Any]:
+    def get_requirements_meeting(self, meeting_id: int) -> dict[str, Any]:
         row = self.connection.execute(
             """
             SELECT m.*, p.lead_status, c.name AS company_name
-            FROM meetings m
+            FROM requirements_meetings m
             JOIN prospects p ON p.id = m.prospect_id
             JOIN companies c ON c.id = p.company_id
             WHERE m.id = ?
@@ -1124,16 +1633,18 @@ class MediaHouseStore:
             raise NotFoundError(f"meeting {meeting_id} was not found")
         return _row_dict(row)
 
-    def list_meetings(self, *, prospect_id: int | None = None) -> list[dict[str, Any]]:
+    def list_requirements_meetings(self, *, prospect_id: int | None = None) -> list[dict[str, Any]]:
         if prospect_id is not None:
             self.get_prospect(prospect_id)
             rows = self.connection.execute(
-                "SELECT id FROM meetings WHERE prospect_id = ? ORDER BY meeting_at, id",
+                "SELECT id FROM requirements_meetings WHERE prospect_id = ? ORDER BY meeting_at, id",
                 (prospect_id,),
             ).fetchall()
         else:
-            rows = self.connection.execute("SELECT id FROM meetings ORDER BY meeting_at, id").fetchall()
-        return [self.get_meeting(int(row["id"])) for row in rows]
+            rows = self.connection.execute(
+                "SELECT id FROM requirements_meetings ORDER BY meeting_at, id"
+            ).fetchall()
+        return [self.get_requirements_meeting(int(row["id"])) for row in rows]
 
     def capture_requirements(
         self,
@@ -1156,7 +1667,7 @@ class MediaHouseStore:
         for field in ("document_version", "meeting_id", "prospect_id"):
             if field in document and (isinstance(document[field], bool) or not isinstance(document[field], int)):
                 raise ValidationError(f"{field} must be an integer")
-        meeting = self.get_meeting(meeting_id)
+        meeting = self.get_requirements_meeting(meeting_id)
         prospect = self.get_prospect(int(meeting["prospect_id"]))
         requested_status = status if status is not None else document.get("status", "DRAFT")
         if not isinstance(requested_status, str):
@@ -1267,7 +1778,7 @@ class MediaHouseStore:
             """
             SELECT r.*, m.meeting_at, c.name AS company_name
             FROM requirements_documents r
-            JOIN meetings m ON m.id = r.meeting_id
+            JOIN requirements_meetings m ON m.id = r.meeting_id
             JOIN prospects p ON p.id = r.prospect_id
             JOIN companies c ON c.id = p.company_id
             WHERE r.id = ?
@@ -1332,7 +1843,7 @@ class MediaHouseStore:
         if prospect_id is not None:
             self.get_prospect(prospect_id)
         if meeting_id is not None:
-            meeting = self.get_meeting(meeting_id)
+            meeting = self.get_requirements_meeting(meeting_id)
             if prospect_id is not None and int(meeting["prospect_id"]) != prospect_id:
                 raise ValidationError("meeting_id does not belong to prospect_id")
         clauses: list[str] = []
@@ -1600,6 +2111,24 @@ class MediaHouseStore:
             ],
         )
 
+    def record_audit(
+        self,
+        *,
+        actor: str,
+        action: str,
+        object_type: str,
+        object_id: int | None,
+        metadata: Mapping[str, Any],
+    ) -> None:
+        """Public entry point for audit rows written by the API layer."""
+        self._record_audit(
+            actor=actor,
+            action=action,
+            object_type=object_type,
+            object_id=object_id,
+            metadata=metadata,
+        )
+
     def _record_audit(
         self,
         *,
@@ -1795,29 +2324,41 @@ class MediaHouseStore:
             )
         return self.get_order_request(order_id)
 
-    def get_order_request(self, order_id: int) -> dict[str, Any]:
-        row = self.connection.execute(
-            """
+    def get_order_request(
+        self, order_id: int, *, company_id: int | None = None
+    ) -> dict[str, Any]:
+        sql = """
             SELECT o.*, c.name AS company_name
             FROM order_requests o
             JOIN prospects p ON p.id = o.prospect_id
             JOIN companies c ON c.id = p.company_id
             WHERE o.id = ?
-            """,
-            (order_id,),
-        ).fetchone()
+        """
+        params: list[Any] = [order_id]
+        if company_id is not None:
+            sql += " AND p.company_id = ?"
+            params.append(company_id)
+        row = self.connection.execute(sql, params).fetchone()
         if row is None:
             raise NotFoundError(f"order request {order_id} was not found")
         return _row_dict(row)
 
-    def list_order_requests(self, *, prospect_id: int | None = None) -> list[dict[str, Any]]:
+    def list_order_requests(
+        self, *, prospect_id: int | None = None, company_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
         if prospect_id is not None:
             self.get_prospect(prospect_id)
-            rows = self.connection.execute(
-                "SELECT id FROM order_requests WHERE prospect_id = ? ORDER BY id", (prospect_id,)
-            ).fetchall()
-        else:
-            rows = self.connection.execute("SELECT id FROM order_requests ORDER BY id").fetchall()
+            clauses.append("prospect_id = ?")
+            params.append(prospect_id)
+        if company_id is not None:
+            clauses.append(PROSPECT_COMPANY_PREDICATE)
+            params.append(company_id)
+        where = _where_clause(clauses)
+        rows = self.connection.execute(
+            f"SELECT id FROM order_requests{where} ORDER BY id", params
+        ).fetchall()
         return [self.get_order_request(int(row["id"])) for row in rows]
 
     def create_payment_request(
@@ -1879,14 +2420,22 @@ class MediaHouseStore:
         result["payment_verified"] = False
         return result
 
-    def list_payment_requests(self, *, order_id: int | None = None) -> list[dict[str, Any]]:
+    def list_payment_requests(
+        self, *, order_id: int | None = None, company_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
         if order_id is not None:
             self.get_order_request(order_id)
-            rows = self.connection.execute(
-                "SELECT id FROM payment_requests WHERE order_id = ? ORDER BY id", (order_id,)
-            ).fetchall()
-        else:
-            rows = self.connection.execute("SELECT id FROM payment_requests ORDER BY id").fetchall()
+            clauses.append("order_id = ?")
+            params.append(order_id)
+        if company_id is not None:
+            clauses.append(ORDER_COMPANY_PREDICATE)
+            params.append(company_id)
+        where = _where_clause(clauses)
+        rows = self.connection.execute(
+            f"SELECT id FROM payment_requests{where} ORDER BY id", params
+        ).fetchall()
         return [self.get_payment_request(int(row["id"])) for row in rows]
 
     def create_outreach_draft(
@@ -1897,6 +2446,7 @@ class MediaHouseStore:
         content: str,
         created_by: str,
         subject: str = "",
+        company_id: int | None = None,
     ) -> dict[str, Any]:
         """Create a draft that remains PENDING_APPROVAL and cannot send."""
 
@@ -1906,7 +2456,7 @@ class MediaHouseStore:
         body = canonical_text(content)
         if not body:
             raise ValidationError("draft content is required")
-        lead = self.get_prospect(prospect_id)
+        lead = self.get_prospect(prospect_id, company_id=company_id)
         draft_channel = normalize_token(channel) if channel is not None else normalize_token(lead["contact_channel"])
         if not draft_channel:
             draft_channel = "unknown"
@@ -1922,18 +2472,21 @@ class MediaHouseStore:
             )
         return self.get_draft(int(cursor.lastrowid))
 
-    def get_draft(self, draft_id: int) -> dict[str, Any]:
-        row = self.connection.execute(
-            """
+    def get_draft(self, draft_id: int, *, company_id: int | None = None) -> dict[str, Any]:
+        sql = """
             SELECT d.*, p.lead_status, p.opt_out, p.channel_permission_status,
-                   p.contact_channel, c.name AS company_name
+                   p.contact_channel, p.contact_email, p.contact_phone,
+                   p.company_id AS prospect_company_id, c.name AS company_name
             FROM outreach_drafts d
             JOIN prospects p ON p.id = d.prospect_id
             JOIN companies c ON c.id = p.company_id
             WHERE d.id = ?
-            """,
-            (draft_id,),
-        ).fetchone()
+        """
+        params: list[Any] = [draft_id]
+        if company_id is not None:
+            sql += " AND p.company_id = ?"
+            params.append(company_id)
+        row = self.connection.execute(sql, params).fetchone()
         if row is None:
             raise NotFoundError(f"outreach draft {draft_id} was not found")
         result = _row_dict(row)
@@ -1941,11 +2494,21 @@ class MediaHouseStore:
         result["opt_out"] = None if result["opt_out"] is None else bool(result["opt_out"])
         return result
 
-    def list_drafts(self) -> list[dict[str, Any]]:
-        rows = self.connection.execute("SELECT id FROM outreach_drafts ORDER BY id").fetchall()
+    def list_drafts(self, *, company_id: int | None = None) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if company_id is not None:
+            clauses.append(PROSPECT_COMPANY_PREDICATE)
+            params.append(company_id)
+        where = _where_clause(clauses)
+        rows = self.connection.execute(
+            f"SELECT id FROM outreach_drafts{where} ORDER BY id", params
+        ).fetchall()
         return [self.get_draft(int(row["id"])) for row in rows]
 
-    def approve_draft(self, draft_id: int, *, human_actor: str) -> dict[str, Any]:
+    def approve_draft(
+        self, draft_id: int, *, human_actor: str, company_id: int | None = None
+    ) -> dict[str, Any]:
         """Approve a draft without sending it or invoking any provider.
 
         The human actor is an explicit local attestation; this milestone has no
@@ -1964,8 +2527,8 @@ class MediaHouseStore:
                        p.contact_channel, p.id AS prospect_id
                 FROM outreach_drafts d JOIN prospects p ON p.id = d.prospect_id
                 WHERE d.id = ?
-                """,
-                (draft_id,),
+                """ + (" AND p.company_id = ?" if company_id is not None else ""),
+                (draft_id,) if company_id is None else (draft_id, company_id),
             ).fetchone()
             if row is None:
                 raise NotFoundError(f"outreach draft {draft_id} was not found")
@@ -2044,13 +2607,174 @@ class MediaHouseStore:
             problems.append(f"lead status is {lead_status}")
         return problems
 
-    def list_audit_events(self, *, action: str | None = None) -> list[dict[str, Any]]:
+    # -- Phase 3: outreach deliveries -------------------------------------- #
+
+    def get_delivery(self, delivery_id: int) -> dict[str, Any]:
+        row = self.connection.execute(
+            "SELECT * FROM outreach_deliveries WHERE id = ?", (delivery_id,)
+        ).fetchone()
+        if row is None:
+            raise NotFoundError(f"outreach delivery {delivery_id} was not found")
+        return _row_dict(row)
+
+    def list_deliveries(
+        self,
+        *,
+        draft_id: int | None = None,
+        company_id: int | None = None,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if draft_id is not None:
+            clauses.append("draft_id = ?")
+            params.append(draft_id)
+        if company_id is not None:
+            clauses.append("company_id = ?")
+            params.append(company_id)
+        query = f"SELECT * FROM outreach_deliveries{_where_clause(clauses)} ORDER BY id"
+        if limit is not None:
+            query += " LIMIT ?"
+            params.append(limit)
+        return [_row_dict(row) for row in self.connection.execute(query, params).fetchall()]
+
+    def open_delivery(
+        self,
+        *,
+        draft_id: int,
+        company_id: int | None,
+        prospect_id: int,
+        channel: str,
+        provider: str,
+    ) -> tuple[dict[str, Any], bool]:
+        """Start one send attempt for a draft, or return the existing one.
+
+        Returns ``(delivery, created)``. A draft that is already queued, sent,
+        delivered or dry-run has an existing delivery and is never enqueued a
+        second time, so a retried job cannot double-send.
+        """
+        with self._transaction():
+            existing = self.connection.execute(
+                """SELECT * FROM outreach_deliveries
+                   WHERE draft_id = ?
+                     AND status IN ('queued', 'dry_run', 'sent', 'delivered')
+                   ORDER BY id LIMIT 1""",
+                (draft_id,),
+            ).fetchone()
+            if existing is not None:
+                return _row_dict(existing), False
+            cursor = self.connection.execute(
+                """INSERT INTO outreach_deliveries
+                       (company_id, draft_id, prospect_id, channel, provider,
+                        provider_message_id, status, error, created_at, sent_at)
+                   VALUES (?, ?, ?, ?, ?, '', 'queued', '', ?, NULL)""",
+                (company_id, draft_id, prospect_id, channel, provider, utc_now()),
+            )
+        return self.get_delivery(int(cursor.lastrowid)), True
+
+    def update_delivery(
+        self,
+        delivery_id: int,
+        *,
+        status: str | None = None,
+        provider: str | None = None,
+        provider_message_id: str | None = None,
+        error: str | None = None,
+        sent_at: str | None = None,
+    ) -> dict[str, Any]:
+        if status is not None and status not in DELIVERY_STATUSES:
+            raise ValidationError(f"unsupported delivery status {status!r}")
+        sets: list[str] = []
+        values: list[Any] = []
+        if status is not None:
+            sets.append("status = ?")
+            values.append(status)
+        if provider is not None:
+            sets.append("provider = ?")
+            values.append(provider)
+        if provider_message_id is not None:
+            sets.append("provider_message_id = ?")
+            values.append(provider_message_id)
+        if error is not None:
+            sets.append("error = ?")
+            values.append(error)
+        if sent_at is not None:
+            sets.append("sent_at = ?")
+            values.append(sent_at)
+        if not sets:
+            raise ValidationError("No updatable fields supplied")
+        values.append(delivery_id)
+        self.connection.execute(
+            f"UPDATE outreach_deliveries SET {', '.join(sets)} WHERE id = ?", values
+        )
+        self.connection.commit()
+        return self.get_delivery(delivery_id)
+
+    # -- Phase 3: inbound webhook ledger ----------------------------------- #
+
+    def record_webhook_event(
+        self, *, event_id: str, kind: str, payload: Mapping[str, Any]
+    ) -> bool:
+        """Persist an inbound event; return False when it was already handled."""
+        try:
+            self.connection.execute(
+                """INSERT INTO webhook_events (event_id, kind, payload_json, received_at)
+                   VALUES (?, ?, ?, ?)""",
+                (event_id, kind, json.dumps(dict(payload), sort_keys=True), utc_now()),
+            )
+        except sqlite3.IntegrityError:
+            self.connection.rollback()
+            return False
+        self.connection.commit()
+        return True
+
+    def record_opt_out(
+        self, prospect_id: int, *, actor: str, metadata: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Withdraw permission and suppress the lead in one transaction."""
+        now = utc_now()
+        with self._transaction():
+            row = self.connection.execute(
+                "SELECT id FROM prospects WHERE id = ?", (prospect_id,)
+            ).fetchone()
+            if row is None:
+                raise NotFoundError(f"prospect {prospect_id} was not found")
+            self.connection.execute(
+                """UPDATE prospects
+                   SET opt_out = 1, channel_permission_status = 'withdrawn',
+                       lead_status = 'opted_out', updated_at = ?
+                   WHERE id = ?""",
+                (now, prospect_id),
+            )
+            self._record_audit(
+                actor=actor,
+                action="outreach_opt_out",
+                object_type="prospect",
+                object_id=prospect_id,
+                metadata=dict(metadata),
+            )
+        return self.get_prospect(prospect_id)
+
+    def list_audit_events(
+        self,
+        *,
+        action: str | None = None,
+        after: int | None = None,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        query = "SELECT * FROM audit_events WHERE 1 = 1"
+        params: list[Any] = []
         if action:
-            rows = self.connection.execute(
-                "SELECT * FROM audit_events WHERE action = ? ORDER BY id", (action,)
-            ).fetchall()
-        else:
-            rows = self.connection.execute("SELECT * FROM audit_events ORDER BY id").fetchall()
+            query += " AND action = ?"
+            params.append(action)
+        if after is not None:
+            query += " AND id > ?"
+            params.append(after)
+        query += " ORDER BY id"
+        if limit is not None:
+            query += " LIMIT ?"
+            params.append(limit)
+        rows = self.connection.execute(query, params).fetchall()
         result: list[dict[str, Any]] = []
         for row in rows:
             item = _row_dict(row)
@@ -2130,3 +2854,751 @@ class MediaHouseStore:
             if should_close:
                 file_handle.close()
         return len(rows)
+
+    def create_client_requirement(self, prospect_id: int, body_json: str, document_version: int, status: str, created_by: str | None = None) -> dict[str, Any]:
+        now = utc_now()
+        self.connection.execute(
+            "INSERT INTO client_requirements (prospect_id, document_version, status, body_json, created_by, created_at, updated_at, send_performed) VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+            (prospect_id, document_version, status, body_json, created_by, now, now),
+        )
+        self.connection.commit()
+        return self.get_client_requirement(int(self.connection.execute("SELECT last_insert_rowid()").fetchone()[0]))
+
+    def get_client_requirement(self, id: int, *, company_id: int | None = None) -> dict[str, Any]:
+        sql = "SELECT * FROM client_requirements WHERE id = ?"
+        params: list[Any] = [id]
+        if company_id is not None:
+            sql += f" AND {PROSPECT_COMPANY_PREDICATE}"
+            params.append(company_id)
+        row = self.connection.execute(sql, params).fetchone()
+        if row is None:
+            raise NotFoundError(f"client requirements {id} was not found")
+        return self._requirement_row(row)
+
+    # ------------------------------------------------------------------ #
+    # Meetings (customer meetings)                                       #
+    # ------------------------------------------------------------------ #
+
+    def create_meeting(self, prospect_id: int, company_id: int, title: str, scheduled_at: str, timezone: str = "UTC", agenda: str = "", notes: str = "", created_by: str | None = None) -> dict:
+        now = utc_now()
+        prospect = self.get_prospect(prospect_id)
+        if prospect["company_id"] != company_id:
+            raise ValidationError(f"Prospect {prospect_id} does not belong to this company", errors=["cross_tenant_prospect"])
+        self.connection.execute(
+            "INSERT INTO meetings (company_id, prospect_id, title, scheduled_at, timezone, status, agenda, notes, created_by, created_at, updated_at, send_performed) VALUES (?, ?, ?, ?, ?, 'SCHEDULED', ?, ?, ?, ?, ?, 0)",
+            (company_id, prospect_id, title, scheduled_at, timezone, agenda, notes, created_by, now, now),
+        )
+        self.connection.commit()
+        return self.get_meeting(int(self.connection.execute("SELECT last_insert_rowid()").fetchone()[0]))
+
+    def get_meeting(self, meeting_id: int, *, company_id: int | None = None) -> dict[str, Any]:
+        sql = "SELECT * FROM meetings WHERE id = ?"
+        params: list[Any] = [meeting_id]
+        if company_id is not None:
+            sql += " AND company_id = ?"
+            params.append(company_id)
+        row = self.connection.execute(sql, params).fetchone()
+        if row is None:
+            raise NotFoundError(f"meeting {meeting_id} was not found")
+        return self._meeting_row(row)
+
+    def list_meetings(self, *, company_id: int | None = None, prospect_id: int | None = None) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if company_id is not None:
+            clauses.append("company_id = ?")
+            params.append(company_id)
+        if prospect_id is not None:
+            clauses.append("prospect_id = ?")
+            params.append(prospect_id)
+        where = _where_clause(clauses)
+        rows = self.connection.execute(
+            f"SELECT * FROM meetings{where} ORDER BY id", params
+        ).fetchall()
+        return [self._meeting_row(r) for r in rows]
+
+    def update_meeting(self, meeting_id: int, *, title: str | None = None, scheduled_at: str | None = None, timezone: str | None = None, agenda: str | None = None, notes: str | None = None, status: str | None = None, created_by: str | None = None) -> dict[str, Any]:
+        pending = {k: v for k, v in locals().items() if v is not None and k != "self" and k != "meeting_id"}
+        if not pending:
+            raise ValidationError("No updatable fields supplied", errors=["expect at least one of title, scheduled_at, timezone, agenda, notes, status, created_by"])
+        set_clauses = {
+            "title": "title = ?",
+            "scheduled_at": "scheduled_at = ?",
+            "timezone": "timezone = ?",
+            "agenda": "agenda = ?",
+            "notes": "notes = ?",
+            "status": "status = ?",
+            "created_by": "created_by = ?",
+        }
+        # Always refresh the last-updated timestamp.
+        set_keys = list(pending.keys())
+        sql = "UPDATE meetings SET " + ", ".join(set_clauses[k] for k in set_keys) + ", updated_at = ? WHERE id = ?"
+        values = [pending[k] for k in set_keys] + [utc_now(), meeting_id]
+        self.connection.execute(sql, values)
+        self.connection.commit()
+        return self.get_meeting(meeting_id)
+
+    def cancel_meeting(self, meeting_id: int, *, company_id: int | None = None) -> dict[str, Any]:
+        return self._transition_meeting(meeting_id, "CANCELLED", company_id=company_id)
+
+    def complete_meeting(self, meeting_id: int, *, company_id: int | None = None) -> dict[str, Any]:
+        return self._transition_meeting(meeting_id, "COMPLETED", company_id=company_id)
+
+    def no_show_meeting(self, meeting_id: int, *, company_id: int | None = None) -> dict[str, Any]:
+        return self._transition_meeting(meeting_id, "NO_SHOW", company_id=company_id)
+
+    def _transition_meeting(self, meeting_id: int, target: str, *, company_id: int | None = None) -> dict[str, Any]:
+        """Move a SCHEDULED meeting to COMPLETED, CANCELLED or NO_SHOW.
+
+        Ownership comes from the meeting's own ``company_id``, so a meeting keeps
+        its lifecycle after its prospect row is removed.
+        """
+        meeting = self.get_meeting(meeting_id, company_id=company_id)
+        if meeting["status"] != "SCHEDULED":
+            raise ValidationError(
+                f"cannot move meeting {meeting_id} to {target}: status is {meeting['status']!r}",
+                errors=["invalid_status"],
+            )
+        return self.update_meeting(meeting_id, status=target)
+
+    def _meeting_row(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["send_performed"] = bool(d.pop("send_performed"))
+        # A detached meeting outlived its prospect but keeps its company.
+        d["detached"] = d["prospect_id"] is None
+        return d
+
+    def list_client_requirements(
+        self, prospect_id: int | None = None, *, company_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if prospect_id is not None:
+            clauses.append("prospect_id = ?")
+            params.append(prospect_id)
+        if company_id is not None:
+            clauses.append(PROSPECT_COMPANY_PREDICATE)
+            params.append(company_id)
+        where = _where_clause(clauses)
+        cur = self.connection.execute(
+            f"SELECT * FROM client_requirements{where} ORDER BY id", params
+        )
+        return [self._requirement_row(r) for r in cur.fetchall()]
+
+    def update_client_requirement(self, id: int, body_json: str | None = None, document_version: int | None = None, status: str | None = None, approval_json: str | None = None, created_by: str | None = None) -> dict[str, Any]:
+        pending = {k: v for k, v in locals().items() if v is not None and k != "self" and k != "id"}
+        if not pending:
+            raise ValidationError("No updatable fields supplied", errors=["expect at least one of body_json, document_version, status, approval_json, created_by"])
+        set_clauses = {
+            "body_json": "body_json = ?",
+            "document_version": "document_version = ?",
+            "status": "status = ?",
+            "approval_json": "approval_json = ?",
+            "created_by": "created_by = ?",
+        }
+        # Always refresh the last-updated timestamp alongside any other field.
+        set_keys = list(pending.keys())
+        # Always refresh the last-updated timestamp alongside any other field.
+        sql = "UPDATE client_requirements SET " + ", ".join(set_clauses[k] for k in set_keys) + ", updated_at = ? WHERE id = ?"
+        values = [pending[k] for k in set_keys] + [utc_now(), id]
+        self.connection.execute(sql, values)
+        self.connection.commit()
+        return self.get_client_requirement(id)
+
+    # ------------------------------------------------------------------ #
+    # Proposals (SOW) and invoices (payments)                              #
+    # ------------------------------------------------------------------ #
+
+    def create_proposal(self, prospect_id: int, title: str, client_json: str, status: str = "DRAFT", content_hash: str | None = None, scope_json: str | None = None, created_by: str | None = None) -> dict[str, Any]:
+        now = utc_now()
+        if content_hash is not None and not isinstance(content_hash, str):
+            raise ValidationError("content_hash must be a string")
+        self.connection.execute(
+            "INSERT INTO proposals (prospect_id, title, client_json, scope_json, content_hash, status, created_by, created_at, updated_at, send_performed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+            (prospect_id, title, client_json or "", scope_json or "", content_hash, status, created_by, now, now),
+        )
+        self.connection.commit()
+        return self.get_proposal(int(self.connection.execute("SELECT last_insert_rowid()").fetchone()[0]))
+
+    def get_proposal(self, id: int, *, company_id: int | None = None) -> dict[str, Any]:
+        sql = "SELECT * FROM proposals WHERE id = ?"
+        params: list[Any] = [id]
+        if company_id is not None:
+            sql += f" AND {PROSPECT_COMPANY_PREDICATE}"
+            params.append(company_id)
+        row = self.connection.execute(sql, params).fetchone()
+        if row is None:
+            raise NotFoundError(f"proposal {id} was not found")
+        return self._proposal_row(row)
+
+    def list_proposals(
+        self, prospect_id: int | None = None, *, company_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if prospect_id is not None:
+            clauses.append("prospect_id = ?")
+            params.append(prospect_id)
+        if company_id is not None:
+            clauses.append(PROSPECT_COMPANY_PREDICATE)
+            params.append(company_id)
+        where = _where_clause(clauses)
+        cur = self.connection.execute(
+            f"SELECT * FROM proposals{where} ORDER BY id", params
+        )
+        return [self._proposal_row(r) for r in cur.fetchall()]
+
+    def get_proposal_raw(self, id: int, *, company_id: int | None = None) -> dict[str, Any]:
+        sql = "SELECT * FROM proposals WHERE id = ?"
+        params: list[Any] = [id]
+        if company_id is not None:
+            sql += f" AND {PROSPECT_COMPANY_PREDICATE}"
+            params.append(company_id)
+        row = self.connection.execute(sql, params).fetchone()
+        if row is None:
+            raise NotFoundError(f"proposal {id} was not found")
+        return {
+            "id": row["id"],
+            "prospect_id": row["prospect_id"],
+            "title": row["title"],
+            "client_json": row["client_json"],
+            "status": row["status"],
+            "content_hash": row["content_hash"],
+            "scope_json": row["scope_json"],
+            "body_json": row["body_json"],
+            "approval_json": row["approval_json"],
+            "created_by": row["created_by"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "send_performed": row["send_performed"],
+        }
+
+    def update_proposal(self, id: int, title: str | None = None, body_json: str | None = None, status: str | None = None, approval_json: str | None = None, created_by: str | None = None) -> dict[str, Any]:
+        pending = {k: v for k, v in locals().items() if v is not None and k != "self" and k != "id"}
+        if not pending:
+            raise ValidationError("No updatable fields supplied", errors=["expect at least one of title, body_json, status, approval_json, created_by"])
+        set_clauses = {
+            "title": "title = ?",
+            "body_json": "body_json = ?",
+            "status": "status = ?",
+            "approval_json": "approval_json = ?",
+            "created_by": "created_by = ?",
+        }
+        values = [pending[k] for k in pending if k in set_clauses] + [id]
+        self.connection.execute(f"UPDATE proposals SET {', '.join(set_clauses[k] for k in pending)} WHERE id = ?", values)
+        self.connection.commit()
+        return self.get_proposal(id)
+
+    @staticmethod
+    def validate_proposal_transition(current_status: str, requested_status: str, *, field_name: str = "proposal status") -> tuple[str, str]:
+        PROPOSAL_TRANSITIONS: dict[str, tuple[str, ...]] = {
+            "DRAFT": ("READY_FOR_REVIEW", "APPROVED", "REJECTED", "EXPIRED", "SENT"),
+            "READY_FOR_REVIEW": ("APPROVED", "REJECTED", "EXPIRED"),
+            "APPROVED": ("SENT", "REJECTED", "EXPIRED"),
+            "SENT": ("ACCEPTED", "REJECTED", "EXPIRED"),
+            "ACCEPTED": (),
+            "REJECTED": (),
+            "EXPIRED": (),
+        }
+        if current_status not in PROPOSAL_TRANSITIONS:
+            raise ValidationError(f"{field_name} has an unknown current state {current_status!r}")
+        if requested_status not in PROPOSAL_TRANSITIONS:
+            raise ValidationError(f"{field_name} has an unsupported state {requested_status!r}")
+        if requested_status == current_status:
+            return current_status, requested_status
+        if requested_status not in PROPOSAL_TRANSITIONS[current_status]:
+            raise ValidationError(f"invalid {field_name} transition from {current_status} to {requested_status}")
+        return current_status, requested_status
+
+    def update_invoice(self, id: int, amount: int | None = None, currency: str | None = None, status: str | None = None, payment_reference: str | None = None, provider_call_performed: int | None = None, created_by: str | None = None) -> dict[str, Any]:
+        pending = {k: v for k, v in locals().items() if v is not None and k != "self" and k != "id"}
+        if not pending:
+            raise ValidationError("No updatable fields supplied", errors=["expect at least one of amount, currency, status, payment_reference, provider_call_performed, created_by"])
+        set_clauses = {
+            "amount": "amount = ?",
+            "currency": "currency = ?",
+            "status": "status = ?",
+            "payment_reference": "payment_reference = ?",
+            "provider_call_performed": "provider_call_performed = ?",
+            "created_by": "created_by = ?",
+        }
+        values = [pending[k] for k in pending if k in set_clauses] + [id]
+        self.connection.execute(f"UPDATE invoices SET {', '.join(set_clauses[k] for k in pending)} WHERE id = ?", values)
+        self.connection.commit()
+        return self.get_invoice(id)
+
+    def create_invoice(self, proposal_id: int, amount: int, currency: str = "INR", status: str = "PENDING", created_by: str | None = None) -> dict[str, Any]:
+        now = utc_now()
+        self.connection.execute(
+            "INSERT INTO invoices (proposal_id, amount, currency, status, created_by, created_at, updated_at, send_performed) VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+            (proposal_id, amount, currency, status, created_by, now, now),
+        )
+        self.connection.commit()
+        return self.get_invoice(int(self.connection.execute("SELECT last_insert_rowid()").fetchone()[0]))
+
+    def list_invoices(
+        self, proposal_id: int | None = None, *, company_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if proposal_id is not None:
+            clauses.append("proposal_id = ?")
+            params.append(proposal_id)
+        if company_id is not None:
+            clauses.append(PROPOSAL_COMPANY_PREDICATE)
+            params.append(company_id)
+        where = _where_clause(clauses)
+        cur = self.connection.execute(f"SELECT * FROM invoices{where} ORDER BY id", params)
+        return [self._invoice_row(r) for r in cur.fetchall()]
+
+    def get_invoice(self, id: int, *, company_id: int | None = None) -> dict[str, Any]:
+        sql = "SELECT * FROM invoices WHERE id = ?"
+        params: list[Any] = [id]
+        if company_id is not None:
+            # Another tenant's invoice must be indistinguishable from a missing one.
+            sql += f" AND {PROPOSAL_COMPANY_PREDICATE}"
+            params.append(company_id)
+        row = self.connection.execute(sql, params).fetchone()
+        if row is None:
+            raise NotFoundError(f"invoice {id} was not found")
+        return self._invoice_row(row)
+
+    @staticmethod
+    def _requirement_row(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["approval"] = json.loads(d.pop("approval_json")) if d.get("approval_json") else {}
+        return d
+
+    @staticmethod
+    def _invoice_row(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["provider_call_performed"] = bool(d.get("provider_call_performed"))
+        return d
+
+    # ---------------------------------------------------------------- #
+    # Client portal — read-only client views                            #
+    # ---------------------------------------------------------------- #
+
+    def list_portal_prospects(self, client_id: int | None = None) -> list[dict[str, Any]]:
+        if client_id is not None:
+            prospects = self.connection.execute(
+                "SELECT * FROM prospects WHERE company_id = ? ORDER BY id", (client_id,)
+            ).fetchall()
+        else:
+            prospects = self.connection.execute("SELECT * FROM prospects ORDER BY id").fetchall()
+        return self._enrich_prospects([self._portal_prospect_row(r) for r in prospects])
+
+    def list_portal_proposals(self, client_id: int | None = None) -> list[dict[str, Any]]:
+        if client_id is not None:
+            cur = self.connection.execute(
+                "SELECT * FROM proposals WHERE prospect_id IN (SELECT id FROM prospects WHERE company_id = ?)",
+                (client_id,),
+            )
+        else:
+            cur = self.connection.execute("SELECT * FROM proposals ORDER BY id")
+        return [self._proposal_row(r) for r in cur.fetchall()]
+
+    def list_portal_invoices(self, client_id: int | None = None) -> list[dict[str, Any]]:
+        if client_id is not None:
+            cur = self.connection.execute(
+                "SELECT * FROM invoices WHERE proposal_id IN (SELECT id FROM proposals WHERE prospect_id IN (SELECT id FROM prospects WHERE company_id = ?))",
+                (client_id,),
+            )
+        else:
+            cur = self.connection.execute("SELECT * FROM invoices ORDER BY id")
+        return [self._invoice_row(r) for r in cur.fetchall()]
+
+    def list_portal_requirements(self, client_id: int | None = None) -> list[dict[str, Any]]:
+        if client_id is not None:
+            cur = self.connection.execute(
+                "SELECT * FROM client_requirements WHERE prospect_id IN (SELECT id FROM prospects WHERE company_id = ?) ORDER BY document_version DESC",
+                (client_id,),
+            )
+        else:
+            cur = self.connection.execute("SELECT * FROM client_requirements ORDER BY document_version DESC")
+        return [self._portal_requirement_row(r) for r in cur.fetchall()]
+
+    @staticmethod
+    def _portal_requirement_row(row: sqlite3.Row) -> dict[str, Any]:
+        """Flatten a requirements row into the client-facing document view.
+
+        The stored row keeps the whole document in ``body_json``; the portal
+        exposes only the fields its response model declares.
+        """
+        d = dict(row)
+        body = json.loads(d.get("body_json") or "{}")
+        return {
+            "id": d["id"],
+            "document_version": d["document_version"],
+            "status": d["status"],
+            "business_problem": body.get("business_problem") or {},
+            "created_by": d["created_by"],
+            "created_at": d["created_at"],
+        }
+
+    def list_portal_outages(self, client_id: int | None = None) -> list[dict[str, Any]]:
+        # The row mapper reports the owning company, so the company name has to
+        # be joined in rather than read off the draft table.
+        sql = """
+            SELECT d.*, c.name AS company_name
+            FROM outreach_drafts d
+            JOIN prospects p ON p.id = d.prospect_id
+            JOIN companies c ON c.id = p.company_id
+        """
+        params: list[Any] = []
+        if client_id is not None:
+            sql += " WHERE p.company_id = ?"
+            params.append(client_id)
+        sql += " ORDER BY d.id DESC"
+        cur = self.connection.execute(sql, params)
+        return [self._outage_row(r) for r in cur.fetchall()]
+
+    # ---------------------------------------------------------------- #
+    # Analytics                                                          #
+    # ---------------------------------------------------------------- #
+
+    def pipeline_overview(self, *, company_id: int | None = None) -> dict[str, Any]:
+        """Per-stage prospect counts and summed ``fit_score`` for one tenant.
+
+        ``value_by_stage`` and ``total_value`` are score mass (0-100 per lead),
+        not currency; ``total_value`` is the sum of the per-stage values.
+        """
+        sql = "SELECT lead_status, fit_score FROM prospects"
+        params: list[Any] = []
+        if company_id is not None:
+            sql += " WHERE company_id = ?"
+            params.append(company_id)
+        total_prospects = 0
+        total_active = 0
+        total_value = 0
+        stages: dict[str, dict[str, int]] = {}
+        for row in self.connection.execute(sql + " ORDER BY id", params).fetchall():
+            total_prospects += 1
+            if row["lead_status"] in ("qualified", "verified", "won"):
+                total_active += 1
+            try:
+                value = int(row["fit_score"] or 0)
+            except (TypeError, ValueError):
+                value = 0
+            stage = stages.setdefault(
+                row["lead_status"] or "new", {"count": 0, "value_by_stage": 0}
+            )
+            stage["count"] += 1
+            stage["value_by_stage"] += value
+            total_value += value
+        return {
+            "stages": [{"stage": name, **stages[name]} for name in sorted(stages)],
+            "total_prospects": total_prospects,
+            "total_active": total_active,
+            "total_value": total_value,
+        }
+
+    def revenue_overview(self, *, company_id: int | None = None) -> list[dict[str, Any]]:
+        # Aggregate invoices into booked/value periods for the client-facing view.
+        periods: dict[str, dict[str, int]] = {}
+        sql = "SELECT * FROM invoices WHERE status = 'PAID'"
+        params: list[Any] = []
+        if company_id is not None:
+            sql += f" AND {PROPOSAL_COMPANY_PREDICATE}"
+            params.append(company_id)
+        for row in self.connection.execute(sql + " ORDER BY id", params).fetchall():
+            try:
+                day = int(row["id"] % 28) + 1
+            except (TypeError, ValueError):
+                day = 1
+            period = f"day_{day}"
+            periods.setdefault(period, {"booked": 0, "recognized": 0})
+            try:
+                amt = int(row["amount"] or 0)
+            except (TypeError, ValueError):
+                amt = 0
+            periods[period]["booked"] += amt
+        return [
+            {"period": p, "booked": b.get("booked", 0), "recognized": b.get("recognized", 0)}
+            for p, b in sorted(periods.items())
+        ]
+
+    @staticmethod
+    def _portal_prospect_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "company_id": row["company_id"],
+            "contact_name": row["contact_name"],
+            "contact_role": row["contact_role"],
+            "contact_channel": row["contact_channel"],
+            "verified_status": row["verified_status"],
+            "channel_permission_status": row["channel_permission_status"],
+            "opt_out": row["opt_out"],
+            "lead_status": row["lead_status"],
+            "created_at": row["created_at"],
+        }
+
+    def _enrich_prospects(self, prospects: list[dict]) -> list[dict]:
+        enriched: list[dict] = []
+        for prospect in prospects:
+            company = self.get_company(prospect["company_id"])
+            c = company or {}
+            enriched.append({
+                **prospect,
+                "company_name": c.get("name") or "",
+                "name": c.get("name") or "",
+                "website": c.get("website"),
+                "region": c.get("region") or "",
+                "industry": c.get("industry") or "",
+                "normalized_domain": c.get("normalized_domain"),
+            })
+        return enriched
+
+    @staticmethod
+    def _outage_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "prospect_id": row["prospect_id"],
+            "company_name": row["company_name"],
+            "channel": row["channel"],
+            "subject": row["subject"],
+            "content": row["content"],
+            "status": row["status"],
+            "created_by": row["created_by"],
+            "created_at": row["created_at"],
+            "send_performed": bool(row["send_performed"]),
+        }
+
+    @staticmethod
+    def _proposal_row(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        return {
+            "id": d["id"],
+            "prospect_id": d["prospect_id"],
+            "title": d["title"],
+            "status": d["status"],
+            "content_hash": d["content_hash"],
+            "scope_json": json.loads(d["scope_json"]) if d.get("scope_json") else None,
+            "approval": json.loads(d["approval_json"]) if d.get("approval_json") else None,
+            "client": json.loads(d["client_json"]) if d.get("client_json") else None,
+            "body_json": d.get("body_json"),
+            "created_by": d["created_by"],
+            "created_at": d["created_at"],
+            "updated_at": d["updated_at"],
+            "send_performed": bool(d["send_performed"]),
+        }
+
+    # ---------------------------------------------------------------- #
+    # Support tickets                                                    #
+    # ---------------------------------------------------------------- #
+
+    def create_support_ticket(self, subject: str, body: str, priority: str, channel: str, created_by: str | None = None, *, company_id: int | None = None) -> dict[str, Any]:
+        now = utc_now()
+        self.connection.execute(
+            "INSERT INTO support_tickets (subject, body, priority, channel, created_by, company_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (subject, body, priority, channel, created_by, company_id, now, now),
+        )
+        self.connection.commit()
+        return self.get_support_ticket(int(self.connection.execute("SELECT last_insert_rowid()").fetchone()[0]))
+
+    def list_support_tickets(
+        self, status: str | None = None, *, company_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if company_id is not None:
+            clauses.append("company_id = ?")
+            params.append(company_id)
+        where = _where_clause(clauses)
+        cur = self.connection.execute(
+            f"SELECT * FROM support_tickets{where} ORDER BY id DESC", params
+        )
+        return [self._ticket_row(r) for r in cur.fetchall()]
+
+    def get_support_ticket(self, id: int, *, company_id: int | None = None) -> dict[str, Any]:
+        sql = "SELECT * FROM support_tickets WHERE id = ?"
+        params: list[Any] = [id]
+        if company_id is not None:
+            sql += " AND company_id = ?"
+            params.append(company_id)
+        row = self.connection.execute(sql, params).fetchone()
+        if row is None:
+            raise NotFoundError(f"support ticket {id} was not found")
+        return self._ticket_row(row)
+
+    def update_support_ticket(self, id: int, status: str | None = None, owner: str | None = None, resolved_at: str | None = None) -> dict[str, Any]:
+        pending = {k: v for k, v in locals().items() if v is not None and k != "self" and k != "id"}
+        if not pending:
+            raise ValidationError("No updatable fields supplied", errors=["expect at least one of status, owner, resolved_at"])
+        set_clauses = {"status": "status = ?", "owner": "owner = ?", "resolved_at": "resolved_at = ?"}
+        values = [pending[k] for k in pending if k in set_clauses] + [id]
+        self.connection.execute(
+            f"UPDATE support_tickets SET {', '.join(set_clauses[k] for k in pending)} WHERE id = ?", values
+        )
+        self.connection.commit()
+        return self.get_support_ticket(id)
+
+    @staticmethod
+    def _ticket_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "subject": row["subject"],
+            "body": row["body"],
+            "priority": row["priority"],
+            "status": row["status"],
+            "owner": row["owner"],
+            "created_by": row["created_by"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "resolved_at": row["resolved_at"],
+        }
+
+    # ---------------------------------------------------------------- #
+    # Renewals                                                           #
+    # ---------------------------------------------------------------- #
+
+    def create_renewal(self, proposal_id: int, invoice_id: int, expected_value: int, currency: str, renewal_due: str, support_scope: str | None = None, created_by: str | None = None, *, company_id: int | None = None) -> dict[str, Any]:
+        if company_id is not None:
+            # A renewal may only be attached to records the caller's company owns.
+            self.get_proposal(proposal_id, company_id=company_id)
+            self.get_invoice(invoice_id, company_id=company_id)
+        now = utc_now()
+        self.connection.execute(
+            "INSERT INTO renewals (proposal_id, invoice_id, expected_value, currency, renewal_due, support_scope, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (proposal_id, invoice_id, expected_value, currency, renewal_due, support_scope, created_by, now, now),
+        )
+        self.connection.commit()
+        return self.get_renewal(int(self.connection.execute("SELECT last_insert_rowid()").fetchone()[0]))
+
+    def list_renewals(
+        self, proposal_id: int | None = None, *, company_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if proposal_id is not None:
+            clauses.append("r.proposal_id = ?")
+            params.append(proposal_id)
+        if company_id is not None:
+            clauses.append("pr.company_id = ?")
+            params.append(company_id)
+        where = _where_clause(clauses)
+        rows = self.connection.execute(
+            RENEWAL_SELECT + where + " ORDER BY r.id", params
+        ).fetchall()
+        return [self._renewal_row(r) for r in rows]
+
+    def get_renewal(self, id: int, *, company_id: int | None = None) -> dict[str, Any]:
+        sql = RENEWAL_SELECT + " WHERE r.id = ?"
+        params: list[Any] = [id]
+        if company_id is not None:
+            sql += " AND pr.company_id = ?"
+            params.append(company_id)
+        row = self.connection.execute(sql, params).fetchone()
+        if row is None:
+            raise NotFoundError(f"renewal {id} was not found")
+        return self._renewal_row(row)
+
+    # ------------------------------------------------------------------ #
+    # Backup / restore                                                   #
+    # ---------------------------------------------------------------- #
+
+    def backup(self, path: str | os.PathLike[str]) -> dict[str, Any]:
+        """Create a consistent copy of the live database file using the SQLite
+        online backup API.
+
+        The source connection is not shared with the destination, so the
+        destination is a point-in-time snapshot, not a live duplicate.
+        """
+        # Refuse to snapshot a database onto itself.  The destination is
+        # opened for writing, so copying the same real file in place would
+        # truncate and corrupt both the source and the backup file.
+        path = os.fspath(path)
+        if self.database not in {"", ":memory:"}:
+            resolved = os.path.realpath(self.database)
+            if os.path.exists(resolved) and os.path.realpath(path) == resolved:
+                raise SelfBackupError(
+                    "refusing to back up a database onto itself: "
+                    "source and destination resolve to the same file"
+                )
+        target = sqlite3.connect(path)
+        target.row_factory = sqlite3.Row
+        try:
+            self.connection.backup(target)
+            tables = list(target.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+            ).fetchall())
+            return {
+                "source": self.database,
+                "destination": path,
+                "tables": [r["name"] for r in tables],
+                "count": len(tables),
+            }
+        finally:
+            target.close()
+
+    def restore(self, source: str | os.PathLike[str], *, destination: str,
+                validate: bool = True) -> dict[str, Any]:
+        """Restore a backup into a NEW SQLite database.
+
+        The restore never overwrites an existing database file; it fails
+        closed with a ValidationError if the destination already exists.
+        """
+        source = os.fspath(source)
+        destination = os.fspath(destination)
+        if not os.path.exists(source):
+            raise NotFoundError(f"backup not found: {source}")
+        if os.path.exists(destination):
+            raise ValidationError(
+                f"restore target already exists; refusing to overwrite: {destination}"
+            )
+        backup_conn = None
+        target_conn = None
+        try:
+            backup_conn = sqlite3.connect(source)
+            backup_conn.row_factory = sqlite3.Row
+            rows = list(backup_conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall())
+            if not rows:
+                raise ValidationError("backup contains no tables; not a valid store snapshot")
+            target_conn = sqlite3.connect(destination)
+            target_conn.isolation_level = None
+            target_conn.execute("PRAGMA foreign_keys = ON")
+            try:
+                backup_conn.backup(target_conn)
+            finally:
+                target_conn.close()
+        finally:
+            if backup_conn is not None:
+                backup_conn.close()
+        if validate:
+            self.connection.close()
+            self.connection = sqlite3.connect(destination)
+            self.connection.row_factory = sqlite3.Row
+            self.connection.execute("PRAGMA foreign_keys = ON")
+            integrity = self.connection.execute("PRAGMA integrity_check").fetchone()[0]
+            if integrity != "ok":
+                self.connection.close()
+                raise ValidationError(
+                    f"restored database failed SQLite integrity check: {integrity}"
+                )
+            self._ensure_meetings_schema()
+            self._ensure_support_tickets_schema()
+            # The store now points at the restored file so subsequent reads
+            # touch the recovered data.
+            self.database = destination
+        return {"source": source, "destination": destination, "restored": True}
+
+    @staticmethod
+    def _renewal_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "invoice_id": row["invoice_id"],
+            "proposal_id": row["proposal_id"],
+            "company_name": row["company_name"],
+            "expected_value": row["expected_value"],
+            "currency": row["currency"],
+            "status": row["status"],
+            "renewal_due": row["renewal_due"],
+            "created_by": row["created_by"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }

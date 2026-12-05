@@ -196,6 +196,14 @@ class FinderImageCapabilityTests(unittest.TestCase):
 class FirstCustomerFinderTests(unittest.TestCase):
     """Synthetic-only contract tests for the isolated First Customer Finder."""
 
+    @classmethod
+    def setUpClass(cls) -> None:
+        if not (
+            callable(getattr(sqlite3.Connection, "serialize", None))
+            and callable(getattr(sqlite3.Connection, "deserialize", None))
+        ):
+            raise unittest.SkipTest("Finder image tests unavailable: SQLite image APIs are unavailable")
+
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory(prefix="media-house-finder-")
         self.directory = Path(self.temp.name).resolve()

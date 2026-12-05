@@ -14,6 +14,12 @@ resolved project metadata and empty runtime dependency set. Docker supplies
 both pinned tools, so the container workflow is the simplest clean-machine
 rebuild.
 
+Meeting timezone validation uses the standard-library `zoneinfo` module and
+therefore needs IANA timezone data on the host (present by default on
+Ubuntu/Debian; otherwise install the `tzdata` package). The API refuses to
+import if the database is missing, rather than falling back to the machine's
+local zone.
+
 On Ubuntu or Debian, install `pipx` for the pinned `uv` command-line tool:
 
 ```bash
@@ -53,6 +59,33 @@ uv run media-house --db .media_house/demo.sqlite3 package-list
 uv run python -m media_house.cli discover import tests/fixtures/discovery_synthetic.json
 ```
 
+## Web UI (Phase 4)
+
+[![CI](https://github.com/cozzitsjaiswal/media-house/actions/workflows/ci.yml/badge.svg)](https://github.com/cozzitsjaiswal/media-house/actions/workflows/ci.yml)
+
+The API serves a zero-build-dependency Web UI directly from
+`media_house_api/static/` (semantic HTML, plain CSS, and vanilla ES modules).
+No Node/npm build step is required in production.
+
+- **Operator Command Center:** `GET /app`
+- **Client Portal:** `GET /portal`
+- **Static assets:** `GET /assets/...`
+
+Authentication is bearer-token only. The browser keeps the token in
+`sessionStorage` (never cookies, localStorage, or URL query parameters) and
+clears it on logout or a `401` response. The UI uses `fetch` with
+`Authorization: Bearer ...` and renders dynamic data through DOM text APIs
+(no `innerHTML` sinks).
+
+The Operator Command Center includes overview KPIs, prospects/discovery,
+outreach queue approve/dispatch, pipeline operations, an autonomous jobs
+monitor (retry/cancel), and an admin-only area for companies, users, and auth
+audit CSV export. The Client Portal is company-scoped and reads/writes only the
+portal and support endpoints exposed to client users.
+
+These routes are additive: the existing `GET /` JSON response and all `/api/*`
+endpoints keep their previous behavior.
+
 The CLI defaults to `.media_house/media_house.sqlite3` and creates local state
 only when a database-backed command is run. Discovery planning, saved-result
 preview, and the synthetic finder path remain offline; network access still
@@ -70,6 +103,276 @@ The image stores its default database under `/data`; mount a host directory at
 `/data` when a container run needs persistence. No credentials are baked into
 the image or read during the build. The build runs the offline test suite
 before it produces the runnable image.
+
+## API authentication
+
+The REST API is mounted under `/api`. Accounts are managed by an administrator:
+
+- `POST /api/auth/login` returns a bearer token in the response body. Failures
+  are throttled per client address and per account within a 15-minute window:
+  5 failed attempts for one email from one client refuse that client for that
+  account, and 20 failures from one client IP refuse that address for 15
+  minutes. An account is locked for 15 minutes only when failures arrive from
+  at least 3 distinct client addresses, so one source cannot deny a known user
+  access. A refused attempt receives `429` with a `Retry-After` header, even
+  when the password is correct, and a successful sign-in clears both counters.
+  An unknown email address still runs a full password-hash verification
+  against a throwaway value, so response timing does not reveal whether an
+  account exists. The counters are stored in the auth database, so they
+  survive a restart and every worker sees the same state. Each attempt writes
+  inside a `BEGIN IMMEDIATE` transaction, which serializes concurrent writers,
+  so a burst of requests cannot all pass before any failure is recorded. A
+  reservation left behind by a worker that dies mid-request stops counting
+  after 2 minutes.
+- Email addresses have one canonical form: surrounding whitespace is removed
+  and the value is lowercased. Registration, sign-in, invitations and user
+  lookups all compare that form, so `User@Example.com`, `user@example.com` and
+  ` user@example.com ` mean the same account. Registering another casing of an
+  existing address answers `409 user_exists`, and sign-in accepts any casing.
+  Databases from older builds are normalized on first open; if two accounts
+  already differ only by case, startup fails with both row ids instead of
+  merging them.
+- Behind a reverse proxy, set `MEDIA_HOUSE_TRUSTED_PROXIES` to the proxy
+  addresses or networks (comma-separated, e.g. `10.0.0.0/8`).
+  `X-Forwarded-For` is honoured only from those peers, and the rightmost
+  untrusted hop becomes the client key, so one visitor cannot lock out everyone
+  else behind the proxy. When the variable is unset the header is ignored and
+  the TCP peer is the key; behind a proxy that means all visitors share one IP
+  bucket, so configure it before exposing the API.
+- `POST /api/auth/register` (admin only) creates accounts, and only a
+  company-less (install-wide) administrator may do so. A company-scoped
+  administrator gets `403 insufficient_role` for every attempt, before any
+  address is looked up, so registration cannot be used to probe whether an
+  address exists in any tenant. `GET /api/auth/users` is admin-only: a scoped
+  administrator sees only its own company's accounts, while company-less
+  accounts and other tenants' users are never included; only the install-wide
+  administrator sees every account.
+- `POST /api/auth/users/{id}/deactivate` and `.../reactivate` (admin only)
+  disable and restore sign-in; deactivation also deletes every session the
+  account holds. A deactivated account fails sign-in with the same `401
+  invalid_credentials` as a wrong password. `PATCH /api/auth/users/{id}/role`
+  sets `admin`, `operator` or `viewer`, taking effect on the next request
+  because the role is read from the account row. All three are company-scoped
+  (`404 user_not_found` for other tenants, matching unknown ids), audited as
+  `user_deactivated`, `user_reactivated` and `user_role_changed`, and refuse
+  changes to the caller's own account (`400 cannot_modify_self`). A scoped
+  administrator may not grant the `admin` role (`403 insufficient_role`). A
+  company cannot lose its last active administrator: demoting or deactivating
+  that account returns `409 last_admin` and writes no audit row. The count is
+  per company, so one tenant's administrators never satisfy another's, and the
+  company-less install scope is guarded the same way.
+- `POST /api/auth/users/{id}/unlock-login` (admin only) clears the sign-in
+  throttle counters for one account, including every per-source counter, and
+  returns `{"email", "was_throttled"}`. The flag is true only when an attempt
+  would actually have been refused — an active account lockout, or a source
+  that spent its quota — not merely because counters existed; the same value is
+  recorded as `login_lockout_cleared` with `was_throttled`. The per-IP throttle
+  is not touched, so unlocking an account does not unthrottle the address that
+  was attacking it. Like the other account endpoints it is company-scoped
+  (`404 user_not_found` for other tenants) and idempotent. Reactivation and
+  `unlock-login` are fail closed as well: their `auth_audit` / throttle-audit
+  row commits with the security-state change, so a failed audit insert undoes
+  it.
+- `POST /api/auth/invitations` (admin only) creates a pending invitation for an
+  `operator` or `viewer`; a scoped admin may only invite into its own company.
+  The response is always `202 {"status": "invited"}` with no user lookup and no
+  token, so it never reveals whether the address exists. `GET
+  /api/auth/invitations` lists invitations with the same company scoping.
+- Manual delivery: `POST /api/auth/invitations/{id}/link` (install-wide
+  administrator only) mints a fresh 7-day token and invalidates any previous
+  one. A scoped admin cannot read a link, so it cannot redeem an invitation to
+  probe an address.
+- Re-inviting an address in the same company refreshes its single pending
+  invitation instead of adding another: the name, role and expiry are replaced
+  and any previously minted link stops working. Addresses are compared
+  case-insensitively, so `Hire@Local` and `hire@local` are the same pending
+  invitation, and stored invitation addresses are canonical lowercase. An older
+  auth database is normalized on first open: the newest pending invitation per
+  company and address is kept and the rest are revoked with their links
+  cleared.
+- `DELETE /api/auth/invitations/{id}` (admin only) revokes a pending invitation
+  in the caller's company, invalidating its link immediately. An accepted,
+  already-revoked or other-tenant invitation is a `404`.
+- A bearer token is also refused after 30 minutes without an authenticated
+  request, even if its 7-day expiry has not arrived. Activity refreshes this
+  idle window, and an idle session is deleted on refusal or startup sweep
+  rather than left in the listing or allowed to become valid again. The admin
+  and self-service listings hide idle sessions and their ids answer `404` to
+  revocation, matching authentication. Existing auth files receive the tracking
+  column on first open, backfilled from the session's creation time. Activity
+  touches the column at most once a minute, so a stream of GET requests does
+  not write to the auth database on every call. All auth-database writes, the
+  touch included, are serialized by an in-process reentrant lock.
+- `POST /api/auth/invitations/accept` (public) takes `{"token", "password"}`
+  in the JSON body; the token is never carried in a URL path. It sets the password and
+  creates the account with the role and company stored on the invitation. The
+  token is single-use; invalid, used, expired and already-registered addresses
+  all return the same `400 invalid_invitation`.
+- `POST /api/auth/reset-password` (admin only) changes a password, revokes the
+  target's sessions, clears any pending reset link, and answers `404` for targets outside the caller's company
+  using the same body as an unknown address, so an administrator cannot probe
+  another tenant's email address.
+- `GET /api/auth/sessions` (admin only) lists live sessions: id, `user_id`,
+  `user_email`, `company_id`, `created_at`, `expires_at`, `ip` and `user_agent`.
+  A company-scoped administrator sees only sessions belonging to accounts in its
+  own company; the install-wide administrator sees all of them. `ip` and
+  `user_agent` are recorded when the session is created at sign-in: the client
+  address resolved through `MEDIA_HOUSE_TRUSTED_PROXIES` (the same value the
+  sign-in throttle uses) and the request's `User-Agent` header. Expired rows are
+  excluded, and the bearer-token digest stored in `sessions.token` is never
+  selected or returned. A scoped administrator's listing therefore cannot
+  enumerate another tenant's sessions.
+- `POST /api/auth/password-change` (any authenticated caller) rotates the
+  caller's own password after confirming `current_password`; a wrong current
+  password is `400 invalid_current_password`, and the new password follows the
+  same policy as every other password write. Wrong guesses advance the same
+  email-keyed counter as sign-in and are answered `429 too_many_attempts` with
+  `Retry-After` once locked — checked before the password, and cleared by a
+  successful change — so a stolen token cannot be used to guess the password.
+  The hash update and the deletion
+  of the caller's other sessions commit together, so tokens issued before the
+  change stop working while the session that made the call stays signed in. The
+  change writes `password_changed_self` and reports it with
+  `X-Audit-Recorded`.
+- `POST /api/auth/sessions/{id}/revoke` (admin only) revokes one session with
+  `204`. The session is looked up through its account's company, so a session
+  outside the caller's company answers `404 session_not_found` exactly like an
+  unknown id; a scoped administrator can neither probe nor cut off another
+  tenant. An expired session answers the same way, since there is nothing
+  left to revoke. A successful revocation writes `session_revoked` and reports
+  it with `X-Audit-Recorded`.
+- `POST /api/auth/users/{id}/sessions/revoke` (admin only) revokes every live
+  session of one account without changing its password or deactivating it, the
+  surgical response to a suspected token leak; the account stays usable and a
+  new sign-in works immediately. Only sessions that are still usable are
+  deleted and counted, so an expired or idle row is not reported as revoked;
+  the startup sweep removes it. It uses the same company-scoped target lookup
+  as the other account-management routes (`404 user_not_found` for other
+  tenants, identical to an unknown id) and returns `{"revoked": <count>}`. The
+  change writes `sessions_revoked` and reports it with `X-Audit-Recorded`.
+- `GET /api/auth/sessions/me` (any authenticated caller) is the self-service
+  listing: only the caller's own live sessions, with the same fields, expiry
+  and idle filters as the admin listing and never the token digest.
+- `POST /api/auth/sessions/me/{id}/revoke` (any authenticated caller) deletes one
+  of the caller's own sessions and answers `204`; another account's session id
+  answers `404 session_not_found` exactly like an unknown id. The change writes
+  `session_revoked_self` and reports it with `X-Audit-Recorded`.
+- `DELETE /api/auth/revoke` (any authenticated caller) is the bulk self-service
+  counterpart: it deletes all of the caller's sessions at once and answers
+  `204`, or `401 missing_or_invalid_token` when the caller holds no live
+  session.
+- Session tokens are stored as SHA-256 digests in `sessions.token`; the raw
+  bearer token is returned once at sign-in and never persisted. Databases from
+  older builds have their existing tokens hashed in place on first open, guarded
+  by `PRAGMA user_version` so a digest can never be hashed twice.
+- Expired rows are garbage-collected when the auth database is opened: sessions,
+  invitations and password-reset requests past `expires_at` are deleted. Live
+  rows are kept, and audit events are untouched.
+- Manual password reset: `POST /api/auth/users/{id}/password-reset` (admin only)
+  opens a request for a user in the caller's company and answers `202 {"status":
+  "reset_requested", "reset_id": <id>}`. The id is not a credential — only an
+  install-wide administrator can mint a link from it — and no token is returned.
+  `POST
+  /api/auth/password-resets/{id}/link` (install-wide administrator only) mints a
+  single-use 24-hour token, rotating any previous one; `POST
+  /api/auth/password-resets/accept` (public) takes `{"token", "password"}` in
+  the JSON body and sets the new password, revoking every session for that user
+  in the same transaction. Invalid, used and   expired links share one `400 invalid_reset` response.
+- Every `/api/auth` response carries `Cache-Control: no-store` and `Pragma:
+  no-cache`, so tokens, account lists and session listings are never retained
+  by a shared cache.
+- `GET /api/auth/audit` (admin only) reads the append-only auth ledger. It
+  accepts `action`, `occurred_from`, `occurred_to`, `after`, `limit` and
+  `format=json|csv`; JSON returns `{items, next_cursor, has_more}`, CSV returns
+  one bounded page with `X-Next-Cursor`/`X-Has-More`. A scoped admin sees only
+  rows tagged with its own `company_id` (an indexed column backfilled from
+  legacy metadata on open); install-scope rows remain private to the
+  install-wide administrator. `auth_audit` and `throttle_audit` reject
+  `UPDATE` with a trigger but allow `DELETE` only through the explicit
+  `prune_audit(before=...)` retention helpers, so an operator can bound growth
+  without editing history.
+- `GET /api/auth/users`, `/api/auth/invitations`, `/api/auth/sessions`,
+  `/api/auth/sessions/me` and `/api/audit-events` accept `limit` (default 100,
+  max 500) and `after` (an id cursor). The default response remains a flat
+  array; `paginated=true` returns `{items, next_cursor, has_more}`. Invitations
+  are ordered newest-first, all other listings oldest-first. Supporting indexes
+  cover tenant scopes and `(object_type, object_id)` lookups.
+
+- Operators can queue durable autonomous jobs in a separate SQLite queue
+  (`MEDIA_HOUSE_JOBS_DB`, default `.media_house/jobs.sqlite3`) with
+  `POST /api/jobs`; `GET /api/jobs` uses the same `limit`/`after` cursor as other
+  listings, and `GET /api/jobs/{id}`, `retry` and `cancel` are tenant-scoped with
+  identical 404s for unknown/foreign ids. The queue claims jobs atomically,
+  requeues failures with exponential backoff, dead-letters after `max_attempts`,
+  and recovers stale locks from crashed workers. Run a worker with
+  `.venv/bin/python -m media_house_api.cli worker --once` (or continuously
+  without `--once`, with SIGINT/SIGTERM graceful shutdown).
+- The three real handlers stay inside existing safety gates:
+  `discover_leads` runs bounded discovery (one authorized Overpass POST or a
+  saved result), then reuses the existing normalization, scoring, dedupe and
+  prospect import; `prepare_outreach_drafts` creates drafts only for eligible
+  verified/scored prospects without an existing draft, always
+  `PENDING_APPROVAL` with no send; `prune_audit_logs` calls the existing retention
+  helpers with a validated cutoff. No external queue service is required.
+- Approved drafts can be dispatched by operators/admins with
+  `POST /api/outreach-drafts/{id}/dispatch`. That endpoint only queues a
+  `send_approved_outreach` job; the worker resolves a pluggable delivery adapter
+  and re-checks approval, permission, opt-out state and a real destination
+  immediately before any send. `MEDIA_HOUSE_OUTREACH_MODE` defaults to
+  `dry_run` (or unset), which records `dry_run` deliveries without network
+  calls. `live` email uses `smtplib` with `MEDIA_HOUSE_SMTP_*`; WhatsApp/voice
+  use a signed JSON POST to `MEDIA_HOUSE_OUTREACH_WEBHOOK_URL`. A partially or
+  fully handled draft is never sent twice. Pre-send safety checks record a
+  `blocked` delivery and return `send_performed: false`; adapter
+  misconfiguration is recorded as `failed` and raised as a retryable job
+  error. Delivery attempts are stored in the `outreach_deliveries` table.
+- Inbound webhooks `POST /api/webhooks/outreach` and
+  `POST /api/webhooks/payments` require an HMAC-SHA256 signature of the raw
+  body in `X-Media-House-Signature` / `X-Media-House-Payment-Signature` using
+  `MEDIA_HOUSE_WEBHOOK_SECRET` / `MEDIA_HOUSE_PAYMENT_WEBHOOK_SECRET`; both fail
+  closed with 503 when their secret is unset. `opt_out` marks the prospect,
+  cancels pending send jobs and records one audit event per `event_id`.
+  `bounce` and `reply` update the delivery and prospect once. Payments verify
+  the invoice's currency and amount before marking it PAID, and replayed
+  events or a second UTR cannot double-credit.
+
+- Every path that sets a password — registration, invitation acceptance, reset
+  link redemption, the self-service change and the direct admin reset — requires
+  8 to 128 characters and
+  at least one non-whitespace character, answering `400 invalid_password`
+  otherwise. Whitespace around real characters is allowed. Sign-in is exempt,
+  so accounts that predate the policy can still authenticate and change their
+  password.
+
+Credential changes and credential use are written to `audit_events`:
+successful registrations record `user_created`, direct resets record
+`password_reset`, a self-service change records `password_changed_self`,
+link-based resets record `password_reset_requested`,
+`password_reset_link_issued` and `password_reset_completed`, and session
+revocation records `session_revoked` or `sessions_revoked`, with the acting
+administrator in `actor` and target identifiers in `metadata`. Sign-in records
+`login_succeeded` (the account in `actor`, plus `ip` and `user_agent`), every
+rejected sign-in — unknown address, wrong password or deactivated account —
+records `login_failed` (actor `unauthenticated`, with the
+submitted address and client address in `metadata`), the attempt that crosses
+the account lockout threshold additionally records `login_locked_out`, an
+administrator clearing one records `login_lockout_cleared`, and
+`DELETE /api/auth/revoke` records `logout_succeeded`, and a user revoking one
+of their own sessions records `session_revoked_self` with that user as both
+actor and target. No row ever contains a
+password, bearer token or token digest. An attempt refused while a lockout is
+already active is refused before the password check and is not audited again,
+so the unauthenticated endpoint cannot grow the table without bound.
+Security-critical changes — account creation, invitation acceptance, role
+changes, deactivations, direct resets, self-service password changes, completed
+link resets, session revocations and logout — are audited fail-closed. The change first writes an `auth_audit` row in
+the auth database, inside the same transaction as the change itself, so an audit
+write that fails rolls the change back and the caller gets a `500` with the
+previous state intact. (A no-op, such as revoking no live sessions, changes
+nothing and writes no row.) The row also mirrors into the CRM `audit_events`
+feed; that copy lives in a different SQLite file, is written after the commit
+and remains best-effort, which the `2xx` response reports with
+`X-Audit-Recorded: true|false` — a `false` value is also logged at ERROR.
 
 ## Safety boundary
 
@@ -126,6 +429,43 @@ python3 -m media_house.cli --db .media_house/demo.sqlite3 meeting-list \
 # The requirements capture/approval/export workflow is shown below.
 python3 -m media_house.cli --db .media_house/demo.sqlite3 export-csv export.csv
 ```
+
+### Backups and restores
+
+Take a consistent point-in-time snapshot before a pilot, and drill the restore
+before you need it:
+
+```bash
+# Snapshot the live database (refuses to write onto the live file).
+uv run media-house --db .media_house/media_house.sqlite3 backup \
+  backups/media_house-$(date +%Y%m%dT%H%M%SZ).sqlite3
+
+# Restore into a NEW file; an existing file is never overwritten.
+uv run media-house restore backups/media_house-20261204T101500Z.sqlite3 \
+  .media_house/restored.sqlite3
+```
+
+`backup` prints the snapshot path and the table list, and refuses to write onto
+the database it is copying. `restore` verifies the snapshot with
+`PRAGMA integrity_check` before reporting success, and exits `2` on a missing
+snapshot or an existing destination. A restore creates a new file and does not
+touch the running database: point `MEDIA_HOUSE_DB` at the restored file and
+restart to promote it.
+
+The same operations are available to an install-wide administrator over HTTP
+(`POST /api/admin/backup`, `POST /api/admin/restore`). A company-scoped
+administrator is refused, because a snapshot contains every tenant's rows. The
+API validates a restore but never repoints the running application.
+
+Those endpoints never touch arbitrary paths. A request names a file inside
+`MEDIA_HOUSE_BACKUPS_DIR` (default `.media_house/backups`); a relative name is
+anchored there, and any value that resolves outside it — a `..` traversal, an
+absolute path elsewhere, or a symlink pointing out — is refused with
+`400 path_outside_backups_dir`. The directory is created on first backup.
+
+`uv run --group dev python scripts/restore_drill.py` runs the full drill
+(snapshot → restore → `integrity_check` → boot the app on the restored file); CI
+runs it on every push so the recovery path cannot rot silently.
 
 The header-only supplied template is useful as a schema reference; an import
 row must contain the required values, and must use explicit `unknown` markers
@@ -290,6 +630,15 @@ uv run python -m unittest discover -s tests -v
 uv run python -m compileall -q media_house tests
 # An entirely synthetic saved-result preview, with no database/network access:
 uv run python -m media_house.cli discover import tests/fixtures/discovery_synthetic.json
+
+# Full pytest suite (install the dev group first: uv sync --group dev)
+uv run --group dev python -m pytest tests -q
+
+# End-to-end browser audit. It boots its own API against throwaway databases,
+# drives Chromium through /app and /portal, prints one PASS/FAIL per assertion
+# and exits non-zero on failure. Needs a browser once:
+#   uv run --group dev playwright install chromium
+uv run --group dev python scripts/browser_audit.py
 ```
 
 The discovery tests use synthetic JSON and injected HTTP openers. An explicit

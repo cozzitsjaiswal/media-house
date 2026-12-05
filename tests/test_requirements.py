@@ -140,7 +140,7 @@ class RequirementsWorkflowTests(unittest.TestCase):
         self.directory = Path(self.tempdir.name)
         self.store.import_csv(write_csv(self.directory, [lead_row()]), researcher="human-researcher")
         prospect = self.store.list_prospects()[0]
-        self.meeting = self.store.record_meeting(
+        self.meeting = self.store.record_requirements_meeting(
             prospect["id"],
             meeting_at="2026-10-20T10:00:00+05:30",
             notes="Synthetic meeting notes with no real customer data.",
@@ -325,7 +325,7 @@ class RequirementsWorkflowTests(unittest.TestCase):
         with MediaHouseStore(database) as store:
             store.import_csv(write_csv(self.directory, [lead_row()]), researcher="human-researcher")
             prospect = store.list_prospects()[0]
-            meeting = store.record_meeting(
+            meeting = store.record_requirements_meeting(
                 prospect["id"],
                 meeting_at="2026-10-20T10:00:00Z",
                 notes="Synthetic CLI meeting",

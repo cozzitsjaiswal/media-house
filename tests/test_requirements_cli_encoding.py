@@ -26,7 +26,7 @@ class RequirementsCLIEncodingTests(unittest.TestCase):
         self.addCleanup(self.store.close)
         self.store.import_csv(write_csv(self.directory, [lead_row()]), researcher="researcher")
         self.prospect_id = self.store.list_prospects()[0]["id"]
-        self.meeting = self.store.record_meeting(
+        self.meeting = self.store.record_requirements_meeting(
             self.prospect_id, meeting_at="2026-10-20T12:00:00Z", notes="Synthetic only",
             notes_permission="permission_granted", recording_policy="not_recorded", actor="founder",
         )
@@ -123,7 +123,7 @@ class RequirementsCLIEncodingTests(unittest.TestCase):
         self.assertEqual(b"", result.stderr)
         meeting = json.loads(result.stdout)
         self.assertEqual(notes, meeting["notes"])
-        self.assertIn(meeting, self.store.list_meetings(prospect_id=self.prospect_id))
+        self.assertIn(meeting, self.store.list_requirements_meetings(prospect_id=self.prospect_id))
         events = [event for event in self.store.list_audit_events() if event not in self.audits]
         self.assertEqual(1, len(events))
         self.assertEqual(actor, events[0]["actor"])
