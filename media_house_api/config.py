@@ -32,6 +32,11 @@ class Settings:
     jobs_database_path: str = ".media_house/jobs.sqlite3"
     """Path to the durable SQLite job queue (Phase 2 autonomous workflows)."""
 
+    backups_dir: str = ".media_house/backups"
+    """Directory the backup/restore API may read and write. A request names a
+    file inside it; paths escaping it are refused, so an HTTP caller cannot
+    reach the rest of the host filesystem."""
+
     secret_key: str = "dev-only-change-me-before-prod"
     """Cryptographic secret used for session/token signing. Rotate out of band."""
 
@@ -123,6 +128,7 @@ def load_settings() -> Settings:
         jobs_database_path=os.environ.get(
             "MEDIA_HOUSE_JOBS_DB", ".media_house/jobs.sqlite3"
         ),
+        backups_dir=os.environ.get("MEDIA_HOUSE_BACKUPS_DIR", ".media_house/backups"),
         cors_origins=os.environ.get("MEDIA_HOUSE_CORS_ORIGINS", "*"),
         trusted_proxies=os.environ.get("MEDIA_HOUSE_TRUSTED_PROXIES", ""),
         api_prefix=os.environ.get("MEDIA_HOUSE_API_PREFIX", "/api"),

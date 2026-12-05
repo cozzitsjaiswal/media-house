@@ -51,6 +51,7 @@ from .routers import (
     webhooks as webhooks_router,
     health as health_router,
     root as root_router,
+    admin as admin_router,
 )
 from .static import router as static_router
 
@@ -124,6 +125,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(renewals_router.router, prefix=settings.api_prefix, tags=["renewals"])
     app.include_router(jobs_router.router, prefix=settings.api_prefix, tags=["jobs"])
     app.include_router(webhooks_router.router, prefix=settings.api_prefix, tags=["webhooks"])
+    app.include_router(admin_router.router, prefix=settings.api_prefix, tags=["admin"])
     app.include_router(static_router)
 
     @app.exception_handler(ValidationError)

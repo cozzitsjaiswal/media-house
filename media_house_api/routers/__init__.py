@@ -10,6 +10,7 @@ __all__ = [
     "leads_import",
     "health",
     "root",
+    "admin",
     "client_requirements",
     "proposals",
     "invoices",

@@ -47,6 +47,11 @@ jobs:
       - name: Full pytest suite
         run: uv run --group dev python -m pytest tests -q
 
+      - name: Backup/restore drill
+        # Snapshot -> restore into a temp dir -> integrity_check -> boot the API
+        # on the restored file, so the recovery path cannot rot unnoticed.
+        run: uv run --group dev python scripts/restore_drill.py
+
       - name: Offline discovery workflow
         run: uv run --group dev media-house discover import tests/fixtures/discovery_synthetic.json
 

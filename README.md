@@ -430,6 +430,43 @@ python3 -m media_house.cli --db .media_house/demo.sqlite3 meeting-list \
 python3 -m media_house.cli --db .media_house/demo.sqlite3 export-csv export.csv
 ```
 
+### Backups and restores
+
+Take a consistent point-in-time snapshot before a pilot, and drill the restore
+before you need it:
+
+```bash
+# Snapshot the live database (refuses to write onto the live file).
+uv run media-house --db .media_house/media_house.sqlite3 backup \
+  backups/media_house-$(date +%Y%m%dT%H%M%SZ).sqlite3
+
+# Restore into a NEW file; an existing file is never overwritten.
+uv run media-house restore backups/media_house-20261204T101500Z.sqlite3 \
+  .media_house/restored.sqlite3
+```
+
+`backup` prints the snapshot path and the table list, and refuses to write onto
+the database it is copying. `restore` verifies the snapshot with
+`PRAGMA integrity_check` before reporting success, and exits `2` on a missing
+snapshot or an existing destination. A restore creates a new file and does not
+touch the running database: point `MEDIA_HOUSE_DB` at the restored file and
+restart to promote it.
+
+The same operations are available to an install-wide administrator over HTTP
+(`POST /api/admin/backup`, `POST /api/admin/restore`). A company-scoped
+administrator is refused, because a snapshot contains every tenant's rows. The
+API validates a restore but never repoints the running application.
+
+Those endpoints never touch arbitrary paths. A request names a file inside
+`MEDIA_HOUSE_BACKUPS_DIR` (default `.media_house/backups`); a relative name is
+anchored there, and any value that resolves outside it — a `..` traversal, an
+absolute path elsewhere, or a symlink pointing out — is refused with
+`400 path_outside_backups_dir`. The directory is created on first backup.
+
+`uv run --group dev python scripts/restore_drill.py` runs the full drill
+(snapshot → restore → `integrity_check` → boot the app on the restored file); CI
+runs it on every push so the recovery path cannot rot silently.
+
 The header-only supplied template is useful as a schema reference; an import
 row must contain the required values, and must use explicit `unknown` markers
 where contact, permission, or opt-out information is unresolved.

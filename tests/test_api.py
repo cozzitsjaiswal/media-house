@@ -50,6 +50,8 @@ def _app(retries: int = 3):
     settings = Settings(
         database_path=str(db),
         auth_database_path=str(auth_db),
+        # Keep the backup API's writable area inside this test's temp dir.
+        backups_dir=str(Path(tmp.name) / "backups"),
         cors_origins="*",
         api_prefix="/api",
         # Bootstrap the admin account for every test.

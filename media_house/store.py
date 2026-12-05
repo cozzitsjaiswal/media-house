@@ -3510,6 +3510,7 @@ class MediaHouseStore:
         # Refuse to snapshot a database onto itself.  The destination is
         # opened for writing, so copying the same real file in place would
         # truncate and corrupt both the source and the backup file.
+        path = os.fspath(path)
         if self.database not in {"", ":memory:"}:
             resolved = os.path.realpath(self.database)
             if os.path.exists(resolved) and os.path.realpath(path) == resolved:
@@ -3517,7 +3518,7 @@ class MediaHouseStore:
                     "refusing to back up a database onto itself: "
                     "source and destination resolve to the same file"
                 )
-        target = sqlite3.connect(str(path))
+        target = sqlite3.connect(path)
         target.row_factory = sqlite3.Row
         try:
             self.connection.backup(target)
