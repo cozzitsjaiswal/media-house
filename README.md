@@ -291,6 +291,55 @@ The REST API is mounted under `/api`. Accounts are managed by an administrator:
   `UPDATE` with a trigger but allow `DELETE` only through the explicit
   `prune_audit(before=...)` retention helpers, so an operator can bound growth
   without editing history.
+- `GET /api/admin/readiness` (admin only) answers `200 {"ready": true}` while
+  the install can do its work and `503 {"ready": false}` when a database
+  refuses writes, so a probe can gate traffic on it rather than on the process
+  merely being up. All three databases are probed, each reported in the same
+  shape as `checks.database`, `checks.auth_database` and `checks.jobs_database`
+  with `writable`, `contended`, the configured `path`, and the SQLite `error`
+  when it is not writable. The identity and queue files are included because a
+  read-only `auth.sqlite3` still serves reads while nobody can sign in, and a
+  queue that cannot be written stops dispatching and background work. `ready`
+  covers the CRM and identity files only; a queue fault is reported in
+  `checks.jobs_database` but does not `503`, because signing in and working the
+  CRM still succeed and refusing every request would break more than the fault
+  itself. `checks.backup` reports `snapshot` (the newest snapshot directory),
+  `age_seconds`, the watched `backups_dir`, and — against `max_age_seconds`,
+  set by `MEDIA_HOUSE_BACKUP_MAX_AGE_HOURS` (default 48) — a `stale` flag. A
+  missing snapshot is `stale: true` with a `null` age, because the only backup
+  you can restore is one that exists. Only a directory holding a
+  `manifest.json` counts, so a CRM-only copy or a half-written dot-prefixed
+  staging directory is not mistaken for one. Like the queue it is reported and
+  does not `503` — alert on `stale`, since a stale backup says nothing about
+  serving requests. A
+  database another
+  writer is holding the lock on is still ready: `SQLITE_BUSY` means "retry",
+  not "broken", and answering `503` there would pull a healthy, merely busy
+  instance out of rotation as traffic peaks. The probe reports
+  `checks.database.contended` with the lock message in `note`, so the state
+  stays visible without being fatal; a read-only file or a full disk is still
+  `503`. The probe runs on its own short-lived connection opened with no busy
+  timeout, so a lock is answered immediately rather than after the request
+  connection's five-second timeout, and a transaction already open elsewhere
+  cannot make a healthy install look broken. It also reports
+  `checks.job_queue`: `queued`, `running`, `backlog` (`queued + running`),
+  `oldest_queued_age_seconds` over `queued` rows and `dead_letter`. A queued row
+  is one an idle worker could claim now, so a job parked by retry backoff is
+  still `queued`; the age is `null` on an empty queue and is never clamped, so
+  a clock skew shows up as a negative age instead of a healthy zero. The
+  database check is a real write: it opens a transaction, creates a table and
+  rolls it back, because `BEGIN IMMEDIATE` alone succeeds against a database
+  whose directory will not accept the rollback journal. That is why a writable
+  file in a read-only directory is reported as not ready. `GET /api/health`
+  stays the unauthenticated liveness check with no database or queue detail.
+- Every response carries an `X-Request-ID` header, and every log line written
+  while serving that request is prefixed `[request_id=<id>]`, so a failure a
+  user reports can be matched to its log entries. A request that supplies a
+  plausible `X-Request-ID` (8-128 characters of `A-Za-z0-9._:-`) has it echoed
+  and logged; anything else is replaced with a generated 32-character id, so a
+  caller cannot inject control characters or unbounded text into the logs. The
+  id is also returned in the `request_id` field of an unexpected-error body,
+  and the id is cleared between requests so background work cannot inherit it.
 - `GET /api/auth/users`, `/api/auth/invitations`, `/api/auth/sessions`,
   `/api/auth/sessions/me` and `/api/audit-events` accept `limit` (default 100,
   max 500) and `after` (an id cursor). The default response remains a flat
@@ -432,30 +481,70 @@ python3 -m media_house.cli --db .media_house/demo.sqlite3 export-csv export.csv
 
 ### Backups and restores
 
-Take a consistent point-in-time snapshot before a pilot, and drill the restore
-before you need it:
+An install is three databases, not one: the CRM store, the identity store
+(users and sessions) and the durable job queue. A snapshot that covers only the
+CRM file restores into an install nobody can sign in to and whose queued work
+has vanished, so `backup` now snapshots all three by default:
 
 ```bash
-# Snapshot the live database (refuses to write onto the live file).
+# Snapshot every database (refuses to write onto a live file).
 uv run media-house --db .media_house/media_house.sqlite3 backup \
-  backups/media_house-$(date +%Y%m%dT%H%M%SZ).sqlite3
+  backups/install-$(date +%Y%m%dT%H%M%SZ)
 
-# Restore into a NEW file; an existing file is never overwritten.
-uv run media-house restore backups/media_house-20261204T101500Z.sqlite3 \
-  .media_house/restored.sqlite3
+# Restore into a NEW directory; an existing file is never overwritten.
+uv run media-house restore backups/install-20261204T101500Z \
+  .media_house/restored
+```
+
+The destination is a directory holding `crm.sqlite3`, `auth.sqlite3`,
+`jobs.sqlite3` and a `manifest.json` that records which components were
+captured. Every file is copied with the SQLite online backup API, so each one
+is a consistent point-in-time copy even while its database is being written;
+the three are not one atomic instant, so a job committed mid-backup can appear
+in the queue copy but not the CRM copy. `--auth-db` and `--jobs-db` (defaults
+`MEDIA_HOUSE_AUTH_DB`, or `.media_house/auth.sqlite3`, and
+`.media_house/jobs.sqlite3`) say where to find them. A missing or empty CRM or
+auth database fails the backup closed — a snapshot that silently omits
+identities looks restorable but is not — while the queue is optional, so a
+fresh install with no queue file still backs up. The files are staged and moved
+into place only once every component is copied, so a failure leaves no
+half-written snapshot. Every file in the snapshot, including the manifest, is
+written `0600` inside a `0700` directory: it holds password hashes and live
+session rows, so it must not be world-readable.
+
+`--scope crm` keeps the old single-file copy for moving CRM data alone:
+
+```bash
+uv run media-house --db .media_house/media_house.sqlite3 backup \
+  --scope crm backups/media_house.sqlite3
 ```
 
 `backup` prints the snapshot path and the table list, and refuses to write onto
-the database it is copying. `restore` verifies the snapshot with
-`PRAGMA integrity_check` before reporting success, and exits `2` on a missing
-snapshot or an existing destination. A restore creates a new file and does not
-touch the running database: point `MEDIA_HOUSE_DB` at the restored file and
-restart to promote it.
+the database it is copying. `restore` auto-detects the two formats, writes every
+restored file `0600` like the snapshot it came from, and verifies each one with
+`PRAGMA integrity_check` before reporting success,
+exiting `2` on a missing snapshot, an incomplete snapshot, or an existing
+destination. A restore creates new files and does not touch the running
+install: point `MEDIA_HOUSE_DB`, `MEDIA_HOUSE_AUTH_DB` and
+`MEDIA_HOUSE_JOBS_DB` at the restored directory and restart to promote it.
+
+The live databases are `0600` as well, not just their snapshots. Each store
+creates its own file owner-only before opening it and tightens an existing file
+on open, so an install created under a permissive umask, or by an older version,
+is fixed the next time the API or CLI touches it. SQLite creates a new
+`-journal`, `-wal` or `-shm` file beside a database with that database's mode,
+so those are private too; a sidecar left behind by a crash keeps its old mode,
+which is why the store also tightens any existing sidecars when it opens the
+file. This is a POSIX permission: on a filesystem without Unix modes (FAT,
+some network mounts) it is a no-op, and a snapshot copied onto one carries no
+protection.
 
 The same operations are available to an install-wide administrator over HTTP
-(`POST /api/admin/backup`, `POST /api/admin/restore`). A company-scoped
-administrator is refused, because a snapshot contains every tenant's rows. The
-API validates a restore but never repoints the running application.
+(`POST /api/admin/backup`, `POST /api/admin/restore`), which default to the same
+install scope; pass `"scope": "crm"` for the single-file CRM copy. A
+company-scoped administrator is refused, because a snapshot contains every
+tenant's rows and every account. The API validates a restore but never repoints
+the running application.
 
 Those endpoints never touch arbitrary paths. A request names a file inside
 `MEDIA_HOUSE_BACKUPS_DIR` (default `.media_house/backups`); a relative name is
@@ -464,8 +553,9 @@ absolute path elsewhere, or a symlink pointing out — is refused with
 `400 path_outside_backups_dir`. The directory is created on first backup.
 
 `uv run --group dev python scripts/restore_drill.py` runs the full drill
-(snapshot → restore → `integrity_check` → boot the app on the restored file); CI
-runs it on every push so the recovery path cannot rot silently.
+(snapshot → restore → `integrity_check` per file → boot the app on the restored
+databases and sign in with an account that exists only in the restored auth
+file); CI runs it on every push so the recovery path cannot rot silently.
 
 The header-only supplied template is useful as a schema reference; an import
 row must contain the required values, and must use explicit `unknown` markers

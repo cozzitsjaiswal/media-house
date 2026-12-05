@@ -28,6 +28,7 @@ from .db import AuthStore
 from .jobs import JobStore
 from .exceptions import ApiError
 from .logging import logger
+from . import request_id as request_id_state
 from .net import parse_trusted_proxies
 from .security import password_policy_error
 from .throttle import build_email_throttle, build_ip_throttle
@@ -76,6 +77,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     _ensure_admin(auth, settings)
 
     app = FastAPI(title="Media House API", version="0.1.0")
+
+    @app.middleware("http")
+    async def request_id_middleware(request: Request, call_next):
+        """Attach a correlation ID to every response and to that request's logs.
+
+        Registered before the other middleware so it also covers responses they
+        produce, including error envelopes and CORS preflights.
+        """
+        request_id = request_id_state.set_id(request.headers.get(request_id_state.HEADER))
+        # Stashed on the request too: a 500 is answered by the app's outermost
+        # error middleware, after this middleware has already cleared the
+        # context variable.
+        request.state.request_id = request_id
+        try:
+            response = await call_next(request)
+        finally:
+            request_id_state.reset()
+        response.headers[request_id_state.HEADER] = request_id
+        return response
 
     @app.middleware("http")
     async def no_store_auth(request: Request, call_next):
@@ -127,6 +147,39 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(webhooks_router.router, prefix=settings.api_prefix, tags=["webhooks"])
     app.include_router(admin_router.router, prefix=settings.api_prefix, tags=["admin"])
     app.include_router(static_router)
+
+    @app.exception_handler(Exception)
+    async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+        """Answer an unexpected failure in the same envelope as every other error.
+
+        Registered so the response still carries the request ID and a log line
+        names it: Starlette builds its own plain 500 outside this app's
+        middleware, where the correlation ID would otherwise be lost.
+        """
+        request_id = getattr(request.state, "request_id", None)
+        # Re-bind the ID so this line uses the same prefix as every other line
+        # for the request; this handler runs after the middleware cleared it.
+        if request_id:
+            request_id_state.set_id(request_id)
+        try:
+            logger.error(
+                "request failed",
+                exc=exc,
+                method=request.method,
+                path=request.url.path,
+            )
+        finally:
+            request_id_state.reset()
+        return JSONResponse(
+            status_code=500,
+            content={
+                "code": "internal_error",
+                "message": "an unexpected error occurred",
+                "errors": [],
+                "request_id": request_id,
+            },
+            headers={request_id_state.HEADER: request_id} if request_id else None,
+        )
 
     @app.exception_handler(ValidationError)
     async def _validation_exception_handler(request: Request, exc: ValidationError) -> JSONResponse:

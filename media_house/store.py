@@ -29,6 +29,8 @@ from .normalization import (
     validate_source_url,
 )
 from . import requirements as requirements_contract
+from .permissions import DATABASE_FILE_MODE, ensure_owner_only
+from .probe import WriteProbe, probe_write
 from .scoring import SCORING_DISCLAIMER, calculate_fit_score
 from .timeutil import parse_optional_utc_timestamp, parse_utc_timestamp, utc_now
 
@@ -741,6 +743,7 @@ class MediaHouseStore:
         self.database = str(database)
         if self.database not in {":memory:", ""}:
             Path(self.database).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
+            ensure_owner_only(self.database)
         self.connection = sqlite3.connect(self.database, check_same_thread=False)
         self.connection.row_factory = sqlite3.Row
         self.connection.isolation_level = None
@@ -3500,6 +3503,16 @@ class MediaHouseStore:
     # Backup / restore                                                   #
     # ---------------------------------------------------------------- #
 
+    def write_probe(self) -> WriteProbe:
+        """Report whether this database accepts writes, without changing it.
+
+        The probe itself lives in :mod:`media_house.probe` because the identity
+        store and the job queue answer the same readiness question; see
+        :func:`media_house.probe.probe_write` for why it needs a private
+        connection and why a held lock is reported as contended, not broken.
+        """
+        return probe_write(self.database, self.connection)
+
     def backup(self, path: str | os.PathLike[str]) -> dict[str, Any]:
         """Create a consistent copy of the live database file using the SQLite
         online backup API.
@@ -3522,6 +3535,9 @@ class MediaHouseStore:
         target.row_factory = sqlite3.Row
         try:
             self.connection.backup(target)
+            # A copy takes the umask's mode, and the CRM store holds contact
+            # and commercial data, so it is not left group/world readable.
+            os.chmod(path, DATABASE_FILE_MODE)
             tables = list(target.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
             ).fetchall())
@@ -3566,6 +3582,8 @@ class MediaHouseStore:
                 backup_conn.backup(target_conn)
             finally:
                 target_conn.close()
+            # Keep the backup's owner-only mode on the restored file too.
+            os.chmod(destination, DATABASE_FILE_MODE)
         finally:
             if backup_conn is not None:
                 backup_conn.close()

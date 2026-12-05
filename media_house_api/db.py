@@ -16,6 +16,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from media_house.permissions import ensure_owner_only
+from media_house.probe import WriteProbe, probe_write
+
 from .config import Settings
 from .security import (
     DUMMY_PASSWORD_HASH,
@@ -201,6 +204,9 @@ class AuthStore:
         self._write_lock = threading.RLock()
         self.database = str(database)
         Path(self.database).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
+        # Password hashes and live sessions live here, so the file is never
+        # group- or world-readable, even briefly while being created.
+        ensure_owner_only(self.database)
         self.connection = sqlite3.connect(self.database, check_same_thread=False)
         self.connection.row_factory = sqlite3.Row
         try:
@@ -493,6 +499,15 @@ class AuthStore:
             )
             self.connection.commit()
         return cursor.rowcount
+
+    def write_probe(self) -> WriteProbe:
+        """Report whether the identity database accepts writes right now.
+
+        Readiness has to cover this file too: a read-only or full
+        ``auth.sqlite3`` still answers reads, but nobody can sign in or open a
+        session, so the install is not ready even though the CRM file is fine.
+        """
+        return probe_write(self.database, self.connection)
 
     def close(self) -> None:
         self.connection.close()

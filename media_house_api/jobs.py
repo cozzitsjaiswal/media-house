@@ -15,6 +15,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from media_house.permissions import ensure_owner_only
+from media_house.probe import WriteProbe, probe_write
+
 from .security import now_iso
 
 JOB_STATUSES = (
@@ -55,6 +58,8 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_claim
     ON jobs(status, run_after, id);
+CREATE INDEX IF NOT EXISTS idx_jobs_queued_age
+    ON jobs(created_at, id) WHERE status = 'queued';
 CREATE INDEX IF NOT EXISTS idx_jobs_company
     ON jobs(company_id, id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_idempotency
@@ -98,6 +103,9 @@ class JobStore:
         self.database = str(database)
         if self.database != ":memory:":
             Path(self.database).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
+            # Job payloads carry prospect and outreach detail, so the queue file
+            # is owner-only like the two stores it works against.
+            ensure_owner_only(self.database)
         self._stale_seconds = stale_seconds
         self._lock = threading.RLock()
         self.connection = sqlite3.connect(self.database, check_same_thread=False, isolation_level=None)
@@ -134,6 +142,14 @@ class JobStore:
                 raise
             else:
                 self.connection.commit()
+
+    def write_probe(self) -> WriteProbe:
+        """Report whether the queue database accepts writes right now.
+
+        A queue that cannot be written to stops the background work even while
+        every read still succeeds, so readiness covers it as well.
+        """
+        return probe_write(self.database, self.connection)
 
     def close(self) -> None:
         with self._lock:
@@ -235,6 +251,36 @@ class JobStore:
             f"SELECT * FROM jobs{where} ORDER BY id LIMIT ?", (*params, limit)
         ).fetchall()
         return [self._row(row) for row in rows]  # type: ignore[misc]
+
+    def queue_stats(self, *, now: datetime | None = None) -> dict[str, Any]:
+        """Report backlog size and how long the oldest queued job has waited.
+
+        Backlog is every job still waiting to run: ``queued`` rows are eligible
+        now, and a ``running`` row holds its slot until the worker finishes. The
+        age is measured from when the job was first queued and is not clamped,
+        so a clock skew shows up as a negative age rather than a healthy zero.
+        """
+        reference = now or datetime.now(timezone.utc)
+        counts = {
+            row["status"]: row["count"]
+            for row in self.connection.execute(
+                "SELECT status, COUNT(*) AS count FROM jobs GROUP BY status"
+            ).fetchall()
+        }
+        oldest = self.connection.execute(
+            "SELECT created_at FROM jobs WHERE status = 'queued' "
+            "ORDER BY created_at, id LIMIT 1"
+        ).fetchone()
+        age_seconds: float | None = None
+        if oldest is not None:
+            age_seconds = round((reference - _dt(oldest["created_at"])).total_seconds(), 3)
+        return {
+            "queued": counts.get("queued", 0),
+            "running": counts.get("running", 0),
+            "backlog": counts.get("queued", 0) + counts.get("running", 0),
+            "oldest_queued_age_seconds": age_seconds,
+            "dead_letter": counts.get("dead_letter", 0),
+        }
 
     def recover_stale_locks(self) -> int:
         """Return running jobs whose worker vanished past the stale window."""

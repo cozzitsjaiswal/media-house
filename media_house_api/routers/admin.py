@@ -18,6 +18,7 @@ from typing import Any
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
+from media_house import install_backup
 from media_house.errors import NotFoundError, SelfBackupError, ValidationError
 from media_house.store import MediaHouseStore
 
@@ -30,6 +31,9 @@ router = APIRouter()
 
 class BackupRequest(BaseModel):
     destination: str
+    # ``install`` captures all three databases, which is what a restore needs
+    # to bring back a working system; ``crm`` keeps the older CRM-only copy.
+    scope: str = "install"
 
 
 class RestoreRequest(BaseModel):
@@ -81,16 +85,37 @@ def create_backup(
     store: MediaHouseStore = Depends(get_store),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
-    """Write a consistent point-in-time snapshot inside the backups directory."""
+    """Write a snapshot of the whole install inside the backups directory.
+
+    The default scope captures the CRM, identity and job-queue databases: a
+    CRM-only copy restores into an install nobody can sign in to and whose
+    queued work is gone, so the smaller scope is opt-in for a targeted copy.
+    """
     _owner_only(current)
     destination = _inside_backups_dir(
         payload.destination, settings.backups_dir, "destination"
     )
     Path(settings.backups_dir).expanduser().mkdir(parents=True, exist_ok=True)
+    if payload.scope == "crm":
+        try:
+            return store.backup(destination)
+        except SelfBackupError as exc:
+            raise bad_request("self_backup", str(exc)) from None
+    if payload.scope != "install":
+        raise bad_request(
+            "invalid_scope", "scope must be 'install' (all databases) or 'crm'"
+        )
     try:
-        return store.backup(destination)
-    except SelfBackupError as exc:
-        raise bad_request("self_backup", str(exc)) from None
+        return install_backup.backup_install(
+            {
+                "crm": settings.database_path,
+                "auth": settings.auth_database_path,
+                "jobs": settings.jobs_database_path,
+            },
+            destination,
+        )
+    except ValidationError as exc:
+        raise bad_request("invalid_backup", str(exc)) from None
 
 
 @router.post("/admin/restore", status_code=201)
@@ -99,18 +124,29 @@ def restore_backup(
     current: dict = Depends(admin_only()),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
-    """Restore a snapshot from the backups directory into a new file there.
+    """Restore a snapshot from the backups directory into a new directory there.
 
-    The restore runs on a scratch store, so the live connection is neither
-    closed nor repointed while requests are in flight. Promoting the restored
-    file stays an explicit operator step: point ``MEDIA_HOUSE_DB`` at it and
-    restart.
+    An install snapshot restores all three databases together, so the promoted
+    install has its identities and queue as well as its CRM rows. A CRM-only
+    snapshot (the older single-file format) still restores as one file.
+
+    The restore writes new files, so the live connection is neither closed nor
+    repointed while requests are in flight. Promoting the restored files stays
+    an explicit operator step: point the ``MEDIA_HOUSE_*_DB`` variables at them
+    and restart.
     """
     _owner_only(current)
     source = _inside_backups_dir(payload.source, settings.backups_dir, "source")
     destination = _inside_backups_dir(
         payload.destination, settings.backups_dir, "destination"
     )
+    if Path(source).is_dir():
+        try:
+            return install_backup.restore_install(source, destination)
+        except NotFoundError:
+            raise not_found("backup_not_found", "backup not found") from None
+        except ValidationError as exc:
+            raise bad_request("invalid_restore", str(exc)) from None
     with MediaHouseStore(":memory:") as scratch:
         try:
             return scratch.restore(source, destination=destination)

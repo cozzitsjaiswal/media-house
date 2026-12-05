@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import json
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -21,6 +22,8 @@ from test_api import ADMIN_EMAIL, ADMIN_PASSWORD, _app  # noqa: E402
 
 from media_house.cli import main  # noqa: E402
 from media_house.store import MediaHouseStore  # noqa: E402
+from media_house_api.db import AuthStore  # noqa: E402
+from media_house_api.jobs import JobStore  # noqa: E402
 
 
 class BackupCLITests(unittest.TestCase):
@@ -33,6 +36,17 @@ class BackupCLITests(unittest.TestCase):
             store.create_company(
                 name="CliCo", region="Maharashtra", industry="industrial-services"
             )
+        # An install snapshot needs the identity and queue databases too.
+        self.auth = self.directory / "auth.sqlite3"
+        AuthStore(str(self.auth)).create_user(
+            email="cli@local", password="cli-password-1", name="Cli", role="admin"
+        )
+        self.jobs = self.directory / "jobs.sqlite3"
+        JobStore(str(self.jobs)).create_job(
+            company_id=None,
+            job_type="prune_audit_logs",
+            payload={"before": "2026-01-01T00:00:00Z"},
+        )
 
     def run_cli(self, *args: str) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
@@ -40,36 +54,77 @@ class BackupCLITests(unittest.TestCase):
             status = main(list(args))
         return status, out.getvalue(), err.getvalue()
 
-    def test_backup_writes_a_snapshot(self) -> None:
-        snapshot = self.directory / "snapshot.sqlite3"
-        status, out, err = self.run_cli("--db", str(self.source), "backup", str(snapshot))
+    def backup(self, snapshot: Path, *extra: str) -> tuple[int, str, str]:
+        return self.run_cli(
+            "--db",
+            str(self.source),
+            "backup",
+            str(snapshot),
+            "--auth-db",
+            str(self.auth),
+            "--jobs-db",
+            str(self.jobs),
+            *extra,
+        )
+
+    def test_backup_writes_an_install_snapshot(self) -> None:
+        snapshot = self.directory / "snapshot"
+        status, out, err = self.backup(snapshot)
         self.assertEqual(status, 0, err)
         payload = json.loads(out)
-        self.assertTrue(snapshot.is_file())
-        self.assertIn("companies", payload["tables"])
-        self.assertGreater(payload["count"], 0)
+        self.assertTrue(snapshot.is_dir())
+        self.assertEqual(set(payload["components"]), {"crm", "auth", "jobs"})
+        for key in ("crm", "auth", "jobs"):
+            self.assertTrue(payload["components"][key]["present"], key)
+            self.assertGreater(payload["components"][key]["tables"], 0, key)
 
-    def test_restore_creates_a_new_database(self) -> None:
-        snapshot = self.directory / "snapshot.sqlite3"
-        self.assertEqual(
-            self.run_cli("--db", str(self.source), "backup", str(snapshot))[0], 0
-        )
-        restored = self.directory / "restored.sqlite3"
+    def test_crm_scope_writes_a_single_file(self) -> None:
+        snapshot = self.directory / "crm-only.sqlite3"
+        status, out, err = self.backup(snapshot, "--scope", "crm")
+        self.assertEqual(status, 0, err)
+        self.assertTrue(snapshot.is_file())
+        self.assertIn("companies", json.loads(out)["tables"])
+        # The single-file copy holds the same contact data as the install,
+        # so it is not left world-readable.
+        self.assertEqual(snapshot.stat().st_mode & 0o777, 0o600)
+
+    def test_crm_scope_restore_keeps_the_file_owner_only(self) -> None:
+        snapshot = self.directory / "crm-only.sqlite3"
+        self.assertEqual(self.backup(snapshot, "--scope", "crm")[0], 0)
+        restored = self.directory / "crm-restored.sqlite3"
         status, out, err = self.run_cli("restore", str(snapshot), str(restored))
         self.assertEqual(status, 0, err)
         self.assertTrue(json.loads(out)["restored"])
-        self.assertTrue(restored.is_file())
-        with MediaHouseStore(restored) as store:
+        self.assertEqual(restored.stat().st_mode & 0o777, 0o600)
+
+    def test_restore_creates_a_new_install(self) -> None:
+        snapshot = self.directory / "snapshot"
+        self.assertEqual(self.backup(snapshot)[0], 0)
+        restored = self.directory / "restored"
+        status, out, err = self.run_cli("restore", str(snapshot), str(restored))
+        self.assertEqual(status, 0, err)
+        self.assertTrue(json.loads(out)["restored"])
+        self.assertEqual(set(json.loads(out)["components"]), {"crm", "auth", "jobs"})
+        with MediaHouseStore(restored / "crm.sqlite3") as store:
             names = [row["name"] for row in store.list_companies()]
         self.assertEqual(names, ["CliCo"])
+        # The restored identity database still holds the account.
+        connection = sqlite3.connect(restored / "auth.sqlite3")
+        try:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM users WHERE email = 'cli@local'"
+                ).fetchone()[0],
+                1,
+            )
+        finally:
+            connection.close()
 
     def test_restore_does_not_create_the_default_database(self) -> None:
         """A restore must not leave a stray empty file at the default --db path."""
-        snapshot = self.directory / "snapshot.sqlite3"
-        self.assertEqual(
-            self.run_cli("--db", str(self.source), "backup", str(snapshot))[0], 0
-        )
-        restored = self.directory / "restored.sqlite3"
+        snapshot = self.directory / "snapshot"
+        self.assertEqual(self.backup(snapshot)[0], 0)
+        restored = self.directory / "restored"
         status, _, err = self.run_cli(
             "--db", str(self.directory / "unused.sqlite3"),
             "restore", str(snapshot), str(restored),
@@ -78,22 +133,21 @@ class BackupCLITests(unittest.TestCase):
         self.assertFalse((self.directory / "unused.sqlite3").exists())
 
     def test_restore_refuses_to_overwrite(self) -> None:
-        snapshot = self.directory / "snapshot.sqlite3"
-        self.assertEqual(
-            self.run_cli("--db", str(self.source), "backup", str(snapshot))[0], 0
-        )
-        existing = self.directory / "existing.sqlite3"
-        existing.write_bytes(b"keep me")
+        snapshot = self.directory / "snapshot"
+        self.assertEqual(self.backup(snapshot)[0], 0)
+        existing = self.directory / "existing"
+        existing.mkdir()
+        (existing / "crm.sqlite3").write_bytes(b"keep me")
         status, _, err = self.run_cli("restore", str(snapshot), str(existing))
         self.assertEqual(status, 2)
         self.assertIn("refusing to overwrite", err)
-        self.assertEqual(existing.read_bytes(), b"keep me")
+        self.assertEqual((existing / "crm.sqlite3").read_bytes(), b"keep me")
 
     def test_restore_reports_a_missing_snapshot(self) -> None:
         status, _, err = self.run_cli(
             "restore",
-            str(self.directory / "absent.sqlite3"),
-            str(self.directory / "new.sqlite3"),
+            str(self.directory / "absent"),
+            str(self.directory / "new"),
         )
         self.assertEqual(status, 2)
         self.assertIn("backup not found", err)
@@ -125,28 +179,31 @@ class BackupAPITests(unittest.TestCase):
         )
         self.assertEqual(created.status_code, 201, created.text)
 
-        snapshot = self.backups / "api-snapshot.sqlite3"
+        snapshot = self.backups / "api-snapshot"
         backup = self.client.post(
             "/api/admin/backup", json={"destination": str(snapshot)}, headers=headers
         )
         self.assertEqual(backup.status_code, 201, backup.text)
-        self.assertIn("companies", backup.json()["tables"])
-        self.assertTrue(snapshot.is_file())
+        self.assertEqual(
+            set(backup.json()["components"]), {"crm", "auth", "jobs"}
+        )
+        self.assertTrue(snapshot.is_dir())
 
-        restored = self.backups / "api-restored.sqlite3"
+        restored = self.backups / "api-restored"
         restore = self.client.post(
             "/api/admin/restore",
             json={"source": str(snapshot), "destination": str(restored)},
             headers=headers,
         )
         self.assertEqual(restore.status_code, 201, restore.text)
+        body = restore.json()
         self.assertEqual(
-            restore.json(),
+            {key: body[key] for key in ("source", "destination", "restored")},
             {"source": str(snapshot), "destination": str(restored), "restored": True},
         )
-        self.assertTrue(restored.is_file())
+        self.assertTrue(restored.is_dir())
 
-        with MediaHouseStore(restored) as store:
+        with MediaHouseStore(restored / "crm.sqlite3") as store:
             names = [row["name"] for row in store.list_companies()]
         self.assertIn("ApiCo", names)
 
@@ -160,13 +217,13 @@ class BackupAPITests(unittest.TestCase):
             json={"name": "LiveCo", "region": "Maharashtra", "industry": "agri-tech"},
             headers=headers,
         )
-        snapshot = self.backups / "live-snapshot.sqlite3"
+        snapshot = self.backups / "live-snapshot"
         self.client.post(
             "/api/admin/backup", json={"destination": str(snapshot)}, headers=headers
         )
         self.client.post(
             "/api/admin/restore",
-            json={"source": str(snapshot), "destination": str(self.backups / "r.sqlite3")},
+            json={"source": str(snapshot), "destination": str(self.backups / "r")},
             headers=headers,
         )
         self.assertEqual(self.client.app.state.store.database, live_database)
@@ -217,12 +274,13 @@ class BackupAPITests(unittest.TestCase):
 
     def test_restore_refuses_an_existing_destination(self) -> None:
         headers = self.admin_headers()
-        snapshot = self.backups / "dup-snapshot.sqlite3"
+        snapshot = self.backups / "dup-snapshot"
         self.client.post(
             "/api/admin/backup", json={"destination": str(snapshot)}, headers=headers
         )
-        existing = self.backups / "occupied.sqlite3"
-        existing.write_bytes(b"keep me")
+        existing = self.backups / "occupied"
+        existing.mkdir()
+        (existing / "crm.sqlite3").write_bytes(b"keep me")
         response = self.client.post(
             "/api/admin/restore",
             json={"source": str(snapshot), "destination": str(existing)},
@@ -230,15 +288,15 @@ class BackupAPITests(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 400, response.text)
         self.assertEqual(response.json()["detail"]["code"], "invalid_restore")
-        self.assertEqual(existing.read_bytes(), b"keep me")
+        self.assertEqual((existing / "crm.sqlite3").read_bytes(), b"keep me")
 
     def test_restore_reports_a_missing_snapshot(self) -> None:
         headers = self.admin_headers()
         response = self.client.post(
             "/api/admin/restore",
             json={
-                "source": str(self.backups / "absent.sqlite3"),
-                "destination": str(self.backups / "new.sqlite3"),
+                "source": str(self.backups / "absent"),
+                "destination": str(self.backups / "new"),
             },
             headers=headers,
         )
@@ -295,7 +353,7 @@ class BackupAPITests(unittest.TestCase):
         )
 
     def test_restore_rejects_a_destination_outside_the_directory(self) -> None:
-        snapshot = self.backups / "confine-snapshot.sqlite3"
+        snapshot = self.backups / "confine-snapshot"
         headers = self.admin_headers()
         self.client.post(
             "/api/admin/backup", json={"destination": str(snapshot)}, headers=headers
@@ -312,10 +370,10 @@ class BackupAPITests(unittest.TestCase):
         """A relative name is anchored at the backups directory, not the cwd."""
         headers = self.admin_headers()
         response = self.client.post(
-            "/api/admin/backup", json={"destination": "relative.sqlite3"}, headers=headers
+            "/api/admin/backup", json={"destination": "relative"}, headers=headers
         )
         self.assertEqual(response.status_code, 201, response.text)
-        self.assertTrue((self.backups / "relative.sqlite3").is_file())
+        self.assertTrue((self.backups / "relative").is_dir())
 
 
 if __name__ == "__main__":

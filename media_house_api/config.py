@@ -37,6 +37,12 @@ class Settings:
     file inside it; paths escaping it are refused, so an HTTP caller cannot
     reach the rest of the host filesystem."""
 
+    backup_max_age_hours: int = 48
+    """How old the newest snapshot may be before readiness reports it stale.
+
+    Readiness reports the age either way; this only decides the ``stale`` flag,
+    so an operator can be warned well before a backup is actually needed."""
+
     secret_key: str = "dev-only-change-me-before-prod"
     """Cryptographic secret used for session/token signing. Rotate out of band."""
 
@@ -116,6 +122,25 @@ def validate_prod_settings(settings: Settings) -> None:
             )
 
 
+def _positive_hours(name: str, default: int) -> int:
+    """Read a whole number of hours, refusing a value that makes no sense.
+
+    Zero would mark every snapshot stale the moment it is taken, and a
+    non-numeric value would otherwise escape as a bare ``ValueError`` from
+    ``load_settings`` without naming the variable that was wrong.
+    """
+    raw = os.environ.get(name, str(default))
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValidationError(
+            f"{name} must be a whole number of hours, got {raw!r}"
+        ) from None
+    if value <= 0:
+        raise ValidationError(f"{name} must be greater than zero, got {value}")
+    return value
+
+
 def load_settings() -> Settings:
     return Settings(
         secret_key=os.environ.get(
@@ -129,6 +154,7 @@ def load_settings() -> Settings:
             "MEDIA_HOUSE_JOBS_DB", ".media_house/jobs.sqlite3"
         ),
         backups_dir=os.environ.get("MEDIA_HOUSE_BACKUPS_DIR", ".media_house/backups"),
+        backup_max_age_hours=_positive_hours("MEDIA_HOUSE_BACKUP_MAX_AGE_HOURS", 48),
         cors_origins=os.environ.get("MEDIA_HOUSE_CORS_ORIGINS", "*"),
         trusted_proxies=os.environ.get("MEDIA_HOUSE_TRUSTED_PROXIES", ""),
         api_prefix=os.environ.get("MEDIA_HOUSE_API_PREFIX", "/api"),

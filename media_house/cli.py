@@ -9,6 +9,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
+from . import install_backup
 from .errors import MediaHouseError, ValidationError
 from .store import MediaHouseStore
 from .discovery import BoundingBox, CategoryFilter, DiscoveryConfig, DiscoveryError, build_plan
@@ -187,17 +188,37 @@ def _parser() -> argparse.ArgumentParser:
     payment_list.add_argument("--order-id", type=int)
 
     backup_parser = subparsers.add_parser(
-        "backup", help="write a consistent point-in-time snapshot of the database"
+        "backup",
+        help="snapshot the install (CRM, auth and jobs) or just the CRM database",
     )
-    backup_parser.add_argument("--db", dest="db", default=argparse.SUPPRESS, help="SQLite database path")
-    backup_parser.add_argument("output", type=Path, help="destination file for the snapshot")
+    backup_parser.add_argument("--db", dest="db", default=argparse.SUPPRESS, help="CRM SQLite database path")
+    backup_parser.add_argument("output", type=Path, help="destination directory for the snapshot")
+    backup_parser.add_argument(
+        "--scope",
+        choices=("install", "crm"),
+        default="install",
+        help="install captures every database a restore needs (default); crm copies one file",
+    )
+    backup_parser.add_argument(
+        "--auth-db",
+        default=os.environ.get("MEDIA_HOUSE_AUTH_DB", ".media_house/auth.sqlite3"),
+        help="identity SQLite database path (install scope)",
+    )
+    backup_parser.add_argument(
+        "--jobs-db",
+        default=os.environ.get("MEDIA_HOUSE_JOBS_DB", ".media_house/jobs.sqlite3"),
+        help="job-queue SQLite database path (install scope)",
+    )
 
     restore_parser = subparsers.add_parser(
-        "restore", help="restore a snapshot into a NEW database file and verify it"
+        "restore",
+        help="restore a snapshot into NEW database files and verify them",
     )
-    restore_parser.add_argument("source", type=Path, help="snapshot file to restore from")
     restore_parser.add_argument(
-        "destination", type=Path, help="new database file to create"
+        "source", type=Path, help="snapshot directory (or a single CRM snapshot file)"
+    )
+    restore_parser.add_argument(
+        "destination", type=Path, help="new directory (or file) to create"
     )
 
     discovery_parser = subparsers.add_parser("discover", help="plan, fetch for review, or import public OSM business records")
@@ -320,13 +341,32 @@ def main(argv: list[str] | None = None) -> int:
         if arguments.command == "finder":
             return _finder_command(arguments)
         if arguments.command == "restore":
-            # A restore writes a NEW database and never reads ``--db``, so it
-            # runs on an in-memory store rather than creating an empty file at
-            # the default path.
-            with MediaHouseStore(":memory:") as scratch:
-                result = scratch.restore(
-                    arguments.source, destination=arguments.destination
+            # A snapshot directory restores every database the install needs;
+            # a single file is the older CRM-only snapshot format. Neither
+            # reads ``--db``, so the CRM-only path runs on an in-memory store
+            # rather than creating an empty file at the default path.
+            if arguments.source.is_dir():
+                result = install_backup.restore_install(
+                    arguments.source, arguments.destination
                 )
+            else:
+                with MediaHouseStore(":memory:") as scratch:
+                    result = scratch.restore(
+                        arguments.source, destination=str(arguments.destination)
+                    )
+            print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+            return 0
+        if arguments.command == "backup" and arguments.scope == "install":
+            # Install scope never opens the CRM store: it copies all three
+            # files, so it does not need (or create) a database at ``--db``.
+            result = install_backup.backup_install(
+                {
+                    "crm": arguments.db,
+                    "auth": arguments.auth_db,
+                    "jobs": arguments.jobs_db,
+                },
+                arguments.output,
+            )
             print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
             return 0
         with MediaHouseStore(arguments.db) as store:

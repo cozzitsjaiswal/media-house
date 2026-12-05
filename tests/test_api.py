@@ -50,8 +50,10 @@ def _app(retries: int = 3):
     settings = Settings(
         database_path=str(db),
         auth_database_path=str(auth_db),
-        # Keep the backup API's writable area inside this test's temp dir.
+        # Keep the backup API's writable area inside this test's temp dir, and
+        # give every test its own job queue instead of the repository's file.
         backups_dir=str(Path(tmp.name) / "backups"),
+        jobs_database_path=str(Path(tmp.name) / "jobs.sqlite3"),
         cors_origins="*",
         api_prefix="/api",
         # Bootstrap the admin account for every test.
