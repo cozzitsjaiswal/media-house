@@ -1,0 +1,22 @@
+[Unit]
+Description=Media House job worker
+Documentation=file://%h/media-house/README.md
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/media-house
+# The worker sends approved outreach in live mode and reads the same database
+# paths as the API, so it loads the same owner-only environment file instead of
+# carrying its own copy of the settings.
+EnvironmentFile=%h/media-house/.media_house/media-house.env
+# ``--production`` runs the same validation the API factory does, so the
+# worker cannot start against a configuration the API would refuse.
+ExecStart=%h/media-house/.venv/bin/python -m media_house_api.cli worker --poll-seconds 5 --production
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

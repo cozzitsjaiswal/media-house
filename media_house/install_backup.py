@@ -32,6 +32,7 @@ from typing import Any, Mapping
 
 from .errors import NotFoundError, ValidationError
 from .permissions import DATABASE_FILE_MODE
+from .sqlite_tuning import make_self_contained
 
 MANIFEST_NAME = "manifest.json"
 MANIFEST_VERSION = 1
@@ -72,9 +73,15 @@ def _copy_database(source: str, destination: str) -> int:
     target_connection = sqlite3.connect(destination)
     try:
         source_connection.backup(target_connection)
-        return target_connection.execute(
+        tables = target_connection.execute(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'"
         ).fetchone()[0]
+        # The copy inherits the live database's WAL mode. Leaving it in WAL
+        # writes the snapshot as a file plus a -wal holding recent frames, and
+        # a restore that copies only the .sqlite3 file would silently lose
+        # them. One self-contained file per component is the whole contract.
+        make_self_contained(target_connection)
+        return tables
     finally:
         target_connection.close()
         source_connection.close()

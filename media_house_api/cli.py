@@ -14,7 +14,7 @@ from pathlib import Path
 
 from media_house.store import MediaHouseStore
 
-from .config import load_settings
+from .config import load_production_settings, load_settings
 from .db import AuthStore
 from .jobs import JobStore
 from .throttle import build_email_throttle, build_ip_throttle
@@ -29,10 +29,18 @@ def main() -> None:
     worker.add_argument("--max-jobs", type=int, help="stop after this many jobs")
     worker.add_argument("--poll-seconds", type=float, default=1.0)
     worker.add_argument("--stale-seconds", type=int, default=300)
+    worker.add_argument(
+        "--production",
+        action="store_true",
+        help="validate production settings (same checks as the API) before starting",
+    )
     args = parser.parse_args()
     if args.command != "worker":
         parser.error("unsupported command")
-    settings = load_settings()
+    # The worker writes the same databases and sends the same outreach as the
+    # API, so in production it fails closed on the same configuration instead
+    # of quietly running with development defaults.
+    settings = load_production_settings() if args.production else load_settings()
     Path(settings.jobs_database_path).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
     context = JobContext(
         jobs=JobStore(settings.jobs_database_path, stale_seconds=args.stale_seconds),

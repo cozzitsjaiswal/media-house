@@ -1,0 +1,24 @@
+[Unit]
+Description=Media House API backend
+Documentation=file://%h/media-house/README.md
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/media-house
+# Secrets (the bootstrap admin password, SMTP and webhook keys) live in one
+# owner-only file rather than in this unit: a unit file is world-readable, so a
+# credential in Environment= is readable by every account on the host. The file
+# is gitignored and created by the install steps in README.md.
+EnvironmentFile=%h/media-house/.media_house/media-house.env
+# The production factory validates the environment and fails closed on a
+# development default, a wildcard CORS list or a missing secret. Never fall
+# back to ``create_app`` here: that path accepts development defaults.
+ExecStart=%h/media-house/.venv/bin/python -m uvicorn media_house_api.main:create_app_for_prod --factory --host 127.0.0.1 --port 8011
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

@@ -8,6 +8,7 @@ per store. ``MediaHouseStore``, ``AuthStore`` and ``JobStore`` all delegate to
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from dataclasses import dataclass
 
@@ -45,6 +46,14 @@ def probe_write(database: str, connection: sqlite3.Connection) -> WriteProbe:
     exercises the write path (including the file's permissions and free space)
     and leaves the schema untouched.
 
+    The directory is checked separately because the stores run in WAL mode. A
+    write then lands in the existing ``-wal`` file, which stays writable even
+    when its directory is not, so a store whose directory has become read-only
+    (a remounted volume, a full disk) would report a successful write while
+    checkpointing, recovery after a crash and removing the log all fail. A
+    directory that cannot be written is therefore not a ready install, even if
+    one more write would squeeze through.
+
     The probe runs on its own connection, opened with no busy timeout.  It
     cannot borrow the store's connection: a request that is already inside a
     transaction holds it, and a probe sharing it would fail with "cannot start a
@@ -63,6 +72,14 @@ def probe_write(database: str, connection: sqlite3.Connection) -> WriteProbe:
     """
     if database in {"", ":memory:"}:
         return _attempt(connection)
+    directory = os.path.dirname(os.path.abspath(database)) or "."
+    if not os.access(directory, os.W_OK | os.X_OK):
+        # Named for the cause rather than the operation: the write itself may
+        # still succeed in WAL mode, and an operator reading this needs to know
+        # which directory to look at.
+        return WriteProbe(
+            writable=False, error=f"readonly database directory: {directory}"
+        )
     try:
         private = sqlite3.connect(database, timeout=0)
     except sqlite3.Error as exc:

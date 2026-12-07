@@ -31,6 +31,7 @@ from .normalization import (
 from . import requirements as requirements_contract
 from .permissions import DATABASE_FILE_MODE, ensure_owner_only
 from .probe import WriteProbe, probe_write
+from .sqlite_tuning import configure_connection, make_self_contained
 from .scoring import SCORING_DISCLAIMER, calculate_fit_score
 from .timeutil import parse_optional_utc_timestamp, parse_utc_timestamp, utc_now
 
@@ -747,6 +748,9 @@ class MediaHouseStore:
         self.connection = sqlite3.connect(self.database, check_same_thread=False)
         self.connection.row_factory = sqlite3.Row
         self.connection.isolation_level = None
+        # WAL plus a wait on a held lock, so a write from this process and one
+        # from the job worker queue instead of failing with SQLITE_BUSY.
+        configure_connection(self.connection, database=self.database)
         self.connection.execute("PRAGMA foreign_keys = ON")
         self.connection.executescript(SCHEMA)
         self._ensure_meetings_schema()
@@ -3535,6 +3539,10 @@ class MediaHouseStore:
         target.row_factory = sqlite3.Row
         try:
             self.connection.backup(target)
+            # The live store runs in WAL mode, and the copy inherits it. A
+            # backup that is a file plus a -wal is not the single file the
+            # restore path expects, so the copy is folded back into one.
+            make_self_contained(target)
             # A copy takes the umask's mode, and the CRM store holds contact
             # and commercial data, so it is not left group/world readable.
             os.chmod(path, DATABASE_FILE_MODE)
@@ -3580,6 +3588,8 @@ class MediaHouseStore:
             target_conn.execute("PRAGMA foreign_keys = ON")
             try:
                 backup_conn.backup(target_conn)
+                # Same reason as ``backup``: a restored file must stand alone.
+                make_self_contained(target_conn)
             finally:
                 target_conn.close()
             # Keep the backup's owner-only mode on the restored file too.
@@ -3591,6 +3601,7 @@ class MediaHouseStore:
             self.connection.close()
             self.connection = sqlite3.connect(destination)
             self.connection.row_factory = sqlite3.Row
+            configure_connection(self.connection, database=destination)
             self.connection.execute("PRAGMA foreign_keys = ON")
             integrity = self.connection.execute("PRAGMA integrity_check").fetchone()[0]
             if integrity != "ok":

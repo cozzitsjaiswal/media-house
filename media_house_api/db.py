@@ -18,6 +18,7 @@ from typing import Any, Iterator
 
 from media_house.permissions import ensure_owner_only
 from media_house.probe import WriteProbe, probe_write
+from media_house.sqlite_tuning import configure_connection
 
 from .config import Settings
 from .security import (
@@ -210,6 +211,9 @@ class AuthStore:
         self.connection = sqlite3.connect(self.database, check_same_thread=False)
         self.connection.row_factory = sqlite3.Row
         try:
+            # Sessions and account rows are written by the API while the job
+            # worker reads them, so both wait rather than fail on contention.
+            configure_connection(self.connection, database=self.database)
             with self._write_lock:
                 self.connection.execute("PRAGMA foreign_keys = ON")
                 self.connection.executescript(_AUTH_SCHEMA)

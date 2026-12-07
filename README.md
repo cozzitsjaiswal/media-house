@@ -496,9 +496,10 @@ uv run media-house restore backups/install-20261204T101500Z \
   .media_house/restored
 ```
 
-The destination is a directory holding `crm.sqlite3`, `auth.sqlite3`,
-`jobs.sqlite3` and a `manifest.json` that records which components were
-captured. Every file is copied with the SQLite online backup API, so each one
+The destination is a directory holding `crm.sqlite3`, `auth.sqlite3` and
+`jobs.sqlite3`; the snapshot keeps the `manifest.json` that records which
+components were captured, and the restored files are renamed to their canonical
+names on the way out. Every file is copied with the SQLite online backup API, so each one
 is a consistent point-in-time copy even while its database is being written;
 the three are not one atomic instant, so a job committed mid-backup can appear
 in the queue copy but not the CRM copy. `--auth-db` and `--jobs-db` (defaults
@@ -527,6 +528,48 @@ exiting `2` on a missing snapshot, an incomplete snapshot, or an existing
 destination. A restore creates new files and does not touch the running
 install: point `MEDIA_HOUSE_DB`, `MEDIA_HOUSE_AUTH_DB` and
 `MEDIA_HOUSE_JOBS_DB` at the restored directory and restart to promote it.
+
+### Running the API and job worker under systemd
+
+`deploy/systemd/` holds the units for every long-running piece: the API, the
+job worker, and the nightly backup. Copy them once, then reload:
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp deploy/systemd/*.service deploy/systemd/*.timer ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now media-house-api.service media-house-job-worker.service
+systemctl --user enable --now media-house-backup.timer
+# User units stop when the last session ends unless lingering is enabled.
+loginctl enable-linger "$USER"
+```
+
+None of the units contain a credential. The API and worker read
+`~/.media_house/media-house.env`, which is gitignored, must be `0600`, and is
+the only place the bootstrap admin password, SMTP credentials and webhook
+secrets belong:
+
+```bash
+install -m 600 /dev/null .media_house/media-house.env
+# Then add lines such as:
+#   MEDIA_HOUSE_ADMIN_PASSWORD=...
+#   MEDIA_HOUSE_SECRET_KEY=...
+#   MEDIA_HOUSE_SMTP_PASSWORD=...
+```
+
+A unit file is world-readable, so a secret written into `Environment=` in a unit
+is readable by every account on the host — that is why the units use
+`EnvironmentFile=` and pin nothing else. Keep per-install overrides in
+`systemctl --user edit <unit>` rather than editing the tracked copy.
+
+Both services start through the production entry points: the API runs
+`create_app_for_prod` and the worker runs `worker --production`, which applies
+the same validation. Startup fails closed when the environment would be unsafe,
+so the file must contain a real `MEDIA_HOUSE_SECRET_KEY` (not the development
+default), an explicit `MEDIA_HOUSE_CORS_ORIGINS` allowlist (never `*`),
+`MEDIA_HOUSE_ADMIN_PASSWORD`, and both `MEDIA_HOUSE_WEBHOOK_SECRET` and
+`MEDIA_HOUSE_PAYMENT_WEBHOOK_SECRET`. Every other setting is optional and
+defaults to the same value the development path uses.
 
 The live databases are `0600` as well, not just their snapshots. Each store
 creates its own file owner-only before opening it and tightens an existing file

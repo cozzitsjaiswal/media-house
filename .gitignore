@@ -11,6 +11,13 @@
 .env.*
 !.env.example
 
+# Production credentials — never commit these to version control
+MEDIA_HOUSE_ADMIN_PASSWORD
+MEDIA_HOUSE_SECRET_KEY
+MEDIA_HOUSE_WEBHOOK_SECRET
+MEDIA_HOUSE_PAYMENT_WEBHOOK_SECRET
+MEDIA_HOUSE_CORS_ORIGINS
+
 # Python generated files
 .venv/
 *.egg-info/

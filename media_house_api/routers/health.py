@@ -40,6 +40,18 @@ def health(*, db_path: str = "") -> dict:
     }
 
 
+# Root-path alias so platform probes (load balancers, fly.io checks) can hit
+# /health without the /api prefix. It delegates to the same handler so the
+# payload can never drift from the prefixed route.
+root_router = APIRouter()
+
+
+@root_router.get("/health", status_code=200)
+def health_root(*, db_path: str = "") -> dict:
+    """Root-path alias of :func:`health` for probes that expect a bare path."""
+    return health(db_path=db_path)
+
+
 def _database_check(probe: WriteProbe, path: str) -> dict:
     """The shape every probed database reports, so the three agree."""
     return {**asdict(probe), "path": path}

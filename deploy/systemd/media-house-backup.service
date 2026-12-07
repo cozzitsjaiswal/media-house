@@ -1,0 +1,21 @@
+[Unit]
+Description=Media House install snapshot (CRM, auth and jobs databases)
+Documentation=file://%h/media-house/docs/operations/backup-restore.md
+# Ordering only: the snapshot is safe while the API is running, because
+# SQLite's online backup API is used. This just avoids starting mid-boot.
+After=media-house-api.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/media-house
+# The script loads the same Settings the API does, so the database paths come
+# from that install's own defaults/env rather than being guessed here; a wrong
+# guess would silently snapshot the wrong file. Only the destination is pinned,
+# and it is the directory readiness inspects. Override with an EnvironmentFile
+# if this install keeps its snapshots somewhere else.
+Environment=MEDIA_HOUSE_BACKUPS_DIR=%h/media-house/.media_house/backups
+ExecStart=%h/media-house/.venv/bin/python %h/media-house/scripts/scheduled_backup.py
+# Never run two copies at once (a timer firing while a manual run is active).
+PrivateTmp=true
+Nice=10
+IOSchedulingClass=best-effort

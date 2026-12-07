@@ -177,8 +177,8 @@ class AuthHardeningTest(unittest.TestCase):
         ):
             self.assertEqual(response.headers["Cache-Control"], "no-store")
             self.assertEqual(response.headers["Pragma"], "no-cache")
-        # Outside /auth no-store is not forced.
-        self.assertNotIn("Cache-Control", self.client.get("/api/health").headers)
+        # Outside the API prefix no-store is not forced (static/root paths).
+        self.assertNotIn("Cache-Control", self.client.get("/").headers)
 
 
 if __name__ == "__main__":

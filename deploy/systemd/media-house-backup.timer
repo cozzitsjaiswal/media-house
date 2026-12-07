@@ -1,0 +1,12 @@
+[Unit]
+Description=Nightly Media House install snapshot
+
+[Timer]
+# Off-peak, with a spread so many installs do not hit their disks together.
+OnCalendar=*-*-* 02:30:00
+RandomizedDelaySec=15m
+# A missed run (machine asleep) is taken as soon as it is possible again.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

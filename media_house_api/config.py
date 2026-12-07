@@ -9,7 +9,7 @@ process manager.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from media_house.errors import ValidationError
 
@@ -35,66 +35,82 @@ class Settings:
     backups_dir: str = ".media_house/backups"
     """Directory the backup/restore API may read and write. A request names a
     file inside it; paths escaping it are refused, so an HTTP caller cannot
-    reach the rest of the host filesystem."""
+    reach the rest of the host filesystem.
+    """
 
     backup_max_age_hours: int = 48
     """How old the newest snapshot may be before readiness reports it stale.
 
     Readiness reports the age either way; this only decides the ``stale`` flag,
-    so an operator can be warned well before a backup is actually needed."""
+    so an operator can be warned well before a backup is actually needed.
+    """
 
     secret_key: str = "dev-only-change-me-before-prod"
-    """Cryptographic secret used for session/token signing. Rotate out of band."""
+    """Cryptographic secret used for session/token signing. Rotate out of band.
+    """
 
-    cors_origins: str = "*"
-    """Comma-separated allowed origins. ``*`` is dev-only."""
+    cors_origins: str = "127.0.0.1"
+    """Comma-separated allowed origins. ``127.0.0.1`` is dev-only; override with MEDIA_HOUSE_CORS_ORIGINS for production.
+    """
 
     trusted_proxies: str = ""
     """Comma-separated proxy IPs/CIDRs whose ``X-Forwarded-For`` is honoured.
-    Empty means the header is never trusted and the TCP peer is the client."""
+    Empty means the header is never trusted and the TCP peer is the client.
+    """
 
     api_prefix: str = "/api"
     """Mount prefix for every API router."""
 
     admin_password_env: str = "MEDIA_HOUSE_ADMIN_PASSWORD"
-    """Env var that gates the bootstrap admin account. Off by default."""
+    """Env var that gates the bootstrap admin account. Off by default.
+    """
 
     admin_password: str = ""
     """Value of admin_password_env. Empty means no bootstrap admin is created.
-    In production mode this must be set; an unset value fails startup."""
+    In production mode this must be set; an unset value fails startup.
+    """
 
     production_mode: bool = False
     """If True, startup validates that the deployment is not running with
-    development defaults or a silently generated administrator password."""
+    development defaults or a silently generated administrator password.
+    """
 
     max_csv_bytes: int = 1024 * 1024
 
     outreach_mode: str = "dry_run"
-    """``dry_run`` (default) or ``live``. Anything except ``live`` never sends."""
+    """``dry_run`` (default) or ``live``. Anything except ``live`` never sends.
+    """
 
     smtp_host: str = ""
-    """SMTP relay host used by the live email adapter. Empty disables it."""
+    """SMTP relay host used by the live email adapter. Empty disables it.
+    """
 
     smtp_port: int = 587
     smtp_username: str = ""
     smtp_password: str = ""
     smtp_from: str = ""
-    """Envelope From address for live email delivery."""
+    """Envelope From address for live email delivery.
+    """
 
     smtp_use_tls: bool = True
-    """Start TLS on the SMTP connection. Enabled unless explicitly disabled."""
+    """Start TLS on the SMTP connection. Enabled unless explicitly disabled.
+    """
 
     outreach_webhook_url: str = ""
-    """Provider webhook URL for WhatsApp/voice delivery in live mode."""
+    """Provider webhook URL for WhatsApp/voice delivery in live mode.
+    """
 
     outreach_webhook_secret: str = ""
-    """Shared secret used to sign outbound provider webhook payloads."""
+    """Shared secret used to sign outbound provider webhook payloads.
+    """
 
     webhook_secret: str = ""
-    """HMAC secret for ``POST /api/webhooks/outreach``. Empty fails closed."""
+    """HMAC secret for ``POST /api/webhooks/outreach``. Empty fails closed.
+    """
 
     payment_webhook_secret: str = ""
-    """HMAC secret for ``POST /api/webhooks/payments``. Empty fails closed."""
+    """HMAC secret for ``POST /api/webhooks/payments``. Empty fails closed.
+    """
 
 
 def validate_prod_settings(settings: Settings) -> None:
@@ -120,6 +136,16 @@ def validate_prod_settings(settings: Settings) -> None:
                 "MEDIA_HOUSE_ADMIN_PASSWORD must be set in production mode; "
                 "it is not set here. Set the variable and restart."
             )
+        if not settings.webhook_secret:
+            raise ValidationError(
+                "MEDIA_HOUSE_WEBHOOK_SECRET must be set in production mode; "
+                "it is not set here. Set the variable and restart."
+            )
+        if not settings.payment_webhook_secret:
+            raise ValidationError(
+                "MEDIA_HOUSE_PAYMENT_WEBHOOK_SECRET must be set in production mode; "
+                "it is not set here. Set the variable and restart."
+            )
 
 
 def _positive_hours(name: str, default: int) -> int:
@@ -141,6 +167,24 @@ def _positive_hours(name: str, default: int) -> int:
     return value
 
 
+def load_production_settings() -> Settings:
+    """Load the environment and validate it as production startup does.
+
+    Every field is carried over from :func:`load_settings`; only
+    ``production_mode`` changes. Rebuilding a partial ``Settings`` here would
+    silently drop the job/backup paths, the trusted proxies and the webhook and
+    SMTP secrets, so validation would reject a correctly configured install and
+    outreach would quietly run in ``dry_run`` behind the production factory.
+
+    Raises ``ValidationError`` naming the offending variable when the
+    configuration is not safe to run in production. Used by the API factory and
+    by the job worker, so both fail closed on the same configuration.
+    """
+    production = replace(load_settings(), production_mode=True)
+    validate_prod_settings(production)
+    return production
+
+
 def load_settings() -> Settings:
     return Settings(
         secret_key=os.environ.get(
@@ -155,7 +199,7 @@ def load_settings() -> Settings:
         ),
         backups_dir=os.environ.get("MEDIA_HOUSE_BACKUPS_DIR", ".media_house/backups"),
         backup_max_age_hours=_positive_hours("MEDIA_HOUSE_BACKUP_MAX_AGE_HOURS", 48),
-        cors_origins=os.environ.get("MEDIA_HOUSE_CORS_ORIGINS", "*"),
+        cors_origins=os.environ.get("MEDIA_HOUSE_CORS_ORIGINS", "127.0.0.1"),
         trusted_proxies=os.environ.get("MEDIA_HOUSE_TRUSTED_PROXIES", ""),
         api_prefix=os.environ.get("MEDIA_HOUSE_API_PREFIX", "/api"),
         admin_password_env="MEDIA_HOUSE_ADMIN_PASSWORD",

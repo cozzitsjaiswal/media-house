@@ -1,0 +1,40 @@
+app = "media-house-api"
+primary_region = "iad"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  MEDIA_HOUSE_DB = "/data/media_house.sqlite3"
+  MEDIA_HOUSE_AUTH_DB = "/data/auth.sqlite3"
+  MEDIA_HOUSE_JOBS_DB = "/data/jobs.sqlite3"
+  # Snapshots go on the mounted volume, never inside the container's ephemeral
+  # filesystem. Nothing in this image schedules a backup (see the ops runbook),
+  # so this only decides where a snapshot taken by hand survives.
+  MEDIA_HOUSE_BACKUPS_DIR = "/data/.media_house/backups"
+  MEDIA_HOUSE_CORS_ORIGINS = "https://media-house-api.fly.dev"
+
+[http_service]
+  internal_port = 8000
+  force_https = true
+  auto_stop_machines = false
+  auto_start_machines = true
+  min_machines_running = 1
+
+  # Platform probe against the bare /health route (an alias of /api/health).
+  # Without this, Fly only knows the VM booted, not that the API can answer.
+  [[http_service.checks]]
+    grace_period = "10s"
+    interval = "30s"
+    method = "GET"
+    timeout = "5s"
+    path = "/health"
+
+[[mounts]]
+  source = "media-house-data"
+  destination = "/data"
+
+[[vm]]
+  memory = "512mb"
+  cpu_kind = "shared"
+  cpus = 1

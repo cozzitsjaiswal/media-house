@@ -17,6 +17,7 @@ from typing import Any, Iterator
 
 from media_house.permissions import ensure_owner_only
 from media_house.probe import WriteProbe, probe_write
+from media_house.sqlite_tuning import configure_connection
 
 from .security import now_iso
 
@@ -110,6 +111,9 @@ class JobStore:
         self._lock = threading.RLock()
         self.connection = sqlite3.connect(self.database, check_same_thread=False, isolation_level=None)
         self.connection.row_factory = sqlite3.Row
+        # The API enqueues and the worker claims from this file concurrently;
+        # WAL plus a busy timeout lets them take turns instead of colliding.
+        configure_connection(self.connection, database=self.database)
         self.connection.execute("PRAGMA foreign_keys = ON")
         self.connection.executescript(_SCHEMA)
         # SQLite treats NULLs as distinct, so older queues could hold duplicate

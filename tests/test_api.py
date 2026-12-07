@@ -5661,8 +5661,38 @@ class APIHighLevelTest(unittest.TestCase):
                 cors_origins="https://example.com",
                 production_mode=base.production_mode,
                 admin_password="",
+                webhook_secret="abc123",
+                payment_webhook_secret="abc123",
             ))
         self.assertIn("MEDIA_HOUSE_ADMIN_PASSWORD", str(ctx.exception))
+
+        # Missing webhook_secret is rejected.
+        with self.assertRaises(ValidationError) as ctx:
+            validate_prod_settings(Settings(
+                database_path=base.database_path,
+                auth_database_path=base.auth_database_path,
+                secret_key="abc123",
+                cors_origins="https://example.com",
+                production_mode=base.production_mode,
+                admin_password="set-by-operator",
+                webhook_secret="",
+                payment_webhook_secret="abc123",
+            ))
+        self.assertIn("MEDIA_HOUSE_WEBHOOK_SECRET", str(ctx.exception))
+
+        # Missing payment_webhook_secret is rejected.
+        with self.assertRaises(ValidationError) as ctx:
+            validate_prod_settings(Settings(
+                database_path=base.database_path,
+                auth_database_path=base.auth_database_path,
+                secret_key="abc123",
+                cors_origins="https://example.com",
+                production_mode=base.production_mode,
+                admin_password="set-by-operator",
+                webhook_secret="abc123",
+                payment_webhook_secret="",
+            ))
+        self.assertIn("MEDIA_HOUSE_PAYMENT_WEBHOOK_SECRET", str(ctx.exception))
 
         # Safe production configuration is accepted.
         safe = Settings(
@@ -5672,6 +5702,8 @@ class APIHighLevelTest(unittest.TestCase):
             cors_origins="https://app.example.com",
             production_mode=True,
             admin_password="set-by-operator",
+            webhook_secret="webhook-secret-value",
+            payment_webhook_secret="payment-secret-value",
         )
         validate_prod_settings(safe)
 
